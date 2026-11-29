@@ -7,10 +7,19 @@ resource "google_cloud_run_v2_job" "jobs" {
 
   template {
     template {
-      service_account = data.google_service_account.runtime[each.value].email
+      service_account = data.google_service_account.runtime[each.value.account].email
 
       containers {
         image = var.service_images[each.key]
+        args  = each.value.args
+
+        dynamic "env" {
+          for_each = each.value.env
+          content {
+            name  = env.key
+            value = env.value
+          }
+        }
 
         resources {
           limits = {

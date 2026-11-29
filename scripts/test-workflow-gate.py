@@ -28,6 +28,7 @@ def require(condition, message):
 
 validate = job("validate")
 plan = job("plan")
+build = job("build")
 apply = job("apply")
 require(not re.search(r"(?m)^\s*(pull_request_target|workflow_dispatch):", workflow),
         "privileged PR or manual dispatch trigger is forbidden")
@@ -58,6 +59,10 @@ for repo, event, head_repo, allowed in (
 
 require("id-token: write" not in validate and "google-github-actions/auth" not in validate,
         "credential-free validation must not request a cloud identity")
+require("contents: read" in build and "id-token" not in build and "google-github-actions/auth" not in build,
+        "image builds must not request a cloud identity")
+require("scripts/images.py build" in build and "actions/upload-artifact@" in build,
+        "image build must publish its artifact")
 require("id-token: write" in plan and "pull-requests: write" in plan,
         "plan needs OIDC and pull request comment permissions")
 require("google-github-actions/auth@" in plan and "service_account:" not in plan,
@@ -122,12 +127,11 @@ require(action_lines, "workflow has no actions")
 for action in action_lines:
     require(re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+", action) is not None,
             f"action is not pinned to a commit with a version comment: {action}")
-require('$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT' in apply,
-        "probe tag must identify the revision and run attempt")
-require('probe@$digest' in apply and 'value(image_summary.digest)' in apply,
-        "probe services must use the pushed immutable digest")
-require('"iyi-probe-public": $image, "iyi-probe-internal": $image' in apply,
-        "both probe services must use the resolved image")
+require("scripts/images.py plan" in plan and "scripts/images.py plan" in apply,
+        "both plan and apply must use pinned images")
+require("IYI_SERVICE_IMAGES" not in workflow, "legacy image variable must be absent")
+require("docker load" in apply and "value(image_summary.digest)" in apply,
+        "apply must load images and resolve immutable digests")
 
 key_step = re.search(r"(?ms)^      - name: Ensure staging signing key exists\n(.*?)(?=^      - |\Z)", apply)
 require(key_step is not None, "staging signing key initialization is absent")
@@ -161,10 +165,9 @@ ordered = (
     "google-github-actions/auth@",
     "google-github-actions/setup-gcloud@",
     "gcloud secrets versions list",
-    "gcloud artifacts repositories describe",
-    'docker build --tag \"$image\" probe',
-    'docker push \"$PROBE_IMAGE_TAG\"',
+    "docker load",
     "gcloud artifacts docker images describe",
+    "docker push",
     "terraform -chdir=terraform plan",
     "python3 scripts/check-plan.py",
     "terraform -chdir=terraform apply",
@@ -179,7 +182,7 @@ require("firebase-tools@15.36.0" in deploy and "hosting:sites:list" in deploy,
 require("GITHUB_REPOSITORY" in deploy and "iyilang/infra" in deploy and
         "GITHUB_EVENT_NAME" in deploy and "refs/heads/main" in deploy,
         "Hosting script must refuse forks and non-main or non-push execution")
-for required in ("iyi-probe-public", "iyi-probe-internal", "probe/firebase.json",
+for required in ("iyi-probe-public", "probe/firebase.json", "hosting/packs.firebase.json",
                  "hosting/proxy.firebase.json", "hosting/sum.firebase.json", "noindex"):
     require(required in deploy, f"Hosting deployment is missing {required}")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")

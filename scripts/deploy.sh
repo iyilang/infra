@@ -55,17 +55,13 @@ deploy_site() {
   "${firebase[@]}" deploy --only hosting --project "$project" --config "$config" --non-interactive
 }
 
-for service in iyi-probe-public iyi-probe-internal; do
-  if ! gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >"$runner_temp/iyi-$service.log" 2>&1; then
-    printf 'Cloud Run service %s is unavailable. Apply Terraform before deploying Hosting.\n' "$service" >&2
-    exit 1
+for entry in "iyi-probe-public iyi-probe probe/firebase.json" \
+             "iyi-proxy iyi-proxy hosting/proxy.firebase.json" \
+             "iyi-sum iyi-sum hosting/sum.firebase.json" \
+             "iyi-packs iyi-packs hosting/packs.firebase.json"; do
+  read -r service site config <<<"$entry"
+  if jq -e --arg service "$service" '.[$service] | strings | test("[^[:space:]]")' <<<"$images" >/dev/null; then
+    gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >"$runner_temp/iyi-$service.log" 2>&1
+    deploy_site "$site" "$config"
   fi
 done
-deploy_site iyi-probe probe/firebase.json
-
-if jq -e '."iyi-proxy" | strings | test("[^[:space:]]")' <<<"$images" >/dev/null; then
-  deploy_site iyi-proxy hosting/proxy.firebase.json
-fi
-if jq -e '."iyi-sum" | strings | test("[^[:space:]]")' <<<"$images" >/dev/null; then
-  deploy_site iyi-sum hosting/sum.firebase.json
-fi

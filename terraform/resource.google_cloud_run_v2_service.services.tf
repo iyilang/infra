@@ -18,6 +18,15 @@ resource "google_cloud_run_v2_service" "services" {
 
     containers {
       image = var.service_images[each.key]
+      args  = each.value.args
+
+      dynamic "env" {
+        for_each = each.value.env
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
 
       resources {
         limits = {

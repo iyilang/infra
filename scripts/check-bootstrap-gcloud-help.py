@@ -26,6 +26,7 @@ COMMANDS = {
     "config list": (0, 0),
     "iam roles create": (1, 1),
     "iam roles describe": (1, 1),
+    "iam roles update": (1, 1),
     "iam service-accounts add-iam-policy-binding": (1, 1),
     "iam service-accounts create": (1, 1),
     "iam service-accounts describe": (1, 1),

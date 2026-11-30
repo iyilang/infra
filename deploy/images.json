@@ -1,4 +1,10 @@
 {
+  "modproxy": {
+    "source": "https://github.com/iyilang/modproxy.git",
+    "commit": "57f30f8f13c6251b9273c947333a82fe1cd9e5f9",
+    "context": ".",
+    "dockerfile": "Dockerfile"
+  },
   "probe": {
     "source": "https://github.com/iyilang/infra.git",
     "commit": "38da5be2232b439aa3fe54fb7d7a6878c353eded",

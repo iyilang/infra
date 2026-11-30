@@ -1,4 +1,8 @@
 {
+  "iyi-proxy": "modproxy",
+  "iyi-sum": "modproxy",
+  "iyi-ingest": "modproxy",
+  "iyi-sum-sequencer": "modproxy",
   "iyi-probe-public": "probe",
   "iyi-probe-internal": "probe"
 }

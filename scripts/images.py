@@ -29,7 +29,9 @@ def resolve(revision):
             raise ValueError("invalid image pin")
         if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:\.git)?", pin["source"]) or not re.fullmatch(r"[0-9a-f]{40}", pin["commit"]):
             raise ValueError("invalid source or commit")
-        for path in (pin["context"], pin["dockerfile"].removeprefix("infra:")):
+        for path, allow_root in ((pin["context"], True), (pin["dockerfile"].removeprefix("infra:"), False)):
+            if path == "." and allow_root:
+                continue
             if not path or path.startswith("/") or any(part in ("", ".", "..") for part in path.split("/")):
                 raise ValueError("invalid build path")
         inputs = json.dumps(pin, sort_keys=True, separators=(",", ":")).encode()

@@ -13,7 +13,11 @@ Fork pull requests run the credential-free validation job only.
 The PR job checks whether the remote state object exists without reading it. If
 it does not, the job posts that the first `main` apply must initialize state
 and succeeds without running a plan. An existing-state PR plan uses
-`-lock=false` to avoid giving the PR identity write access. It is advisory and
+`-lock=false` to avoid giving the PR identity write access. It also uses `-refresh=false`: the Firebase Hosting API answers the
+federated token the PR identity presents with HTTP 401 (measured in PR #5, where
+Cloud Run answered 200 to the same token), so a refresh fails on every Hosting
+site. The PR plan therefore compares the configuration to the last applied state
+and cannot see changes made outside Terraform; the `main` job refreshes. It is advisory and
 can reflect stale state during a concurrent apply; the `main` job runs its own
 plan with locking, checks it, and then applies it.
 

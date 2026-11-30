@@ -129,7 +129,7 @@ jobs:
           # The PR plan is advisory, and never applies its saved plan. Skipping
           # the state lock avoids a write grant, but it may read a stale state
           # while a main-branch apply runs.
-          if ! terraform -chdir=terraform plan -input=false -lock=false -no-color -out="$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-plan.log" 2>&1; then
+          if ! terraform -chdir=terraform plan -input=false -lock=false -refresh=false -no-color -out="$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-plan.log" 2>&1; then
             echo '::error::Terraform plan failed. Check the read-only identity, state access and Terraform configuration.'
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-plan.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1

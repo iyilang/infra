@@ -14,6 +14,7 @@ STATE_BUCKET=iyi-lang-tfstate
 PROXY_BUCKET=iyi-iyi-lang-proxy-objects
 SUM_BUCKET=iyi-iyi-lang-sum-staging-objects
 SECRET=iyi-sum-staging-signing-key
+NEWSLETTER_SECRET=iyi-newsletter-resend-api-key
 REGISTRY=iyi
 BUDGET_NAME='iyi-lang monthly alert'
 OWNER_LABELS='stack=iyi,managed_by=iyi_infra'
@@ -32,9 +33,9 @@ BUCKET_READ_ROLE=iyiTerraformBucketRead
 REGISTRY_READ_ROLE=iyiTerraformRegistryRead
 SECRET_READ_ROLE=iyiTerraformSecretRead
 RUN_POLICY_ROLE=iyiRunSetIamPolicy
-APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update'
+APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update'
 PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list'
-RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe)
+RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-newsletter)
 APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com)
 MODE=check
 MODE_SET=0
@@ -278,8 +279,24 @@ ensure_role() {
     gcloud iam roles describe "$name" --project="$PROJECT" --format=json -- \
     gcloud iam roles create "$name" --project="$PROJECT" --title="$name" \
       --stage=GA --permissions="$permissions" --description="$OWNER_MARKER"
+  if [[ "$MODE" == dry-run && "$name" == "$APPLY_ROLE" ]]; then
+    echo "If owned custom role ${name} has the prior permissions:"
+    mutate gcloud iam roles update "$name" --project="$PROJECT" --permissions="$permissions"
+  fi
   ((PRESENT)) || return 0
   if [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; then
+    if [[ "$name" == "$APPLY_ROLE" ]] && jq -e --arg marker "$OWNER_MARKER" \
+      --arg permissions "${APPLY_PERMISSIONS/,run.jobs.run,run.executions.get,run.executions.list/}" \
+      '(.deleted != true) and (.stage == "GA") and (.description == $marker) and
+       ((.includedPermissions | sort) == ($permissions | split(",") | sort))' \
+      <<<"$DESCRIPTION" >/dev/null; then
+      if [[ "$MODE" == apply ]]; then
+        mutate gcloud iam roles update "$name" --project="$PROJECT" --permissions="$permissions"
+      else
+        drift "custom role ${name} needs the additional job execution permissions"
+      fi
+      return
+    fi
     if ! jq -e --arg permissions "$permissions" --arg marker "$OWNER_MARKER" \
       '(.deleted != true) and (.stage == "GA") and (.description == $marker) and
        ((.includedPermissions | sort) == ($permissions | split(",") | sort))' \
@@ -289,12 +306,12 @@ ensure_role() {
   fi
 }
 
-# Read the current policy and add exactly the missing unconditional member.
+# Read the current policy and add exactly the missing member and condition.
 # No existing policy or third-party member is removed.
 ensure_binding() {
-  local label=$1 member=$2 role=$3 policy
+  local label=$1 member=$2 role=$3 condition=$4 policy
   local -a read_command=() add_command=()
-  shift 3
+  shift 4
   while [[ "$1" != -- ]]; do read_command+=("$1"); shift; done
   shift
   add_command=("$@")
@@ -310,8 +327,8 @@ ensure_binding() {
   fi
   policy=$CAPTURED
   require_iam_policy "IAM policy on ${label}" "$policy" || exit 1
-  if jq -e --arg member "$member" --arg role "$role" \
-    '[.bindings[]? | select(.role == $role and .condition == null) | .members[]?] | index($member) != null' \
+  if jq -e --arg member "$member" --arg role "$role" --arg condition "$condition" \
+    '[.bindings[]? | select(.role == $role and (if $condition == "" then .condition == null else .condition.expression == $condition end)) | .members[]?] | index($member) != null' \
     <<<"$policy" >/dev/null; then
     printf 'Binding %s on %s for %s: PRESENT\n' "$role" "$label" "$member"
   elif [[ "$MODE" == apply ]]; then
@@ -324,37 +341,44 @@ ensure_binding() {
 
 project_binding() {
   local member=$1 role=$2
-  ensure_binding "project ${PROJECT}" "$member" "$role" \
+  ensure_binding "project ${PROJECT}" "$member" "$role" "" \
     gcloud projects get-iam-policy "$PROJECT" --format=json -- \
     gcloud projects add-iam-policy-binding "$PROJECT" --condition=None
 }
 
 account_binding() {
   local account=$1 member=$2 role=$3
-  ensure_binding "service account ${account}" "$member" "$role" \
+  ensure_binding "service account ${account}" "$member" "$role" "" \
     gcloud iam service-accounts get-iam-policy "$account" --project="$PROJECT" --format=json -- \
     gcloud iam service-accounts add-iam-policy-binding "$account" --project="$PROJECT" --condition=None
 }
 
 bucket_binding() {
-  local bucket=$1 member=$2 role=$3
-  ensure_binding "bucket gs://${bucket}" "$member" "$role" \
-    gcloud storage buckets get-iam-policy "gs://${bucket}" --project="$PROJECT" --format=json -- \
-    gcloud storage buckets add-iam-policy-binding "gs://${bucket}" --project="$PROJECT"
+  local bucket=$1 member=$2 role=$3 expression=${4:-}
+  if [[ -n "$expression" ]]; then
+    ensure_binding "bucket gs://${bucket}" "$member" "$role" "$expression" \
+      gcloud storage buckets get-iam-policy "gs://${bucket}" --project="$PROJECT" --format=json -- \
+      gcloud storage buckets add-iam-policy-binding "gs://${bucket}" --project="$PROJECT" \
+        "--condition=title=latest-checkpoint,expression=${expression}"
+  else
+    ensure_binding "bucket gs://${bucket}" "$member" "$role" "" \
+      gcloud storage buckets get-iam-policy "gs://${bucket}" --project="$PROJECT" --format=json -- \
+      gcloud storage buckets add-iam-policy-binding "gs://${bucket}" --project="$PROJECT"
+  fi
 }
 
 registry_binding() {
   local member=$1 role=$2
-  ensure_binding "registry ${REGISTRY}" "$member" "$role" \
+  ensure_binding "registry ${REGISTRY}" "$member" "$role" "" \
     gcloud artifacts repositories get-iam-policy "$REGISTRY" --project="$PROJECT" --location="$REGION" --format=json -- \
     gcloud artifacts repositories add-iam-policy-binding "$REGISTRY" --project="$PROJECT" --location="$REGION"
 }
 
 secret_binding() {
-  local member=$1 role=$2
-  ensure_binding "secret ${SECRET}" "$member" "$role" \
-    gcloud secrets get-iam-policy "$SECRET" --project="$PROJECT" --format=json -- \
-    gcloud secrets add-iam-policy-binding "$SECRET" --project="$PROJECT"
+  local secret=$1 member=$2 role=$3
+  ensure_binding "secret ${secret}" "$member" "$role" "" \
+    gcloud secrets get-iam-policy "$secret" --project="$PROJECT" --format=json -- \
+    gcloud secrets add-iam-policy-binding "$secret" --project="$PROJECT"
 }
 
 ensure_budget() {
@@ -651,6 +675,16 @@ if ((secret_present)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; then
     secret_present=0
   fi
 fi
+ensure_resource "newsletter secret ${NEWSLETTER_SECRET}" \
+  gcloud secrets describe "$NEWSLETTER_SECRET" --project="$PROJECT" --format=json -- \
+  gcloud secrets create "$NEWSLETTER_SECRET" --project="$PROJECT" --replication-policy=automatic --labels="$OWNER_LABELS"
+newsletter_secret_present=$PRESENT
+if ((newsletter_secret_present)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; then
+  if ! jq -e '.labels.stack == "iyi" and .labels.managed_by == "iyi_infra"' <<<"$DESCRIPTION" >/dev/null; then
+    drift "newsletter secret ${NEWSLETTER_SECRET} lacks the ownership labels; refusing adoption"
+    newsletter_secret_present=0
+  fi
+fi
 
 ensure_role "$APPLY_ROLE" "$APPLY_PERMISSIONS"
 ensure_role "$PLAN_ROLE" "$PLAN_PERMISSIONS"
@@ -677,6 +711,7 @@ if ((proxy_present)); then
   bucket_binding "$PROXY_BUCKET" "$PR_MEMBER" "projects/${PROJECT}/roles/${BUCKET_READ_ROLE}"
   bucket_binding "$PROXY_BUCKET" "serviceAccount:iyi-proxy@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
   bucket_binding "$PROXY_BUCKET" "serviceAccount:iyi-ingest@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectCreator
+  bucket_binding "$PROXY_BUCKET" "serviceAccount:iyi-ingest@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
 fi
 if ((sum_present)); then
   bucket_binding "$SUM_BUCKET" "$DEPLOYER_MEMBER" "projects/${PROJECT}/roles/${BUCKET_READ_ROLE}"
@@ -684,19 +719,24 @@ if ((sum_present)); then
   bucket_binding "$SUM_BUCKET" "serviceAccount:iyi-sum-reader@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
   bucket_binding "$SUM_BUCKET" "serviceAccount:iyi-sum-sequencer@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
   bucket_binding "$SUM_BUCKET" "serviceAccount:iyi-sum-sequencer@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectCreator
+  bucket_binding "$SUM_BUCKET" "serviceAccount:iyi-sum-sequencer@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectUser \
+    "resource.name == \"projects/_/buckets/${SUM_BUCKET}/objects/latest\""
 fi
 if ((registry_present)); then
   registry_binding "$DEPLOYER_MEMBER" roles/artifactregistry.writer
   registry_binding "$PR_MEMBER" "projects/${PROJECT}/roles/${REGISTRY_READ_ROLE}"
-  for name in "${RUNTIME_ACCOUNTS[@]}"; do
+  for name in iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe; do
     registry_binding "serviceAccount:${name}@${PROJECT}.iam.gserviceaccount.com" roles/artifactregistry.reader
   done
 fi
 if ((secret_present)); then
-  secret_binding "$DEPLOYER_MEMBER" roles/secretmanager.secretVersionAdder
-  secret_binding "$DEPLOYER_MEMBER" roles/secretmanager.viewer
-  secret_binding "$PR_MEMBER" "projects/${PROJECT}/roles/${SECRET_READ_ROLE}"
-  secret_binding "serviceAccount:iyi-sum-sequencer@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
+  secret_binding "$SECRET" "$DEPLOYER_MEMBER" roles/secretmanager.secretVersionAdder
+  secret_binding "$SECRET" "$DEPLOYER_MEMBER" roles/secretmanager.viewer
+  secret_binding "$SECRET" "$PR_MEMBER" "projects/${PROJECT}/roles/${SECRET_READ_ROLE}"
+  secret_binding "$SECRET" "serviceAccount:iyi-sum-sequencer@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
+fi
+if ((newsletter_secret_present)); then
+  secret_binding "$NEWSLETTER_SECRET" "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
 fi
 
 cat <<EOF

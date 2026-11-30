@@ -39,8 +39,26 @@ def build_fixture():
         if "add-iam-policy-binding" in words:
             index = words.index("add-iam-policy-binding")
             key = " ".join(words[:index]) + " " + words[index + 1]
-            fixture["policies"].setdefault(key, []).append(
-                {"role": flags["role"], "members": [flags["member"]]})
+            binding = {"role": flags["role"], "members": [flags["member"]]}
+            if flags.get("condition", "").startswith("title="):
+                binding["condition"] = {"expression": flags["condition"].split(",expression=", 1)[1]}
+            fixture["policies"].setdefault(key, []).append(binding)
+    expected = 'resource.name == "projects/_/buckets/iyi-iyi-lang-sum-staging-objects/objects/latest"'
+    sum_key = "storage buckets gs://iyi-iyi-lang-sum-staging-objects"
+    matching = [b for b in fixture["policies"][sum_key] if b["role"] == "roles/storage.objectUser"]
+    assert matching == [{"role": "roles/storage.objectUser",
+                         "members": ["serviceAccount:iyi-sum-sequencer@iyi-lang.iam.gserviceaccount.com"],
+                         "condition": {"expression": expected}}], matching
+    for permission in ("run.jobs.run", "run.executions.get", "run.executions.list"):
+        assert permission in fixture["roles"]["iyiTerraformApply"]
+    proxy_key = "storage buckets gs://iyi-iyi-lang-proxy-objects"
+    assert {"role": "roles/storage.objectViewer",
+            "members": ["serviceAccount:iyi-ingest@iyi-lang.iam.gserviceaccount.com"]} in fixture["policies"][proxy_key]
+    newsletter_key = "secrets iyi-newsletter-resend-api-key"
+    assert fixture["policies"][newsletter_key] == [{"role": "roles/secretmanager.secretAccessor",
+        "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
+    assert not any("serviceAccount:iyi-packs@iyi-lang.iam.gserviceaccount.com" in binding["members"]
+                   for bindings in fixture["policies"].values() for binding in bindings)
     return fixture
 
 
@@ -103,9 +121,19 @@ def fake_gcloud(words):
         result = {"labels": LABELS}
     elif words[:3] == ["iam", "roles", "describe"]:
         result = {"description": MARKER, "stage": "GA", "includedPermissions": state["roles"][words[3]]}
+        if scenario == "legacy-apply-role" and words[3] == "iyiTerraformApply":
+            result["includedPermissions"] = [p for p in result["includedPermissions"]
+                                             if p not in ("run.jobs.run", "run.executions.get", "run.executions.list")]
     elif "get-iam-policy" in words:
         index = words.index("get-iam-policy")
         key = " ".join(words[:index]) + " " + words[index + 1]
+        if scenario in ("unconditional-sum-writer", "wrong-sum-condition"):
+            for binding in state["policies"].get(key, []):
+                if binding["role"] == "roles/storage.objectUser":
+                    if scenario == "unconditional-sum-writer":
+                        binding.pop("condition")
+                    else:
+                        binding["condition"]["expression"] += " && false"
         result = {"bindings": [{"role": "roles/owner", "members": "not an array"}]} if scenario == "malformed-policy" else {
             "bindings": state["policies"].get(key, [])}
     else:
@@ -142,6 +170,13 @@ def main():
             result = run_check(directory, scenario)
             if result.returncode == 0 or "wrong format or ownership labels" not in result.stderr:
                 raise AssertionError(f"{scenario}: registry drift was accepted\n{result.stderr}\n{result.stdout}")
+        for scenario in ("unconditional-sum-writer", "wrong-sum-condition"):
+            result = run_check(directory, scenario)
+            if result.returncode == 0 or "Binding roles/storage.objectUser on bucket gs://iyi-iyi-lang-sum-staging-objects" not in result.stdout:
+                raise AssertionError(f"{scenario}: accepted missing or incorrect condition\n{result.stderr}\n{result.stdout}")
+        result = run_check(directory, "legacy-apply-role")
+        if result.returncode == 0 or "needs the additional job execution permissions" not in result.stderr:
+            raise AssertionError(f"legacy role: failed to identify required update\n{result.stderr}\n{result.stdout}")
         for scenario, expected in (
             ("malformed-config", "UNREADABLE (invalid auth section)"),
             ("malformed-policy", "UNREADABLE (invalid IAM policy bindings)"),

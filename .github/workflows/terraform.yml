@@ -123,6 +123,24 @@ jobs:
         with:
           project_id: iyi-lang
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+      - name: Probe which APIs accept the federated token (status codes only)
+        if: ${{ steps.state.outputs.state == 'present' }}
+        continue-on-error: true
+        run: |
+          set +x
+          gcloud auth login --quiet --cred-file="$GOOGLE_APPLICATION_CREDENTIALS" >/dev/null 2>&1 || echo 'gcloud login failed'
+          t=$(gcloud auth print-access-token 2>/dev/null) || { echo 'no token'; exit 0; }
+          echo "::add-mask::$t"
+          probe() {
+            code=$(curl -s -o "$RUNNER_TEMP/probe.json" -w '%{http_code}' -H "Authorization: Bearer $t" -H 'x-goog-user-project: iyi-lang' "$2")
+            msg=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("error") or {}).get("message","")[:120])' "$RUNNER_TEMP/probe.json" 2>/dev/null || true)
+            echo "PROBE $1 -> HTTP $code $msg"
+          }
+          probe firebasehosting-sites 'https://firebasehosting.googleapis.com/v1beta1/projects/iyi-lang/sites'
+          probe firebasehosting-site-iyi-sum 'https://firebasehosting.googleapis.com/v1beta1/projects/iyi-lang/sites/iyi-sum'
+          probe cloudrun-services 'https://run.googleapis.com/v2/projects/iyi-lang/locations/us-central1/services'
+          probe storage-bucket 'https://storage.googleapis.com/storage/v1/b/iyi-lang-tfstate'
+          probe iam-serviceaccounts 'https://iam.googleapis.com/v1/projects/iyi-lang/serviceAccounts'
       - name: Create plan
         if: ${{ steps.state.outputs.state == 'present' }}
         run: |

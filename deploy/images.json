@@ -1,7 +1,7 @@
 {
   "modproxy": {
     "source": "https://github.com/iyilang/modproxy.git",
-    "commit": "57f30f8f13c6251b9273c947333a82fe1cd9e5f9",
+    "commit": "ad6f7c78d9c549cb20f2abdbcd7d110988fac45b",
     "context": ".",
     "dockerfile": "Dockerfile"
   },

@@ -9,7 +9,11 @@ fi
 
 # Only the owned sites are addressed. A token is passed through stdin,
 # not a command-line argument or file. The API mask changes no other setting.
-for site in iyi-proxy iyi-sum iyi-probe iyi-packs iyi-newsletter; do
+sites=(iyi-proxy iyi-sum iyi-probe iyi-packs iyi-newsletter)
+if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]]; then
+  sites+=(iyi-try iyi-guides)
+fi
+for site in "${sites[@]}"; do
   printf 'header = "Authorization: Bearer %s"\n' "$(gcloud auth print-access-token)" |
     curl --fail --silent --show-error --config - --request PATCH \
       --header "X-Goog-User-Project: $project" --header 'Content-Type: application/json' \

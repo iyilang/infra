@@ -6,5 +6,8 @@
   "iyi-newsletter": "newsletter",
   "iyi-probe-public": "probe",
   "iyi-probe-internal": "probe",
-  "iyi-packs": "packs"
+  "iyi-packs": "packs",
+  "iyi-try": "try",
+  "iyi-try-runner": "try-runner",
+  "iyi-guides": "guides"
 }

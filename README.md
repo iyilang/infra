@@ -64,6 +64,29 @@ To change a budget, review it in the Cloud Billing console or use the
 `gcloud billing budgets update` command template printed on a mismatch.
 
 The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
+
+## Try and guides readiness
+
+`try_accounts_ready` defaults to false. The Try and Guides runtime-account
+lookups, Cloud Run services, Hosting sites, deploys, smoke checks, and retention
+changes remain disabled until the three accounts exist. After the bootstrap
+preflight and `--apply`, set the repository variable
+`IYI_TRY_ACCOUNTS_READY` to `true` and merge a reviewed infra change. Changing
+the variable alone does not trigger CI. A main-branch push then creates the
+services and their `web.app` sites.
+
+`IYI_TRY_DAILY_RUNNER_SECONDS` sets the front's daily budget; its default is
+36,000 seconds. The front runs one instance and the runner runs at most one
+instance with concurrency one. The budget is in memory and resets on a front
+restart, so it is not a persistent spending limit.
+
+The runner requires Cloud Run invoker IAM and grants the front runtime account
+access. Its ingress is `ALL` because the front calls its `run.app` URL without
+VPC egress; an internal-only setting would reject that path. No VPC egress
+policy is configured, so the runner's per-submission syscall confinement is
+the no-egress control. The deployed probe and the Hosting client-IP boundary
+must pass review before public traffic. The temporary Hosting sites send
+`X-Robots-Tag: noindex, nofollow`; no links or custom domains are created here.
 The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
 
 ## Security and license

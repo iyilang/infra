@@ -11,6 +11,8 @@ Each site has two Firebase Hosting hostnames:
 | Proxy | `https://iyi-proxy.web.app`, `https://iyi-proxy.firebaseapp.com` |
 | Checksum service | `https://iyi-sum.web.app`, `https://iyi-sum.firebaseapp.com` |
 | Probe | `https://iyi-probe.web.app`, `https://iyi-probe.firebaseapp.com` |
+| Try | `https://iyi-try.web.app`, `https://iyi-try.firebaseapp.com` |
+| Guides | `https://iyi-guides.web.app`, `https://iyi-guides.firebaseapp.com` |
 
 Keep responses on both hostnames for every site marked `noindex` while they are temporary. An `X-Robots-Tag: noindex` response header can cover non-HTML responses as well as pages. Do not rely on a `robots.txt` block as a substitute: a crawler must be able to read the response to see its `noindex` instruction.
 

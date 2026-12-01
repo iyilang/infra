@@ -1,0 +1,15 @@
+{
+  "hosting": {
+    "site": "iyi-guides",
+    "public": "empty",
+    "headers": [
+      {"source": "/", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]},
+      {"source": "**", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]}
+    ],
+    "rewrites": [
+      {"source": "/api/**", "run": {"serviceId": "iyi-try", "region": "us-central1"}},
+      {"source": "/mcp", "run": {"serviceId": "iyi-try", "region": "us-central1"}},
+      {"source": "**", "run": {"serviceId": "iyi-guides", "region": "us-central1"}}
+    ]
+  }
+}

@@ -84,6 +84,17 @@ proof. Firebase's documentation calls for a public Cloud Run backend; whether
 Hosting forwards the proof identity to a private backend has not been tested.
 If it does not, the preview check fails closed and no public release follows.
 
+The final apply step attempts to close and verify both services after a failed
+or cancelled run. GitHub cannot guarantee that step after force cancellation,
+runner loss, or an authentication failure. In those cases an authorized
+incident operator must independently use the Cloud Run console to enable
+invoker IAM and restrict ingress to internal for both `iyi-try` and
+`iyi-guides` in `us-central1`. Verify that anonymous requests to both run.app
+health endpoints and both Hosting health endpoints are refused. If either
+remains reachable, contain the public route separately and investigate effective
+IAM and Hosting access. Do not flip `try_accounts_ready` false as containment:
+that asks Terraform to delete the protected Hosting sites.
+
 `IYI_TRY_DAILY_RUNNER_SECONDS` sets the front's daily budget; its default is
 36,000 seconds. The front runs one instance and the runner runs at most one
 instance with concurrency one. The budget is in memory and resets on a front

@@ -21,6 +21,7 @@ if ! terraform -chdir=terraform show -json "$RUNNER_TEMP/try-public.tfplan" >"$R
   exit 1
 fi
 python3 scripts/check-plan.py "$RUNNER_TEMP/try-public-plan.json"
+python3 scripts/check-try-public-plan.py "$RUNNER_TEMP/try-public-plan.json"
 if ! terraform -chdir=terraform apply -input=false -no-color "$RUNNER_TEMP/try-public.tfplan" >"$RUNNER_TEMP/try-public-apply.log" 2>&1; then
   echo 'Try public admission apply failed.' >&2
   python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/try-public-apply.log" || echo 'Diagnostic withheld.'

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.10
 FROM ubuntu:24.04 AS toolchain
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential libsqlite3-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential libsqlite3-dev python3 && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/v0.22.0/install.sh | IYI_VERSION=0.22.0 IYI_PREFIX=/opt/iyi sh
 ENV PATH=/opt/iyi/bin:$PATH
 ENV IYI_CACHE_DIR=/iyi-cache
@@ -8,9 +8,14 @@ ENV IYI_CACHE_DIR=/iyi-cache
 FROM toolchain AS build
 WORKDIR /src
 COPY . .
+COPY --from=infra scripts/catalog_guard.py /tmp/catalog_guard.py
 RUN make check && make test && make build && ./bin/migrate up
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN,required=true <<'UPDATE'
-set -u
+RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN <<'UPDATE'
+set -eu
+if [ -z "${GITHUB_TOKEN:-}" ]; then
+  echo "No authorized catalog token; retaining migration-seeded catalog."
+  exit 0
+fi
 attempt=1
 while [ "$attempt" -le 8 ]; do
   # Each attempt starts from the migrated schema: a half-run never leaves a partial catalog behind.
@@ -19,8 +24,9 @@ while [ "$attempt" -le 8 ]; do
   status=0
   ./bin/update > /tmp/update.log 2>&1 || status=$?
   echo "bin/update attempt $attempt of 8 exit $status"
-  cat /tmp/update.log
+  python3 -c 'import os,sys; data=open("/tmp/update.log", errors="replace").read(65536); print(data.replace(os.environ["GITHUB_TOKEN"], "[redacted]"))'
   if [ "$status" -eq 0 ]; then
+    python3 /tmp/catalog_guard.py data/packs.db
     rm -f /tmp/update.log
     exit 0
   fi

@@ -24,10 +24,9 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     grep -iqE '^x-robots-tag:[[:space:]]*.*noindex' "$tmp/headers" || { echo 'Packs noindex header missing.' >&2; exit 1; }
     grep -Fq '<link rel="canonical" href="https://iyi-packs.web.app/">' "$tmp/body" || { echo 'Packs canonical link missing.' >&2; exit 1; }
     curl --fail --silent --show-error https://iyi-packs.web.app/packages.json >"$tmp/packages.json"
-    jq -e '[.packages[] | select(.distribution == "GitHub")] | length >= 19' "$tmp/packages.json" >/dev/null || { echo 'Packs GitHub catalog has fewer than 19 modules.' >&2; exit 1; }
-    jq -e 'any(.packages[]; .distribution == "GitHub" and .module == "github.com/iyilang/db")' "$tmp/packages.json" >/dev/null || { echo 'Packs catalog is missing iyilang/db.' >&2; exit 1; }
+    python3 scripts/catalog_guard.py --json "$tmp/packages.json"
     curl --fail --silent --show-error https://iyi-packs.web.app/packages/db >"$tmp/db"
-    grep -iq 'readme' "$tmp/db" || { echo 'Packs db README missing.' >&2; exit 1; }
+    grep -Fq '<div class="readme">' "$tmp/db" || { echo 'Packs db README section missing.' >&2; exit 1; }
     status=$(curl --silent --show-error --output "$tmp/deque" --write-out '%{http_code}' https://iyi-packs.web.app/packages/deque)
     [[ "$status" == 200 ]] || { echo "Deque returned HTTP $status." >&2; exit 1; }
     grep -Fq '<h1>Deque</h1>' "$tmp/deque" || { echo 'Deque heading is missing or has an accent span.' >&2; exit 1; }

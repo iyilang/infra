@@ -52,12 +52,11 @@ def resolve(revision):
     return result
 
 
-def allow_packs_secret(name, pin, base_pin, event, token):
-    if not token or name != "packs" or pin["source"] not in PACKS_SOURCES:
-        return False
-    if event == "pull_request":
-        return base_pin is not None and pin == base_pin
-    return event == "push"
+def allow_packs_secret(name, pin, event, ref, token):
+    # Only a push to main may import the catalog with the token. Pull requests and
+    # every other event or ref build token-free, with the migration-seeded catalog.
+    return (bool(token) and name == "packs" and pin["source"] in PACKS_SOURCES
+            and event == "push" and ref == "refs/heads/main")
 
 
 def docker_build_command(tag, dockerfile, context, has_github_token, packs=False):
@@ -81,14 +80,7 @@ def main():
     if sys.argv[1] != "build":
         raise ValueError("expected plan or build")
     event = os.environ.get("GITHUB_EVENT_NAME", "")
-    base_images = {}
-    if event == "pull_request":
-        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
-            base_sha = json.load(event_file)["pull_request"]["base"]["sha"]
-        if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
-            raise ValueError("invalid pull request base")
-        base_raw = git_file(base_sha, "deploy/images.json")
-        base_images = json.loads(base_raw) if base_raw is not None else {}
+    ref = os.environ.get("GITHUB_REF", "")
     previous = resolve(f"{revision}^")
     output = Path(sys.argv[2])
     output.mkdir(parents=True, exist_ok=True)
@@ -96,8 +88,7 @@ def main():
     for name, (pin, tag) in images.items():
         if name in previous and previous[name][1] == tag:
             continue
-        base_pin = base_images.get(name)
-        allowed = allow_packs_secret(name, pin, base_pin, event, os.environ.get(TOKEN_ENV))
+        allowed = allow_packs_secret(name, pin, event, ref, os.environ.get(TOKEN_ENV))
         build_env = os.environ.copy()
         if not allowed:
             build_env.pop(TOKEN_ENV, None)

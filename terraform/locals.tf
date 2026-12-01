@@ -5,7 +5,7 @@ locals {
   service_definitions = {
     iyi-proxy          = { site = "iyi-proxy", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-proxy", args = ["proxy"], env = { SUM_ORIGIN = google_firebase_hosting_site.sites["iyi-sum"].default_url } }
     iyi-sum            = { site = "iyi-sum", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-sum-reader", args = ["sum"], env = {} }
-    iyi-packs          = { site = "iyi-packs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-packs", args = [], env = {} }
+    iyi-packs          = { site = "iyi-packs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-packs", args = [], env = { PACKS_URL = lookup(var.public_base_urls, "iyi-packs", google_firebase_hosting_site.sites["iyi-packs"].default_url), IYI_WEB_ENV = "production" } }
     iyi-probe-public   = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-probe", args = [], env = {} }
     iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe", args = [], env = {} }
   }

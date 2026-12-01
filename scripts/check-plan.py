@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check a saved Terraform plan without printing its contents."""
 import json
+import re
 import sys
 from collections import Counter
 
@@ -121,6 +122,7 @@ def check(plan):
 def summary(plan, errors):
     mode = "initial creation-only" if first_plan(plan) else "subsequent non-destructive"
     counts = Counter()
+    targets = {"create": [], "update": []}
     changes = plan.get("resource_changes", [])
     if isinstance(changes, list):
         for resource in changes:
@@ -129,17 +131,38 @@ def summary(plan, errors):
                 actions = change.get("actions") if isinstance(change, dict) else None
                 if actions == ["create"]:
                     counts["create"] += 1
+                    targets["create"].append(resource)
                 elif actions == ["update"]:
                     counts["update"] += 1
+                    targets["update"].append(resource)
                 elif actions == ["no-op"]:
                     counts["no-op"] += 1
                 else:
                     counts["other"] += 1
     verdict = "rejected" if errors else "accepted"
-    return (
+    message = (
         f"Terraform plan {verdict} ({mode}): {counts['create']} create, "
         f"{counts['update']} update, {counts['no-op']} no-op, {counts['other']} other."
     )
+    # Emit only known resource types and validated resource names, never plan
+    # values. This makes advisory updates reviewable without exposing state.
+    for action in ("create", "update"):
+        labels = []
+        for resource in targets[action]:
+            kind = resource.get("type")
+            if kind not in ALLOWED:
+                labels.append("unexpected-resource")
+                continue
+            after = resource["change"].get("after")
+            after = after if isinstance(after, dict) else {}
+            name = after.get("site_id" if kind == "google_firebase_hosting_site" else "name")
+            if isinstance(name, str) and re.fullmatch(r"iyi-[a-z0-9-]{1,58}", name):
+                labels.append(f"{kind}:{name}")
+            else:
+                labels.append(kind)
+        if labels:
+            message += f" {action.title()} targets: {', '.join(sorted(labels))}."
+    return message
 
 
 def main():

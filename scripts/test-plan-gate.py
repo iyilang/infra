@@ -80,6 +80,9 @@ assert module.check(initial_update)
 assert not module.check(later_update)
 assert "initial creation-only" in module.summary(initial_create, [])
 assert "subsequent non-destructive" in module.summary(later_update, [])
+runner_update = plan("google_cloud_run_v2_service", ["update"], runner, existing=True)
+assert "google_cloud_run_v2_service:iyi-try-runner" in module.summary(runner_update, []), (
+    "plan summary must identify changed Cloud Run resources")
 assert not module.check(plan("google_project_service", ["create"], {
     "project": "iyi-lang", "service": "run.googleapis.com",
 }))

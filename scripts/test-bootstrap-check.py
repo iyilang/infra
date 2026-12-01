@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import pty
 import shlex
 import subprocess
 import sys
@@ -14,6 +15,8 @@ SCRIPT = ROOT / "bootstrap" / "bootstrap.sh"
 MARKER = "managed-by: iyilang/infra bootstrap"
 PROVIDER = "projects/477913052471/locations/global/workloadIdentityPools/iyi-github/providers/github"
 LABELS = {"stack": "iyi", "managed_by": "iyi_infra"}
+NEW_ACCOUNTS = ("iyi-try", "iyi-try-runner", "iyi-guides")
+RUNTIME_EMAIL = "iyi-try-runner@iyi-lang.iam.gserviceaccount.com"
 
 
 def arguments(words):
@@ -59,6 +62,13 @@ def build_fixture():
         "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
     assert not any("serviceAccount:iyi-packs@iyi-lang.iam.gserviceaccount.com" in binding["members"]
                    for bindings in fixture["policies"].values() for binding in bindings)
+    for name in NEW_ACCOUNTS:
+        email = f"{name}@iyi-lang.iam.gserviceaccount.com"
+        key = f"iam service-accounts {email}"
+        assert fixture["policies"][key] == [{"role": "roles/iam.serviceAccountUser",
+            "members": ["serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"]}]
+        assert not any(f"serviceAccount:{email}" in binding["members"]
+                       for bindings in fixture["policies"].values() for binding in bindings)
     return fixture
 
 
@@ -79,8 +89,15 @@ def fake_gcloud(words):
     elif words[:2] == ["services", "list"]:
         print("\n".join(["iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
                          "cloudresourcemanager.googleapis.com", "artifactregistry.googleapis.com",
-                         "secretmanager.googleapis.com", "storage.googleapis.com", "billingbudgets.googleapis.com"]))
+                         "secretmanager.googleapis.com", "storage.googleapis.com", "billingbudgets.googleapis.com",
+                         "cloudbilling.googleapis.com"]))
         return
+    elif words[:3] == ["billing", "projects", "describe"]:
+        account = "XYZ999-XYZ999-XYZ999" if scenario == "billing-other-account" else "ABC123-DEF456-ABC123"
+        result = {"billingEnabled": scenario != "billing-disabled", "billingAccountName": f"billingAccounts/{account}"}
+    elif words[:4] == ["iam", "service-accounts", "keys", "list"]:
+        keyed = "--iam-account=iyi-try-runner@iyi-lang.iam.gserviceaccount.com" in words
+        result = [{"name": "projects/iyi-lang/serviceAccounts/x/keys/y"}] if scenario == "user-managed-key" and keyed else []
     elif words[:3] == ["billing", "budgets", "list"]:
         result = [{"displayName": "iyi-lang monthly alert", "budgetFilter": {"projects": ["projects/477913052471"]},
                    "amount": {"specifiedAmount": {"currencyCode": "USD", "units": "200"}},
@@ -95,6 +112,9 @@ def fake_gcloud(words):
                       "google.subject": "assertion.sub", "attribute.repository": "assertion.repository",
                       "attribute.repo_event": "assertion.repository + ':' + assertion.event_name"}}
     elif words[:3] == ["iam", "service-accounts", "describe"]:
+        if scenario == "missing-new-accounts" and words[3].split("@", 1)[0] in NEW_ACCOUNTS:
+            print("ERROR: NOT_FOUND 404: service account not found", file=sys.stderr)
+            raise SystemExit(1)
         result = {"description": MARKER}
     elif words[:3] == ["storage", "buckets", "describe"]:
         result = {"projectNumber": "477913052471", "location": "US-CENTRAL1", "labels": LABELS,
@@ -116,6 +136,8 @@ def fake_gcloud(words):
                   "cleanupPolicyDryRun": False, "cleanupPolicies": {
                       "retain-recent-images": {"action": "KEEP", "mostRecentVersions": {"keepCount": 5}},
                       "remove-older-images": {"action": "DELETE", "condition": {"olderThan": "2592000s"}}}}
+        if scenario == "registry-cleanup-absent":
+            result["cleanupPolicies"] = {}
         print("Encryption: Google-managed key\nRepository Size: 0.000MB", file=sys.stderr)
     elif words[:2] == ["secrets", "describe"]:
         result = {"labels": LABELS}
@@ -134,8 +156,12 @@ def fake_gcloud(words):
                         binding.pop("condition")
                     else:
                         binding["condition"]["expression"] += " && false"
-        result = {"bindings": [{"role": "roles/owner", "members": "not an array"}]} if scenario == "malformed-policy" else {
-            "bindings": state["policies"].get(key, [])}
+        bindings = state["policies"].get(key, [])
+        if scenario == "account-extra-grant" and key == "iam service-accounts iyi-try-runner@iyi-lang.iam.gserviceaccount.com":
+            bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]
+        if scenario == "project-runtime-role" and key == "projects iyi-lang":
+            bindings = bindings + [{"role": "roles/run.invoker", "members": ["serviceAccount:iyi-try-runner@iyi-lang.iam.gserviceaccount.com"]}]
+        result = {"bindings": [{"role": "roles/owner", "members": "not an array"}]} if scenario == "malformed-policy" else {"bindings": bindings}
     else:
         raise SystemExit(f"fake gcloud rejected non-read or unknown command: {words!r}")
     if scenario == "all-warnings":
@@ -154,6 +180,29 @@ def run_check(fake_dir, scenario):
     return subprocess.run(["/bin/bash", str(SCRIPT), "--check"], cwd=ROOT, env=env, text=True, capture_output=True)
 
 
+def run_apply(fake_dir, scenario, *extra):
+    # apply refuses a non-interactive session, so a pseudo-terminal stands in for the human.
+    primary, secondary = pty.openpty()
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith(("CLOUDSDK_", "GOOGLE_")) and name not in ("CI", "GITHUB_ACTIONS")}
+    env.update(PATH=f"{fake_dir}:/usr/bin:/bin", IYI_BILLING_ACCOUNT="ABC123-DEF456-ABC123",
+               IYI_FAKE_SCENARIO=scenario, IYI_FAKE_STATE=str(Path(fake_dir) / "state.json"))
+    process = subprocess.Popen(["/bin/bash", str(SCRIPT), "--apply", *extra], cwd=ROOT, env=env,
+                               stdin=secondary, stdout=secondary, stderr=secondary, close_fds=True)
+    os.close(secondary)
+    chunks = []
+    while True:
+        try:
+            chunk = os.read(primary, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+    os.close(primary)
+    return process.wait(), b"".join(chunks).decode(errors="replace")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="iyi-bootstrap-check-") as directory:
         fake = Path(directory) / "gcloud"
@@ -166,6 +215,35 @@ def main():
                 raise AssertionError(f"{scenario}: expected a clean check, got exit {result.returncode}\n{result.stderr}\n{result.stdout}")
             if "Bootstrap check: all required resources are present and compatible." not in result.stdout:
                 raise AssertionError(f"{scenario}: missing clean summary")
+        result = run_check(directory, "missing-new-accounts")
+        if result.returncode == 0:
+            raise AssertionError("missing new runtime accounts were accepted")
+        for name in NEW_ACCOUNTS:
+            expected = f"service account {name}@iyi-lang.iam.gserviceaccount.com: ABSENT"
+            if expected not in result.stdout + result.stderr:
+                raise AssertionError(f"missing account not reported: {expected}\n{result.stderr}\n{result.stdout}")
+        for scenario, expected in (
+            ("billing-other-account", "DRIFT: the supplied billing account"),
+            ("billing-disabled", "DRIFT: the supplied billing account"),
+            ("account-extra-grant", f"DRIFT: service account {RUNTIME_EMAIL} grants access beyond"),
+            ("project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("user-managed-key", f"DRIFT: service account {RUNTIME_EMAIL} has a user-managed key"),
+        ):
+            result = run_check(directory, scenario)
+            output = result.stdout + result.stderr
+            if result.returncode == 0 or expected not in output:
+                raise AssertionError(f"{scenario}: accepted drift or omitted its message\n{output}")
+            if "ABC123-DEF456-ABC123" in output or "XYZ999-XYZ999-XYZ999" in output:
+                raise AssertionError(f"{scenario}: printed a billing account ID\n{output}")
+        code, output = run_apply(directory, "registry-warning")
+        if code != 0 or "Repository variables" not in output or "fake gcloud rejected" in output:
+            raise AssertionError(f"converged apply made a write or failed (exit {code})\n{output}")
+        code, output = run_apply(directory, "registry-cleanup-absent")
+        if code == 0 or "--activate-registry-cleanup" not in output or "fake gcloud rejected" in output:
+            raise AssertionError(f"apply activated registry cleanup without the flag (exit {code})\n{output}")
+        code, output = run_apply(directory, "registry-cleanup-absent", "--activate-registry-cleanup")
+        if code == 0 or "fake gcloud rejected" not in output or "set-cleanup-policies" not in output:
+            raise AssertionError(f"flagged apply did not reach the reviewed activation (exit {code})\n{output}")
         for scenario in ("wrong-format", "wrong-label"):
             result = run_check(directory, scenario)
             if result.returncode == 0 or "wrong format or ownership labels" not in result.stderr:

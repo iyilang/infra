@@ -35,10 +35,11 @@ SECRET_READ_ROLE=iyiTerraformSecretRead
 RUN_POLICY_ROLE=iyiRunSetIamPolicy
 APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update'
 PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list'
-RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-newsletter)
-APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com)
+RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-newsletter iyi-try iyi-try-runner iyi-guides)
+APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com cloudbilling.googleapis.com)
 MODE=check
 MODE_SET=0
+ACTIVATE_REGISTRY_CLEANUP=0
 BILLING_ACCOUNT="${IYI_BILLING_ACCOUNT:-}"
 STATUS=0
 PRESENT=0
@@ -48,9 +49,10 @@ CAPTURED=
 CAPTURE_ERROR=
 
 usage() {
-  printf '%s\n' 'Usage: bootstrap.sh [--check | --dry-run | --apply] [--billing-account ACCOUNT]' \
+  printf '%s\n' 'Usage: bootstrap.sh [--check | --dry-run | --apply] [--billing-account ACCOUNT] [--activate-registry-cleanup]' \
     'Default --check is read-only; --dry-run is offline; --apply requires an approved human and gcloud CLI login.' \
-    'For --check and --apply, supply the billing account through IYI_BILLING_ACCOUNT or --billing-account.'
+    'For --check and --apply, supply the billing account through IYI_BILLING_ACCOUNT or --billing-account.' \
+    '--activate-registry-cleanup is valid only with --apply, after reviewing images older than 30 days that deployments and rollbacks still need.'
 }
 
 while (($#)); do
@@ -66,11 +68,13 @@ while (($#)); do
       shift
       ;;
     --billing-account=*) BILLING_ACCOUNT=${1#--billing-account=} ;;
+    --activate-registry-cleanup) ACTIVATE_REGISTRY_CLEANUP=1 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
   shift
 done
+if ((ACTIVATE_REGISTRY_CLEANUP)) && [[ "$MODE" != apply ]]; then usage >&2; exit 2; fi
 if [[ "$MODE" != dry-run ]]; then
   BILLING_ACCOUNT=${BILLING_ACCOUNT#billingAccounts/}
   if [[ ! "$BILLING_ACCOUNT" =~ ^[[:alnum:]]{6}-[[:alnum:]]{6}-[[:alnum:]]{6}$ ]]; then
@@ -263,6 +267,10 @@ ensure_registry_cleanup() {
     printf "  gcloud artifacts repositories set-cleanup-policies %q --project=%q --location=%q --policy=\"\$policy_file\" --no-dry-run --quiet\n" "$REGISTRY" "$PROJECT" "$REGION"
     printf '%s\n' "  rm -f -- \"\$policy_file\""
   else
+    if [[ "$MODE" == apply && "$CREATED" == 0 && "$ACTIVATE_REGISTRY_CLEANUP" != 1 ]]; then
+      drift 'Artifact Registry cleanup policies are absent or disabled. Activating them deletes versions older than 30 days, except the five newest per package. Review the affected images, then re-run with --activate-registry-cleanup.'
+      return 0
+    fi
     policy_file=$(mktemp "${TMPDIR:-/tmp}/iyi-cleanup.XXXXXXXX")
     trap 'rm -f -- "$policy_file"' EXIT
     printf '%s' "$policies" > "$policy_file"
@@ -379,6 +387,90 @@ secret_binding() {
   ensure_binding "secret ${secret}" "$member" "$role" "" \
     gcloud secrets get-iam-policy "$secret" --project="$PROJECT" --format=json -- \
     gcloud secrets add-iam-policy-binding "$secret" --project="$PROJECT"
+}
+
+# A runtime account is reused only when no grant reaches it beyond the deployer's
+# serviceAccountUser binding and it has no user-managed key. Drift is reported for
+# review; this script never removes a grant or key.
+runtime_project_preflight() {
+  local name policy members
+  local -a runtime_members=()
+  if [[ "$MODE" == dry-run ]]; then
+    print_read_command gcloud projects get-iam-policy "$PROJECT" --format=json
+    echo 'Effective preflight: the project policy may name no runtime account as a member.'
+    return 0
+  fi
+  for name in "${RUNTIME_ACCOUNTS[@]}"; do runtime_members+=("serviceAccount:${name}@${PROJECT}.iam.gserviceaccount.com"); done
+  members=$(printf '%s\n' "${runtime_members[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
+  if ! capture_output gcloud projects get-iam-policy "$PROJECT" --format=json --quiet; then
+    printf 'UNREADABLE project IAM policy on %s: %s\n' "$PROJECT" "$CAPTURE_ERROR" >&2
+    exit 1
+  fi
+  policy=$CAPTURED
+  require_iam_policy "project IAM policy on ${PROJECT}" "$policy" || exit 1
+  if ! jq -e --argjson members "$members" \
+    'all(.bindings[]?; all(.members[]?; . as $member | ($members | index($member)) == null))' \
+    <<<"$policy" >/dev/null; then
+    drift "project ${PROJECT} grants a project role to a runtime account; refusing adoption. Review and remove the grant by hand."
+  fi
+}
+
+runtime_account_preflight() {
+  local email=$1 policy keys
+  if [[ "$MODE" == dry-run ]]; then
+    print_read_command gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --format=json
+    print_read_command gcloud iam service-accounts keys list --iam-account="$email" --managed-by=user --project="$PROJECT" --format=json
+    printf 'Effective preflight for %s: its policy may hold only %s serviceAccountUser, unconditionally, and it may have no user-managed key.\n' "$email" "$DEPLOYER"
+    return 0
+  fi
+  if ! capture_output gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --format=json --quiet; then
+    printf 'UNREADABLE IAM policy on service account %s: %s\n' "$email" "$CAPTURE_ERROR" >&2
+    exit 1
+  fi
+  policy=$CAPTURED
+  require_iam_policy "IAM policy on service account ${email}" "$policy" || exit 1
+  if ! jq -e --arg member "$DEPLOYER_MEMBER" \
+    'all(.bindings[]?; .role == "roles/iam.serviceAccountUser" and .condition == null and all(.members[]?; . == $member))' \
+    <<<"$policy" >/dev/null; then
+    drift "service account ${email} grants access beyond the deployer's serviceAccountUser; refusing adoption. Review and remove the grant by hand."
+    return 0
+  fi
+  if ! capture_output gcloud iam service-accounts keys list --iam-account="$email" --managed-by=user --project="$PROJECT" --format=json --quiet; then
+    printf 'UNREADABLE keys on service account %s: %s\n' "$email" "$CAPTURE_ERROR" >&2
+    exit 1
+  fi
+  keys=$CAPTURED
+  require_json "user-managed keys on ${email}" array "$keys" || exit 1
+  if ! jq -e 'length == 0' <<<"$keys" >/dev/null; then
+    drift "service account ${email} has a user-managed key; refusing adoption. Review and delete the key by hand."
+  fi
+}
+
+# The project must be linked to the supplied billing account before any budget
+# change. Mismatches print neither account ID.
+ensure_billing_link() {
+  local -a billing_command=(gcloud billing projects describe "$PROJECT" --format=json --quiet)
+  if [[ "$MODE" == dry-run ]]; then
+    print_read_command "${billing_command[@]}"
+    echo 'Precondition: the project billing account must match the supplied account before any budget change.'
+    return 0
+  fi
+  if [[ "$MODE" == check ]] && ! printf '%s\n' "$enabled" | grep -Fxq cloudbilling.googleapis.com; then
+    echo 'Billing link: UNCHECKED (Cloud Billing API is disabled)'
+    STATUS=1
+    return 0
+  fi
+  if ! capture_output "${billing_command[@]}"; then
+    echo 'Billing link: UNREADABLE. Check the human CLI login and Cloud Billing API access; the account is withheld.' >&2
+    exit 1
+  fi
+  require_json 'billing link' object "$CAPTURED" || exit 1
+  if jq -e --arg expected "billingAccounts/${BILLING_ACCOUNT}" \
+    '.billingEnabled == true and .billingAccountName == $expected' <<<"$CAPTURED" >/dev/null; then
+    echo 'Billing link: PRESENT for the supplied account'
+  else
+    drift "the supplied billing account is not the active billing account of ${PROJECT}; refusing before any budget change"
+  fi
 }
 
 ensure_budget() {
@@ -552,6 +644,7 @@ for api in "${APIS[@]}"; do
   fi
 done
 
+ensure_billing_link
 ensure_budget
 
 ensure_resource "workload identity pool ${POOL}" \
@@ -634,6 +727,7 @@ if ((deployer_present)); then
   fi
   account_binding "$DEPLOYER" "$PUSH_MEMBER" roles/iam.workloadIdentityUser
 fi
+runtime_project_preflight
 for name in "${RUNTIME_ACCOUNTS[@]}"; do
   email="${name}@${PROJECT}.iam.gserviceaccount.com"
   ensure_resource "service account ${email}" \
@@ -644,6 +738,7 @@ for name in "${RUNTIME_ACCOUNTS[@]}"; do
     jq -e --arg marker "$OWNER_MARKER" '.disabled != true and .description == $marker' \
       <<<"$DESCRIPTION" >/dev/null || drift "service account ${email} is disabled or lacks its ownership marker"
   fi
+  if ((PRESENT)); then runtime_account_preflight "$email"; fi
   if ((PRESENT && deployer_present)); then
     account_binding "$email" "$DEPLOYER_MEMBER" roles/iam.serviceAccountUser
   fi
@@ -749,13 +844,13 @@ The billing account is supplied only to the human bootstrap, never to the CI pla
 The PR principal is direct WIF with metadata and state-object read access, not the deployer.
 Principal-set grants trust the whole pool. A provider added or enabled later could match these attributes; restrict pool administration.
 Artifact Registry writer is granted only on ${REGISTRY} after it exists, never project-wide.
-Registry cleanup deletes versions older than 30 days except the five most recent per package; an active older image may be deleted.
+Registry cleanup deletes versions older than 30 days except the five most recent per package; an active older image may be deleted. Apply activates it only with --activate-registry-cleanup.
 No production sum bucket, production secret, secret value, or key version is created.
 Firebase Hosting Admin can modify and delete every Hosting site in the project, including the default site.
 run.services.setIamPolicy applies project-wide and can change access on any Cloud Run service.
 API enablement, Cloud Run creation/updates, and log exclusions are project-wide.
 Deploying code as the individually authorized runtime identities can exercise their data and staging-key access.
-PR access to state may expose any sensitive values stored there. Existing and inherited IAM grants are not audited.
+PR access to state may expose any sensitive values stored there. Inherited organization and folder grants are not audited here; the README operator preflight covers them. Runtime accounts are checked for their own, project, and key grants only.
 EOF
 if [[ "$MODE" == check ]]; then
   if ((STATUS == 0)); then

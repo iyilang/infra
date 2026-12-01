@@ -1,14 +1,8 @@
 # The newsletter's own Cloud SQL instance, dedicated to it. It is not the shared
 # crystal-postgres instance in crystalshards-org.
 #
-# Public IPv4 is on, with no authorized networks and ssl_mode ENCRYPTED_ONLY, so
-# plain TCP is refused. The only client path is the Cloud SQL connector from a
-# Cloud Run service whose runtime account holds roles/cloudsql.client on this
-# instance (granted by bootstrap, with an IAM condition on the instance name).
-#
-# The newsletter user keeps the default cloudsqlsuperuser role. That is accepted
-# because nothing else connects to this instance. It is the reason this differs
-# from the shared-instance plan.
+# Public IPv4 has no authorized networks. Connector access is controlled by IAM.
+# The dedicated instance permits the newsletter user its default cloudsqlsuperuser role.
 resource "google_sql_database_instance" "newsletter" {
   project             = var.project_id
   name                = "iyi-newsletter"
@@ -17,13 +11,14 @@ resource "google_sql_database_instance" "newsletter" {
   deletion_protection = true
 
   settings {
-    tier                  = "db-f1-micro"
-    edition               = "ENTERPRISE"
-    availability_type     = "ZONAL"
-    disk_type             = "PD_SSD"
-    disk_size             = 10
-    disk_autoresize       = true
-    disk_autoresize_limit = 10
+    tier                        = "db-f1-micro"
+    edition                     = "ENTERPRISE"
+    availability_type           = "ZONAL"
+    disk_type                   = "PD_SSD"
+    disk_size                   = 10
+    disk_autoresize             = true
+    disk_autoresize_limit       = 10
+    deletion_protection_enabled = true
 
     ip_configuration {
       ipv4_enabled = true
@@ -31,7 +26,12 @@ resource "google_sql_database_instance" "newsletter" {
     }
 
     backup_configuration {
-      enabled = true
+      enabled                        = true
+      point_in_time_recovery_enabled = false
+      backup_retention_settings {
+        retained_backups = 7
+        retention_unit   = "COUNT"
+      }
     }
 
     maintenance_window {
@@ -49,20 +49,9 @@ resource "google_sql_database_instance" "newsletter" {
 }
 
 resource "google_sql_database" "newsletter" {
-  project  = var.project_id
-  name     = "newsletter"
-  instance = google_sql_database_instance.newsletter.name
+  project         = var.project_id
+  name            = "newsletter"
+  instance        = google_sql_database_instance.newsletter.name
+  deletion_policy = "PREVENT"
 }
 
-resource "google_sql_user" "newsletter" {
-  project  = var.project_id
-  name     = "newsletter"
-  instance = google_sql_database_instance.newsletter.name
-  password = random_password.newsletter.result
-}
-
-# Alphanumeric only, so the password needs no escaping inside the URL.
-resource "random_password" "newsletter" {
-  length  = 40
-  special = false
-}

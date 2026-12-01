@@ -11,11 +11,8 @@ ALLOWED = {
     "google_firebase_hosting_site",
     "google_logging_project_exclusion",
     "google_project_service",
-    "google_secret_manager_secret_version",
     "google_sql_database",
     "google_sql_database_instance",
-    "google_sql_user",
-    "random_password",
 }
 SERVICES = {
     "run.googleapis.com",
@@ -98,6 +95,18 @@ def check(plan):
         if kind in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
+        if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-newsletter":
+            try:
+                for container in after["template"][0]["containers"]:
+                    for env in container.get("env", []):
+                        if env.get("name") in {"DATABASE_URL", "RESEND_API_KEY"}:
+                            expected = {"DATABASE_URL": "iyi-newsletter-database-url",
+                                        "RESEND_API_KEY": "iyi-newsletter-resend-api-key"}[env["name"]]
+                            ref = env["value_source"][0]["secret_key_ref"][0]
+                            if ref.get("secret") != expected or ref.get("version") != "latest":
+                                errors.append("unexpected newsletter secret reference")
+            except (KeyError, IndexError, TypeError):
+                errors.append("invalid newsletter service template")
         if kind == "google_firebase_hosting_site":
             if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs"}:
                 errors.append("unexpected Hosting site")
@@ -105,25 +114,32 @@ def check(plan):
             if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:
                 errors.append("API or project outside the intended scope")
         if kind == "google_sql_database_instance":
-            settings = (after.get("settings") or [{}])[0]
-            network = (settings.get("ip_configuration") or [{}])[0]
-            if (after.get("name") != "iyi-newsletter" or after.get("project") != "iyi-lang"
-                    or after.get("database_version") != "POSTGRES_16" or after.get("deletion_protection") is not True
-                    or network.get("ssl_mode") != "ENCRYPTED_ONLY" or network.get("authorized_networks")):
+            try:
+                settings = after["settings"][0]
+                network = settings["ip_configuration"][0]
+                backups = settings["backup_configuration"][0]
+                unknown = change.get("after_unknown", {})
+                unknown_settings = unknown.get("settings", [{}])
+                unknown_network = (unknown_settings[0].get("ip_configuration", [{}]) if isinstance(unknown_settings, list) else [True])[0]
+                valid = (resource.get("address") == "google_sql_database_instance.newsletter"
+                         and after.get("name") == "iyi-newsletter" and after.get("project") == "iyi-lang"
+                         and after.get("database_version") == "POSTGRES_16" and after.get("deletion_protection") is True
+                         and settings.get("deletion_protection_enabled") is True
+                         and settings.get("tier") == "db-f1-micro" and settings.get("edition") == "ENTERPRISE"
+                         and settings.get("availability_type") == "ZONAL" and settings.get("disk_size") == 10
+                         and settings.get("disk_autoresize_limit") == 10
+                         and backups.get("enabled") is True and network.get("ipv4_enabled") is True
+                         and network.get("ssl_mode") == "ENCRYPTED_ONLY" and network.get("authorized_networks") == []
+                         and isinstance(unknown_network, dict) and not unknown_network.get("authorized_networks"))
+            except (KeyError, IndexError, TypeError, AttributeError):
+                valid = False
+            if not valid:
                 errors.append("unexpected Cloud SQL instance")
         if kind == "google_sql_database":
-            if after.get("project") != "iyi-lang" or after.get("instance") != "iyi-newsletter" or after.get("name") != "newsletter":
+            if (resource.get("address") != "google_sql_database.newsletter" or after.get("project") != "iyi-lang"
+                    or after.get("instance") != "iyi-newsletter" or after.get("name") != "newsletter"
+                    or after.get("deletion_policy") != "PREVENT"):
                 errors.append("unexpected Cloud SQL database")
-        if kind == "google_sql_user":
-            if (after.get("project") != "iyi-lang" or after.get("instance") != "iyi-newsletter"
-                    or after.get("name") != "newsletter" or after.get("type") not in (None, "BUILT_IN")):
-                errors.append("unexpected Cloud SQL user")
-        if kind == "random_password":
-            if after.get("special") is not False or after.get("length") != 40:
-                errors.append("unexpected generated password")
-        if kind == "google_secret_manager_secret_version":
-            if not str(after.get("secret", "")).endswith("/secrets/iyi-newsletter-database-url"):
-                errors.append("unexpected secret version")
     return errors
 
 

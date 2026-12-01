@@ -93,45 +93,56 @@ child_state["prior_state"] = {
 }
 assert not module.check(child_state)
 
-# Newsletter database: the accepted shape, and each property the gate must refuse.
-def instance(*, ssl="ENCRYPTED_ONLY", networks=(), **top):
-    value = {"name": "iyi-newsletter", "project": "iyi-lang", "database_version": "POSTGRES_16",
-             "deletion_protection": True,
-             "settings": [{"tier": "db-f1-micro", "ip_configuration": [{
-                 "ipv4_enabled": True, "ssl_mode": ssl,
-                 "authorized_networks": [{"value": n} for n in networks]}]}]}
-    value.update(top)
-    return value
-
-
-def record(kind, value, actions=("create",), *, existing=False):
-    return plan(kind, list(actions), value, existing=existing)
-
-
-accepted = {
-    "google_sql_database_instance": instance(),
-    "google_sql_database": {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang"},
-    "google_sql_user": {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang", "type": "BUILT_IN"},
-    "random_password": {"special": False, "length": 40},
-    "google_secret_manager_secret_version": {"secret": "projects/477913052471/secrets/iyi-newsletter-database-url"},
+# The policy accepts the dedicated instance and rejects each material deviation.
+import copy
+instance = {
+    "name": "iyi-newsletter", "project": "iyi-lang", "database_version": "POSTGRES_16",
+    "deletion_protection": True,
+    "settings": [{"tier": "db-f1-micro", "edition": "ENTERPRISE", "availability_type": "ZONAL",
+                  "disk_size": 10, "disk_autoresize_limit": 10, "deletion_protection_enabled": True,
+                  "backup_configuration": [{"enabled": True}],
+                  "ip_configuration": [{"ipv4_enabled": True, "ssl_mode": "ENCRYPTED_ONLY",
+                                        "authorized_networks": []}]}],
 }
-for kind, value in accepted.items():
-    assert not module.check(record(kind, value)), kind
-    assert not module.check(record(kind, value, ["no-op"], existing=True)), kind
-    for actions in (["delete"], ["delete", "create"], ["create", "delete"]):
-        assert module.check(record(kind, value, actions, existing=True)), (kind, actions)
+database = {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang", "deletion_policy": "PREVENT"}
+def sql_plan(kind, after, actions=("create",)):
+    candidate = plan(kind, list(actions), after, existing=True)
+    candidate["resource_changes"][0]["address"] = kind + ".newsletter"
+    return candidate
 
-assert module.check(record("google_sql_database_instance", instance(ssl="ALLOW_UNENCRYPTED_AND_ENCRYPTED")))
-assert module.check(record("google_sql_database_instance", instance(networks=["0.0.0.0/0"])))
-for top in ({"deletion_protection": False}, {"database_version": "POSTGRES_15"},
-            {"name": "iyi-other"}, {"project": "another-project"}):
-    assert module.check(record("google_sql_database_instance", instance(**top))), top
-assert module.check(record("google_sql_database", {"name": "postgres", "instance": "iyi-newsletter", "project": "iyi-lang"}))
-assert module.check(record("google_sql_database", {"name": "newsletter", "instance": "crystal-postgres", "project": "iyi-lang"}))
-assert module.check(record("google_sql_user", {"name": "postgres", "instance": "iyi-newsletter", "project": "iyi-lang", "type": "BUILT_IN"}))
-assert module.check(record("google_sql_user", {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang", "type": "CLOUD_IAM_USER"}))
-assert module.check(record("random_password", {"special": True, "length": 40}))
-assert module.check(record("google_secret_manager_secret_version", {"secret": "projects/477913052471/secrets/iyi-sum-staging-signing-key"}))
+for kind, value in (("google_sql_database_instance", instance), ("google_sql_database", database)):
+    assert not module.check(sql_plan(kind, value))
+    for actions in (("delete",), ("delete", "create"), ("create", "delete")):
+        assert module.check(sql_plan(kind, value, actions))
+for field, value in (("tier", "db-custom-16-61440"), ("edition", "ENTERPRISE_PLUS"),
+                     ("deletion_protection_enabled", False), ("disk_size", 100),
+                     ("disk_autoresize_limit", 100), ("availability_type", "REGIONAL")):
+    candidate = copy.deepcopy(instance)
+    candidate["settings"][0][field] = value
+    assert module.check(sql_plan("google_sql_database_instance", candidate)), field
+for field, value in (("ipv4_enabled", False), ("ssl_mode", "ALLOW_UNENCRYPTED_AND_ENCRYPTED"),
+                     ("authorized_networks", [{"value": "0.0.0.0/0"}])):
+    candidate = copy.deepcopy(instance)
+    candidate["settings"][0]["ip_configuration"][0][field] = value
+    assert module.check(sql_plan("google_sql_database_instance", candidate)), field
+candidate = copy.deepcopy(instance)
+candidate["settings"][0]["backup_configuration"][0]["enabled"] = False
+assert module.check(sql_plan("google_sql_database_instance", candidate))
+candidate = sql_plan("google_sql_database_instance", instance)
+candidate["resource_changes"][0]["change"]["after_unknown"] = {"settings": [{"ip_configuration": [{"authorized_networks": True}]}]}
+assert module.check(candidate)
+for kind in ("google_sql_user", "random_password", "google_secret_manager_secret_version", "google_secret_manager_secret"):
+    assert module.check(plan(kind, ["create"], {})), kind
 assert not module.check(plan("google_project_service", ["create"], {"project": "iyi-lang", "service": "sqladmin.googleapis.com"}))
-assert module.check(plan("google_project_service", ["create"], {"project": "iyi-lang", "service": "cloudkms.googleapis.com"}))
+with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
+    import json
+    rollout = json.load(source)
+assert set(rollout) == {"database_ready"} and type(rollout["database_ready"]) is bool
+service = {"name": "iyi-newsletter", "template": [{"containers": [{"env": [
+    {"name": "DATABASE_URL", "value_source": [{"secret_key_ref": [
+        {"secret": "iyi-newsletter-database-url", "version": "latest"}]}]}]}]}]}
+assert not module.check(plan("google_cloud_run_v2_service", ["create"], service))
+wrong = copy.deepcopy(service)
+wrong["template"][0]["containers"][0]["env"][0]["value_source"][0]["secret_key_ref"][0]["secret"] = "projects/other/secrets/iyi-newsletter-database-url"
+assert module.check(plan("google_cloud_run_v2_service", ["create"], wrong))
 print("Plan gate rejects initial updates, deletes, replacements, imports, and unexpected resources.")

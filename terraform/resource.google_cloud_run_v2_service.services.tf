@@ -98,5 +98,5 @@ resource "google_cloud_run_v2_service" "services" {
     }
   }
 
-  depends_on = [google_project_service.iyi["run.googleapis.com"], google_secret_manager_secret_version.newsletter_database]
+  depends_on = [google_project_service.iyi["run.googleapis.com"]]
 }

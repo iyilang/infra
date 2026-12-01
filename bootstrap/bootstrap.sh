@@ -35,8 +35,9 @@ BUCKET_READ_ROLE=iyiTerraformBucketRead
 REGISTRY_READ_ROLE=iyiTerraformRegistryRead
 SECRET_READ_ROLE=iyiTerraformSecretRead
 RUN_POLICY_ROLE=iyiRunSetIamPolicy
-APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update,cloudsql.instances.create,cloudsql.instances.get,cloudsql.instances.list,cloudsql.instances.update,cloudsql.databases.create,cloudsql.databases.get,cloudsql.databases.list,cloudsql.databases.update,cloudsql.users.create,cloudsql.users.list,cloudsql.users.update'
-PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list,cloudsql.instances.get,cloudsql.instances.list,cloudsql.databases.get,cloudsql.databases.list,cloudsql.users.list'
+SQL_INSTANCE_ROLE=iyiNewsletterSqlInstance
+APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update,cloudsql.instances.create,cloudsql.databases.create,cloudsql.databases.get,cloudsql.databases.list,cloudsql.databases.update,cloudsql.users.create,cloudsql.users.list,cloudsql.users.update'
+PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list'
 RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-newsletter)
 APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com sqladmin.googleapis.com)
 MODE=check
@@ -706,6 +707,7 @@ ensure_role "$BUCKET_READ_ROLE" 'storage.buckets.get'
 ensure_role "$REGISTRY_READ_ROLE" 'artifactregistry.repositories.get'
 ensure_role "$SECRET_READ_ROLE" 'secretmanager.secrets.get'
 ensure_role "$RUN_POLICY_ROLE" 'run.services.setIamPolicy'
+ensure_role "$SQL_INSTANCE_ROLE" 'cloudsql.instances.get,cloudsql.instances.update'
 
 # Firebase Hosting does not support custom roles. These predefined roles have
 # project-wide scope. Admin can delete every site, including the default site.
@@ -714,6 +716,11 @@ project_binding "$DEPLOYER_MEMBER" "projects/${PROJECT}/roles/${RUN_POLICY_ROLE}
 project_binding "$DEPLOYER_MEMBER" roles/firebasehosting.admin
 project_binding "$PR_MEMBER" "projects/${PROJECT}/roles/${PLAN_ROLE}"
 project_binding "$PR_MEMBER" roles/firebasehosting.viewer
+ensure_binding "project ${PROJECT}" "$DEPLOYER_MEMBER" "projects/${PROJECT}/roles/${SQL_INSTANCE_ROLE}" \
+  "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
+  gcloud projects get-iam-policy "$PROJECT" --format=json -- \
+  gcloud projects add-iam-policy-binding "$PROJECT" \
+    "--condition=title=newsletter-sql-admin,expression=resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
 ensure_binding "project ${PROJECT}" "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" roles/cloudsql.client \
   "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
   gcloud projects get-iam-policy "$PROJECT" --format=json -- \

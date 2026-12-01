@@ -37,6 +37,7 @@ jobs:
           python3 scripts/test-bootstrap-check.py
           python3 scripts/test-sanitized-log.py
           python3 scripts/test-terraform-state.py
+          python3 scripts/test-newsletter-credential.py
           shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh
 
   build:
@@ -357,6 +358,8 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-apply.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1
           fi
+      - name: Provision newsletter database credential
+        run: python3 scripts/provision-newsletter-db.py
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}

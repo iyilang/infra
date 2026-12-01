@@ -23,3 +23,9 @@ Google provider v8.11.0 supports `invoker_iam_disabled` for Cloud Run. [Google's
 The deployer can create project log exclusions and enable project APIs. Those permissions have project-wide effect. Artifact Registry writer access is scoped to the one bootstrapped repository; state-object access is scoped to the state bucket. CI has no budget permissions. The deployment jobs and the plan gate are not substitutes for those IAM boundaries.
 
 The existing Firebase admin service account holds project-wide token-creator permission. The deployer must not be able to impersonate it. Effective permission checks and the first CI plan remain unproven until the one-time bootstrap has run.
+
+## Newsletter database credential
+
+The database URL is generated only by the trusted main apply job, outside Terraform state. While `deploy/newsletter.json` has `database_ready: false`, each successful apply resets the SQL user's password and then adds a matching secret version. A failure between those steps can leave them mismatched; the service must remain disconnected until another successful apply. When the flag is true, the job only checks that the user and an enabled secret version exist; it cannot prove they match.
+
+To rotate, merge a PR setting the flag to false, wait for its main apply to finish successfully, verify the SQL user and enabled secret version by metadata and confirm the public-pages-only revision is serving, then merge a second PR setting the flag to true. The new revision reads the latest secret. This is a controlled interruption; existing connections may end and a failed first apply must not be followed by enabling the flag. Do not print the password or copy it into Terraform.

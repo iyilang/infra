@@ -57,6 +57,18 @@ def build_fixture():
     newsletter_key = "secrets iyi-newsletter-resend-api-key"
     assert fixture["policies"][newsletter_key] == [{"role": "roles/secretmanager.secretAccessor",
         "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
+    database_key = "secrets iyi-newsletter-database-url"
+    assert sorted((b["role"], m) for b in fixture["policies"][database_key] for m in b["members"]) == sorted([
+        ("roles/secretmanager.secretVersionAdder", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+        ("roles/secretmanager.viewer", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+        ("roles/secretmanager.viewer", "principalSet://iam.googleapis.com/projects/477913052471/locations/global/workloadIdentityPools/iyi-github/attribute.repo_event/iyilang/infra:pull_request"),
+        ("roles/secretmanager.secretAccessor", "serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"),
+    ]), fixture["policies"][database_key]
+    # The only conditional project grant for the database is Cloud SQL Client on the one instance.
+    cloudsql = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/cloudsql.client"]
+    assert cloudsql == [{"role": "roles/cloudsql.client",
+                         "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"],
+                         "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}], cloudsql
     assert not any("serviceAccount:iyi-packs@iyi-lang.iam.gserviceaccount.com" in binding["members"]
                    for bindings in fixture["policies"].values() for binding in bindings)
     return fixture
@@ -79,7 +91,8 @@ def fake_gcloud(words):
     elif words[:2] == ["services", "list"]:
         print("\n".join(["iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
                          "cloudresourcemanager.googleapis.com", "artifactregistry.googleapis.com",
-                         "secretmanager.googleapis.com", "storage.googleapis.com", "billingbudgets.googleapis.com"]))
+                         "secretmanager.googleapis.com", "storage.googleapis.com", "billingbudgets.googleapis.com",
+                         "sqladmin.googleapis.com"]))
         return
     elif words[:3] == ["billing", "budgets", "list"]:
         result = [{"displayName": "iyi-lang monthly alert", "budgetFilter": {"projects": ["projects/477913052471"]},
@@ -175,7 +188,7 @@ def main():
             if result.returncode == 0 or "Binding roles/storage.objectUser on bucket gs://iyi-iyi-lang-sum-staging-objects" not in result.stdout:
                 raise AssertionError(f"{scenario}: accepted missing or incorrect condition\n{result.stderr}\n{result.stdout}")
         result = run_check(directory, "legacy-apply-role")
-        if result.returncode == 0 or "needs the additional job execution permissions" not in result.stderr:
+        if result.returncode == 0 or "custom role iyiTerraformApply needs additional permissions" not in result.stderr:
             raise AssertionError(f"legacy role: failed to identify required update\n{result.stderr}\n{result.stdout}")
         for scenario, expected in (
             ("malformed-config", "UNREADABLE (invalid auth section)"),

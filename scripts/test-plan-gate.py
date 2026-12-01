@@ -92,4 +92,46 @@ child_state["prior_state"] = {
     "values": {"root_module": {"child_modules": [{"resources": [{"mode": "managed"}]}]}}
 }
 assert not module.check(child_state)
+
+# Newsletter database: the accepted shape, and each property the gate must refuse.
+def instance(*, ssl="ENCRYPTED_ONLY", networks=(), **top):
+    value = {"name": "iyi-newsletter", "project": "iyi-lang", "database_version": "POSTGRES_16",
+             "deletion_protection": True,
+             "settings": [{"tier": "db-f1-micro", "ip_configuration": [{
+                 "ipv4_enabled": True, "ssl_mode": ssl,
+                 "authorized_networks": [{"value": n} for n in networks]}]}]}
+    value.update(top)
+    return value
+
+
+def record(kind, value, actions=("create",), *, existing=False):
+    return plan(kind, list(actions), value, existing=existing)
+
+
+accepted = {
+    "google_sql_database_instance": instance(),
+    "google_sql_database": {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang"},
+    "google_sql_user": {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang", "type": "BUILT_IN"},
+    "random_password": {"special": False, "length": 40},
+    "google_secret_manager_secret_version": {"secret": "projects/477913052471/secrets/iyi-newsletter-database-url"},
+}
+for kind, value in accepted.items():
+    assert not module.check(record(kind, value)), kind
+    assert not module.check(record(kind, value, ["no-op"], existing=True)), kind
+    for actions in (["delete"], ["delete", "create"], ["create", "delete"]):
+        assert module.check(record(kind, value, actions, existing=True)), (kind, actions)
+
+assert module.check(record("google_sql_database_instance", instance(ssl="ALLOW_UNENCRYPTED_AND_ENCRYPTED")))
+assert module.check(record("google_sql_database_instance", instance(networks=["0.0.0.0/0"])))
+for top in ({"deletion_protection": False}, {"database_version": "POSTGRES_15"},
+            {"name": "iyi-other"}, {"project": "another-project"}):
+    assert module.check(record("google_sql_database_instance", instance(**top))), top
+assert module.check(record("google_sql_database", {"name": "postgres", "instance": "iyi-newsletter", "project": "iyi-lang"}))
+assert module.check(record("google_sql_database", {"name": "newsletter", "instance": "crystal-postgres", "project": "iyi-lang"}))
+assert module.check(record("google_sql_user", {"name": "postgres", "instance": "iyi-newsletter", "project": "iyi-lang", "type": "BUILT_IN"}))
+assert module.check(record("google_sql_user", {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang", "type": "CLOUD_IAM_USER"}))
+assert module.check(record("random_password", {"special": True, "length": 40}))
+assert module.check(record("google_secret_manager_secret_version", {"secret": "projects/477913052471/secrets/iyi-sum-staging-signing-key"}))
+assert not module.check(plan("google_project_service", ["create"], {"project": "iyi-lang", "service": "sqladmin.googleapis.com"}))
+assert module.check(plan("google_project_service", ["create"], {"project": "iyi-lang", "service": "cloudkms.googleapis.com"}))
 print("Plan gate rejects initial updates, deletes, replacements, imports, and unexpected resources.")

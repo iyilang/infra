@@ -16,9 +16,40 @@ resource "google_cloud_run_v2_service" "services" {
     service_account = data.google_service_account.runtime[each.value.account].email
     timeout         = "60s"
 
+    dynamic "volumes" {
+      for_each = contains(keys(local.service_database), each.key) ? [1] : []
+      content {
+        name = "cloud-sql"
+        cloud_sql_instance {
+          instances = [local.service_database[each.key].connection_name]
+        }
+      }
+    }
+
     containers {
       image = var.service_images[each.key]
       args  = each.value.args
+
+      dynamic "volume_mounts" {
+        for_each = contains(keys(local.service_database), each.key) ? [1] : []
+        content {
+          name       = "cloud-sql"
+          mount_path = "/cloudsql"
+        }
+      }
+
+      dynamic "env" {
+        for_each = try(local.service_database[each.key].secret_env, {})
+        content {
+          name = env.key
+          value_source {
+            secret_key_ref {
+              secret  = env.value
+              version = "latest"
+            }
+          }
+        }
+      }
 
       dynamic "env" {
         for_each = each.value.env
@@ -67,5 +98,5 @@ resource "google_cloud_run_v2_service" "services" {
     }
   }
 
-  depends_on = [google_project_service.iyi["run.googleapis.com"]]
+  depends_on = [google_project_service.iyi["run.googleapis.com"], google_secret_manager_secret_version.newsletter_database]
 }

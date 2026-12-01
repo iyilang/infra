@@ -51,3 +51,9 @@ variable "production_sumdb_key_name" {
     error_message = "Choose the permanent production sumdb key name before enabling the production namespace."
   }
 }
+
+variable "enable_newsletter_resend" {
+  description = "Expose the Resend key to the newsletter only after its secret has an enabled version."
+  type        = bool
+  default     = false
+}

@@ -11,9 +11,15 @@ ALLOWED = {
     "google_firebase_hosting_site",
     "google_logging_project_exclusion",
     "google_project_service",
+    "google_secret_manager_secret_version",
+    "google_sql_database",
+    "google_sql_database_instance",
+    "google_sql_user",
+    "random_password",
 }
 SERVICES = {
     "run.googleapis.com",
+    "sqladmin.googleapis.com",
 }
 
 
@@ -98,6 +104,26 @@ def check(plan):
         if kind == "google_project_service":
             if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:
                 errors.append("API or project outside the intended scope")
+        if kind == "google_sql_database_instance":
+            settings = (after.get("settings") or [{}])[0]
+            network = (settings.get("ip_configuration") or [{}])[0]
+            if (after.get("name") != "iyi-newsletter" or after.get("project") != "iyi-lang"
+                    or after.get("database_version") != "POSTGRES_16" or after.get("deletion_protection") is not True
+                    or network.get("ssl_mode") != "ENCRYPTED_ONLY" or network.get("authorized_networks")):
+                errors.append("unexpected Cloud SQL instance")
+        if kind == "google_sql_database":
+            if after.get("project") != "iyi-lang" or after.get("instance") != "iyi-newsletter" or after.get("name") != "newsletter":
+                errors.append("unexpected Cloud SQL database")
+        if kind == "google_sql_user":
+            if (after.get("project") != "iyi-lang" or after.get("instance") != "iyi-newsletter"
+                    or after.get("name") != "newsletter" or after.get("type") not in (None, "BUILT_IN")):
+                errors.append("unexpected Cloud SQL user")
+        if kind == "random_password":
+            if after.get("special") is not False or after.get("length") != 40:
+                errors.append("unexpected generated password")
+        if kind == "google_secret_manager_secret_version":
+            if not str(after.get("secret", "")).endswith("/secrets/iyi-newsletter-database-url"):
+                errors.append("unexpected secret version")
     return errors
 
 

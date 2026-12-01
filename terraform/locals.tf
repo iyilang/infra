@@ -27,6 +27,19 @@ locals {
     if try(length(trimspace(var.service_images[name])) > 0, false)
   }
 
+  # Cloud SQL instance and Secret Manager env for a service, keyed by service
+  # name. Kept beside service_definitions so no existing entry changes shape.
+  # A service with no entry gets neither; iyi-newsletter has one.
+  service_database = {
+    iyi-newsletter = {
+      connection_name = google_sql_database_instance.newsletter.connection_name
+      secret_env = merge(
+        { DATABASE_URL = data.google_secret_manager_secret.newsletter_database.secret_id },
+        var.enable_newsletter_resend ? { RESEND_API_KEY = "iyi-newsletter-resend-api-key" } : {},
+      )
+    }
+  }
+
   custom_domains = {
     iyi-proxy = "proxy.iyi.dev"
     iyi-sum   = "sum.iyi.dev"

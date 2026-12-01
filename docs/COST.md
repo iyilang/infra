@@ -10,6 +10,7 @@ These controls describe proposed infrastructure, not observed production billing
   The human bootstrap needs billing-account budget-list and budget-create access. It leaves an incompatible existing budget unchanged for human review.
 - Immutable public responses use `Cache-Control: public, max-age=31536000, immutable, s-maxage=31536000`. The probe measures whether Hosting caches them; no CDN result is assumed before measurement.
 - [Hosting version retention](../scripts/set-hosting-retention.sh) requests a limit of 10 finalized versions per site after an approved deployment. The API operation and actual retention have not yet been exercised.
+- [Newsletter database](../terraform/resource.google_sql_database_instance.newsletter.tf) is a dedicated `db-f1-micro` shared-core instance (POSTGRES_16, 10 GB SSD with autoresize capped at 10 GB, one zone, no read replicas). Google lists it at $0.0105 per hour, about $7.67 for a 730-hour month, on the public pricing page's default region. The us-central1 price was not checked against the regional table. Storage, backups, and network are billed separately; none is priced here. Shared-core instances are not covered by the Cloud SQL SLA. Deletion protection stays on, and no authorized networks are set.
 
 ## Privilege boundaries
 

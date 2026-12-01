@@ -43,7 +43,7 @@ exit 1
 UPDATE
 
 FROM ubuntu:24.04
-RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 app
+RUN for attempt in 1 2 3; do apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 && break; if [ "$attempt" -eq 3 ]; then echo "runtime apt failed on all 3 attempts" >&2; exit 1; fi; echo "runtime apt attempt $attempt failed; retrying in 10 seconds" >&2; sleep 10; done && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 app
 WORKDIR /app
 COPY --from=build /src/bin/packs /usr/local/bin/packs
 COPY --from=build /src/public/ ./public/

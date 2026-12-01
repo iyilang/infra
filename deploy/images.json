@@ -4,5 +4,11 @@
     "commit": "38da5be2232b439aa3fe54fb7d7a6878c353eded",
     "context": "probe",
     "dockerfile": "probe/Dockerfile"
+  },
+  "packs": {
+    "source": "https://github.com/iyilang/packs.git",
+    "commit": "f4ebe391c2ed010eede39c7357dad86648f74159",
+    "context": ".",
+    "dockerfile": "infra:images/packs/Dockerfile"
   }
 }

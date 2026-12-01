@@ -50,6 +50,13 @@ for the repository variables. A maintainer can set them with the printed
 at runtime. The script does not write it to local files or logs; Google Cloud
 may retain billing resource names in its own audit logs.
 
+Before `--apply`, and before re-running it against a project that already has runtime accounts, complete this operator preflight. The script reads what it can and reports drift; it cannot read inherited grants, so steps 2 and 4 are manual.
+
+1. Billing link. `gcloud billing projects describe iyi-lang --format=json` must show `billingEnabled: true` and the billing account you will supply. The script enables the Cloud Billing API it reads, then refuses any other account before changing the budget, without printing either ID.
+2. Inherited grants. `gcloud projects get-ancestors iyi-lang --format=json` lists the organization and folders above the project. For each one, run `gcloud organizations get-iam-policy ORGANIZATION_ID --format=json` or `gcloud resource-manager folders get-iam-policy FOLDER_ID --format=json`. No binding may name a runtime account (`iyi-try`, `iyi-try-runner`, `iyi-guides`, or any account in the script) as a member.
+3. Runtime accounts. `--check` reports as drift any project role on a runtime account, any account grant beyond the deployer's `roles/iam.serviceAccountUser`, and any user-managed key. Review each by hand. The script never removes a grant or key.
+4. Registry cleanup. `gcloud artifacts repositories describe iyi --project=iyi-lang --location=us-central1 --format=json` should show active cleanup policies. If they are absent or in dry-run mode, `--apply` stops. Pass `--activate-registry-cleanup` only after reviewing images older than 30 days that deployments and rollbacks still use, because activation deletes them.
+
 The budget belongs to the human bootstrap rather than the CI identity because
 it is administered through the billing account. Re-running the bootstrap
 checks the existing budget and refuses an incompatible or ambiguous match.
@@ -57,6 +64,29 @@ To change a budget, review it in the Cloud Billing console or use the
 `gcloud billing budgets update` command template printed on a mismatch.
 
 The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
+
+## Try and guides readiness
+
+`try_accounts_ready` defaults to false. The Try and Guides runtime-account
+lookups, Cloud Run services, Hosting sites, deploys, smoke checks, and retention
+changes remain disabled until the three accounts exist. After the bootstrap
+preflight and `--apply`, set the repository variable
+`IYI_TRY_ACCOUNTS_READY` to `true` and merge a reviewed infra change. Changing
+the variable alone does not trigger CI. A main-branch push then creates the
+services and their `web.app` sites.
+
+`IYI_TRY_DAILY_RUNNER_SECONDS` sets the front's daily budget; its default is
+36,000 seconds. The front runs one instance and the runner runs at most one
+instance with concurrency one. The budget is in memory and resets on a front
+restart, so it is not a persistent spending limit.
+
+The runner requires Cloud Run invoker IAM and grants the front runtime account
+access. Its ingress is `ALL` because the front calls its `run.app` URL without
+VPC egress; an internal-only setting would reject that path. No VPC egress
+policy is configured, so the runner's per-submission syscall confinement is
+the no-egress control. The deployed probe and the Hosting client-IP boundary
+must pass review before public traffic. The temporary Hosting sites send
+`X-Robots-Tag: noindex, nofollow`; no links or custom domains are created here.
 The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
 
 ## Security and license

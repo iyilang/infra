@@ -27,15 +27,19 @@ jobs:
           version: '580.0.0'
       - name: Validate without cloud credentials
         run: |
-          terraform -chdir=terraform fmt -check -recursive
+          terraform -chdir=terraform fmt -check -diff -recursive
           terraform -chdir=terraform init -backend=false -input=false
           terraform -chdir=terraform validate
           python3 scripts/test-plan-gate.py
           python3 scripts/test-images.py
+          python3 scripts/test-check-docs.py
+          python3 scripts/test-catalog-guard.py
           python3 scripts/test-workflow-gate.py
           python3 scripts/check-bootstrap-gcloud-help.py
           python3 scripts/test-bootstrap-check.py
           python3 scripts/test-sanitized-log.py
+          python3 scripts/test-try-readiness.py
+          python3 scripts/test-try-probes.py
           python3 scripts/test-terraform-state.py
           python3 scripts/test-newsletter-credential.py
           shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh
@@ -50,6 +54,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Build changed pinned images
+        env:
+          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
         run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -72,6 +78,8 @@ jobs:
       TF_VAR_custom_domains_enabled: ${{ vars.IYI_CUSTOM_DOMAINS_ENABLED || 'false' }}
       TF_VAR_production_namespace_ready: ${{ vars.IYI_PRODUCTION_NAMESPACE_READY || 'false' }}
       TF_VAR_production_sumdb_key_name: ${{ vars.IYI_PRODUCTION_SUMDB_KEY_NAME || '' }}
+      TF_VAR_try_accounts_ready: ${{ vars.IYI_TRY_ACCOUNTS_READY || 'false' }}
+      TF_VAR_try_daily_runner_seconds: ${{ vars.IYI_TRY_DAILY_RUNNER_SECONDS || '36000' }}
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -209,6 +217,8 @@ jobs:
       TF_VAR_custom_domains_enabled: ${{ vars.IYI_CUSTOM_DOMAINS_ENABLED || 'false' }}
       TF_VAR_production_namespace_ready: ${{ vars.IYI_PRODUCTION_NAMESPACE_READY || 'false' }}
       TF_VAR_production_sumdb_key_name: ${{ vars.IYI_PRODUCTION_SUMDB_KEY_NAME || '' }}
+      TF_VAR_try_accounts_ready: ${{ vars.IYI_TRY_ACCOUNTS_READY || 'false' }}
+      TF_VAR_try_daily_runner_seconds: ${{ vars.IYI_TRY_DAILY_RUNNER_SECONDS || '36000' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

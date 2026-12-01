@@ -18,9 +18,27 @@
     "dockerfile": "probe/Dockerfile"
   },
   "packs": {
-    "source": "https://github.com/iyilang/packs.git",
-    "commit": "f4ebe391c2ed010eede39c7357dad86648f74159",
+    "source": "https://github.com/jwaldrip/packs.git",
+    "commit": "d9c0b24fc54984564820aadd357e57629fb9668b",
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
+  },
+  "try": {
+    "source": "https://github.com/iyilang/try.git",
+    "commit": "d0274a626ece4b0ec78d9d3640e0b039fc5cf263",
+    "context": ".",
+    "dockerfile": "Dockerfile"
+  },
+  "try-runner": {
+    "source": "https://github.com/iyilang/try.git",
+    "commit": "d0274a626ece4b0ec78d9d3640e0b039fc5cf263",
+    "context": ".",
+    "dockerfile": "runner/Dockerfile"
+  },
+  "guides": {
+    "source": "https://github.com/iyilang/guides.git",
+    "commit": "3f8ceb6e7da4bb052c0121312667ff7143cda10c",
+    "context": ".",
+    "dockerfile": "Dockerfile"
   }
 }

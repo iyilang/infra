@@ -57,3 +57,18 @@ variable "enable_newsletter_resend" {
   type        = bool
   default     = false
 }
+variable "try_accounts_ready" {
+  description = "Enable Try and Guides only after the runtime accounts have been bootstrapped."
+  type        = bool
+  default     = false
+}
+
+variable "try_daily_runner_seconds" {
+  description = "Try's daily runner-second budget; the front resets its counter at UTC midnight."
+  type        = number
+  default     = 36000
+  validation {
+    condition     = var.try_daily_runner_seconds > 0 && var.try_daily_runner_seconds <= 2147483647 && floor(var.try_daily_runner_seconds) == var.try_daily_runner_seconds
+    error_message = "The Try daily runner budget must be a positive 32-bit integer."
+  }
+}

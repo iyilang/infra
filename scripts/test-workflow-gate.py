@@ -59,8 +59,70 @@ for repo, event, head_repo, allowed in (
 
 require("id-token: write" not in validate and "google-github-actions/auth" not in validate,
         "credential-free validation must not request a cloud identity")
-require("contents: read" in build and "id-token" not in build and "google-github-actions/auth" not in build,
+require("id-token" not in build and "google-github-actions/auth" not in build,
         "image builds must not request a cloud identity")
+
+BUILD_PERMISSIONS = {"contents": "read"}
+
+
+def job_permissions(body):
+    # The job's `permissions:` block parsed as a map; None when absent or duplicated.
+    match = re.search(r"(?m)^    permissions:[ \t]*\n((?:^      [^\n]+\n)+)", body)
+    if not match:
+        return None
+    perms = {}
+    for line in match.group(1).splitlines():
+        key, sep, value = line.strip().partition(":")
+        if not sep or key in perms:
+            return None
+        perms[key] = value.strip()
+    return perms
+
+
+require(job_permissions(build) == BUILD_PERMISSIONS,
+        "image build must hold exactly the permissions {contents: read}")
+# Inert negative fixtures: each must fail the same exact-map check.
+require(job_permissions(build.replace("      contents: read\n", "      contents: read\n      issues: write\n", 1)) != BUILD_PERMISSIONS,
+        "permission gate must reject an extra permission")
+require(job_permissions(build.replace("      contents: read\n", "      contents: write\n", 1)) != BUILD_PERMISSIONS,
+        "permission gate must reject a broadened permission")
+require(job_permissions(build.replace("    permissions:\n      contents: read\n", "", 1)) != BUILD_PERMISSIONS,
+        "permission gate must reject an absent permissions block")
+def build_token_is_scoped(body, full_workflow):
+    step = re.search(r"(?ms)^      - name: Build changed pinned images\n(.*?)(?=^      - |\Z)", body)
+    checkout = re.search(r"(?ms)^      - uses: actions/checkout@[^\n]+\n(.*?)(?=^      - |\Z)", body)
+    expected = "          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}"
+    prefix = full_workflow.split("\njobs:", 1)[0]
+    workflow_env = re.findall(r"(?ms)^env:\n(.*?)(?=^[^ \n]|\Z)", prefix)
+    if not step or not checkout or len(workflow_env) != 1:
+        return False
+    if workflow_env[0].strip() != "TF_IN_AUTOMATION: 'true'":
+        return False
+    if not re.search(r"(?m)^          persist-credentials: false$", checkout.group(1)):
+        return False
+    if re.findall(r"(?m)^[ \t]*env:[ \t]*$", body) != ["        env:"]:
+        return False
+    if expected not in step.group(1) or body.count(expected) != 1:
+        return False
+    env_block = re.search(r"(?ms)^        env:\n(.*?)(?=^        [A-Za-z_-]+:|\Z)", step.group(1))
+    if not env_block or env_block.group(1).strip() != expected.strip():
+        return False
+    # No other context references or environment keys in the build step.
+    without = body.replace(expected, "")
+    return not re.search(r"(?i)github\s*(?:\.|\[)\s*['\"]?token|secrets\s*(?:\.|\[)|(?:^|\n)\s*[A-Z][A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD)\s*:", without)
+
+
+require(build_token_is_scoped(build, workflow), "build must receive only its step-scoped GitHub token")
+require(not build_token_is_scoped(build.replace("IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}", "IMAGE_BUILD_GITHUB_TOKEN: ${{ github.token }}"), workflow),
+        "build gate must reject the token without the push-to-main condition")
+require(not build_token_is_scoped(build.replace("persist-credentials: false", "persist-credentials: true"), workflow),
+        "build gate must reject persistent checkout credentials")
+require(not build_token_is_scoped(build.replace("fetch-depth: 0", "fetch-depth: 0\n        env:\n          SECOND: ${{ secrets['EXTRA'] }}"), workflow),
+        "build gate must reject credentials on another step")
+require(not build_token_is_scoped(build, workflow.replace("TF_IN_AUTOMATION: 'true'", "TF_IN_AUTOMATION: 'true'\n  EXTRA: ${{ secrets['EXTRA'] }}")),
+        "build gate must reject inherited workflow credentials")
+require(not build_token_is_scoped(build.replace("IMAGE_BUILD_GITHUB_TOKEN:", "SECOND: ${{ secrets['EXTRA'] }}\n          IMAGE_BUILD_GITHUB_TOKEN:"), workflow),
+        "build gate must reject a second credential on the build step")
 require("scripts/images.py build" in build and "actions/upload-artifact@" in build,
         "image build must publish its artifact")
 require("id-token: write" in plan and "pull-requests: write" in plan,
@@ -104,6 +166,8 @@ require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi(?:
 require("TF_LOG" not in workflow, "Terraform debug logging may expose credentials")
 require("python3 scripts/test-sanitized-log.py" in validate and "python3 scripts/test-terraform-state.py" in validate,
         "credential-free validation must exercise log redaction and state preflight")
+require("python3 scripts/test-check-docs.py" in validate,
+        "credential-free validation must exercise the docs page check")
 require("python3 scripts/check-terraform-state.py" in plan and
         "IYI_STATE_TOKEN: ${{ steps.preinit_auth.outputs.auth_token }}" in plan,
         "PR state preflight must use the existing direct-WIF identity")
@@ -183,6 +247,7 @@ require("GITHUB_REPOSITORY" in deploy and "iyilang/infra" in deploy and
         "GITHUB_EVENT_NAME" in deploy and "refs/heads/main" in deploy,
         "Hosting script must refuse forks and non-main or non-push execution")
 for required in ("iyi-probe-public", "probe/firebase.json", "hosting/packs.firebase.json",
-                 "hosting/newsletter.firebase.json", "hosting/proxy.firebase.json", "hosting/sum.firebase.json", "noindex"):
+                 "hosting/newsletter.firebase.json", "hosting/proxy.firebase.json", "hosting/sum.firebase.json",
+                 "hosting/try.firebase.json", "hosting/guides.firebase.json", "noindex"):
     require(required in deploy, f"Hosting deployment is missing {required}")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")

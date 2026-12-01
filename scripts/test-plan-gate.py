@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the first-plan and non-destructive plan policies."""
+import copy
 import importlib.util
 from pathlib import Path
 
@@ -23,6 +24,51 @@ def plan(kind, actions, after, *, existing=False):
     return result
 
 
+# The runner must remain private even if a later change alters its resource.
+runner = {
+    "name": "iyi-try-runner",
+    "invoker_iam_disabled": False,
+    "scaling": [{"max_instance_count": 1}],
+    "template": [{"max_instance_request_concurrency": 1}],
+}
+for key, value in (
+    ("invoker_iam_disabled", True),
+    ("invoker_iam_disabled", None),
+    ("scaling", [{"max_instance_count": 2}]),
+    ("template", [{"max_instance_request_concurrency": 2}]),
+    ("template", []),
+):
+    bad_runner = copy.deepcopy(runner)
+    bad_runner[key] = value
+    assert module.check(plan("google_cloud_run_v2_service", ["create"], bad_runner)), (
+        "unsafe runner must be rejected", key, value)
+assert not module.check(plan("google_cloud_run_v2_service", ["create"], runner))
+
+# Only the front account can receive invoker on this exact runner.
+invoker = {
+    "name": "iyi-try-runner",
+    "project": "iyi-lang",
+    "role": "roles/run.invoker",
+    "member": "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com",
+}
+assert not module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], invoker))
+for key, value in (
+    ("name", "iyi-guides"),
+    ("project", "another-project"),
+    ("role", "roles/run.admin"),
+    ("member", "allUsers"),
+    ("member", "allAuthenticatedUsers"),
+    ("member", "serviceAccount:iyi-guides@iyi-lang.iam.gserviceaccount.com"),
+    ("member", None),
+):
+    bad_invoker = dict(invoker)
+    bad_invoker[key] = value
+    assert module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], bad_invoker)), (
+        "unexpected runner invoker must be rejected", key, value)
+
+for site_id in ("iyi-try", "iyi-guides"):
+    assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": site_id}))
+
 site = {"site_id": "iyi-proxy"}
 initial_create = plan("google_firebase_hosting_site", ["create"], site)
 initial_noop = plan("google_firebase_hosting_site", ["no-op"], site)
@@ -34,6 +80,20 @@ assert module.check(initial_update)
 assert not module.check(later_update)
 assert "initial creation-only" in module.summary(initial_create, [])
 assert "subsequent non-destructive" in module.summary(later_update, [])
+runner_update = plan("google_cloud_run_v2_service", ["update"], runner, existing=True)
+assert "google_cloud_run_v2_service:iyi-try-runner" in module.summary(runner_update, []), (
+    "plan summary must identify changed Cloud Run resources")
+image_update = plan("google_cloud_run_v2_service", ["update"], {
+    "name": "iyi-packs", "template": [{"containers": [{"image": "example:tag"}]}],
+}, existing=True)
+image_update["resource_changes"][0]["change"]["before"] = {
+    "name": "iyi-packs", "template": [{"containers": [{"image": "example@sha256:digest"}]}],
+}
+assert "image reference" in module.summary(image_update, []), "image-only updates must be identified"
+env_update = copy.deepcopy(image_update)
+env_update["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"] = [{"name": "X", "value": "secret"}]
+assert "non-image fields" in module.summary(env_update, []), "other template changes must be identified"
+assert "secret" not in module.summary(env_update, []), "plan values must stay private"
 assert not module.check(plan("google_project_service", ["create"], {
     "project": "iyi-lang", "service": "run.googleapis.com",
 }))
@@ -43,7 +103,7 @@ assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_
 
 # Hosting site IDs must never be deleted or replaced in either order.
 for existing in (False, True):
-    for site_id in ("iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"):
+    for site_id in ("iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter", "iyi-try", "iyi-guides"):
         for actions in (["delete"], ["delete", "create"], ["create", "delete"]):
             candidate = plan("google_firebase_hosting_site", actions, {"site_id": site_id}, existing=existing)
             assert module.check(candidate), (existing, site_id, actions)

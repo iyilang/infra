@@ -71,7 +71,11 @@ invalid_plans.append(output_changed)
 for field, value in (("image", "new"), ("service_account", "changed"), ("timeout", "1s")):
     candidate = copy.deepcopy(plan)
     runner = runner_change()
-    runner["change"]["after"]["template"][0][field] = value
+    runner["change"]["after"] = copy.deepcopy(runner["change"]["before"])
+    if field == "image":
+        runner["change"]["after"]["template"][0]["containers"][0]["image"] = value
+    else:
+        runner["change"]["after"]["template"][0][field] = value
     candidate["resource_changes"].append(runner)
     invalid_plans.append(candidate)
 assert all(guard.check(candidate) for candidate in invalid_plans), "all non-admission changes must be rejected"

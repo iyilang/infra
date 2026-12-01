@@ -7,26 +7,16 @@ if jq -e 'has("iyi-probe-public")' <<<"$images" >/dev/null; then
   echo 'Probe health: ok'
 fi
 if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
-  curl --fail --silent --show-error https://iyi-packs.web.app/health
-fi
-if jq -e 'has("iyi-newsletter")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    base=https://iyi-newsletter.web.app
-    curl --fail --silent --show-error "$base/health" > "$tmp/health"
-    [[ $(cat "$tmp/health") == ok ]] || { echo 'Newsletter health did not return ok.' >&2; exit 1; }
-    status=$(curl --silent --show-error -D "$tmp/headers" -o "$tmp/home" -w '%{http_code}' "$base/")
-    [[ "$status" == 200 ]] || { echo "Newsletter home returned $status." >&2; exit 1; }
-    grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers"
-    if grep -Eiq 'https?://' "$tmp/home"; then
-      echo 'Newsletter home contains an absolute HTTP URL.' >&2; exit 1
-    fi
-    curl --fail --silent --show-error "$base/archive" > "$tmp/archive"
-    grep -Fq 'No issues have been sent yet.' "$tmp/archive"
-    status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "$base/fonts/courier-prime-latin-400-normal.woff2")
-    [[ "$status" == 200 ]] || { echo "Newsletter font returned $status." >&2; exit 1; }
-    echo 'Newsletter smoke checks passed.'
+    curl --fail --silent --show-error https://iyi-packs.web.app/health >"$tmp/health"
+    printf ok | cmp -s - "$tmp/health" || { echo 'Packs health did not return ok.' >&2; exit 1; }
+    status=$(curl --silent --show-error --output "$tmp/body" --dump-header "$tmp/headers" --write-out '%{http_code}' https://iyi-packs.web.app/)
+    [[ "$status" == 200 ]] || { echo "Packs returned HTTP $status." >&2; exit 1; }
+    grep -iqE '^x-robots-tag:[[:space:]]*.*noindex' "$tmp/headers" || { echo 'Packs noindex header missing.' >&2; exit 1; }
+    grep -Fq '<link rel="canonical" href="https://iyi-packs.web.app/">' "$tmp/body" || { echo 'Packs canonical link missing.' >&2; exit 1; }
+    echo 'Packs health and homepage: ok'
   )
 fi
 if jq -e 'has("iyi-proxy") and has("iyi-sum")' <<<"$images" >/dev/null; then
@@ -55,4 +45,24 @@ if jq -e 'has("iyi-proxy") and has("iyi-sum")' <<<"$images" >/dev/null; then
   grep -q '^— sum-staging.iyi.dev ' "$tmp/latest"
   curl --fail --silent --show-error "$proxy/sumdb/sum-staging.iyi.dev/supported" > /dev/null
   echo 'Proxy and staging sum smoke checks passed; signature verification requires a trusted key.'
+fi
+if jq -e 'has("iyi-newsletter")' <<<"$images" >/dev/null; then
+  (
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    base=https://iyi-newsletter.web.app
+    curl --fail --silent --show-error "$base/health" > "$tmp/health"
+    [[ $(cat "$tmp/health") == ok ]] || { echo 'Newsletter health did not return ok.' >&2; exit 1; }
+    status=$(curl --silent --show-error -D "$tmp/headers" -o "$tmp/home" -w '%{http_code}' "$base/")
+    [[ "$status" == 200 ]] || { echo "Newsletter home returned $status." >&2; exit 1; }
+    grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers"
+    if grep -Eiq 'https?://' "$tmp/home"; then
+      echo 'Newsletter home contains an absolute HTTP URL.' >&2; exit 1
+    fi
+    curl --fail --silent --show-error "$base/archive" > "$tmp/archive"
+    grep -Fq 'No issues have been sent yet.' "$tmp/archive"
+    status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "$base/fonts/courier-prime-latin-400-normal.woff2")
+    [[ "$status" == 200 ]] || { echo "Newsletter font returned $status." >&2; exit 1; }
+    echo 'Newsletter smoke checks passed.'
+  )
 fi

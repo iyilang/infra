@@ -166,6 +166,8 @@ require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi(?:
 require("TF_LOG" not in workflow, "Terraform debug logging may expose credentials")
 require("python3 scripts/test-sanitized-log.py" in validate and "python3 scripts/test-terraform-state.py" in validate,
         "credential-free validation must exercise log redaction and state preflight")
+require("python3 scripts/test-check-docs.py" in validate,
+        "credential-free validation must exercise the docs page check")
 require("python3 scripts/check-terraform-state.py" in plan and
         "IYI_STATE_TOKEN: ${{ steps.preinit_auth.outputs.auth_token }}" in plan,
         "PR state preflight must use the existing direct-WIF identity")

@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
+curl() {
+  local arg url=
+  for arg in "$@"; do
+    [[ "$arg" == https://* ]] && url=$arg
+  done
+  command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
+}
 images=${TF_VAR_service_images:?TF_VAR_service_images is required}
 if jq -e 'has("iyi-probe-public")' <<<"$images" >/dev/null; then
   result=$(curl --fail --silent --show-error https://iyi-probe.web.app/public/_probe/health)
@@ -35,8 +42,15 @@ if jq -e 'has("iyi-proxy") and has("iyi-sum")' <<<"$images" >/dev/null; then
   printf '%s\n' v0.1.0 v0.1.1 v0.2.0 v0.3.0 v0.4.0 v0.5.0 v0.6.0 > "$tmp/expected"
   curl --fail --silent --show-error "$proxy/github.com/iyilang/db/@v/list" > "$tmp/list"
   diff -u "$tmp/expected" "$tmp/list"
-  printf '%s\n' v0.1.0 v0.1.1 v0.1.2 v0.1.3 v0.1.4 v0.2.0 v0.2.1 v0.3.0 > "$tmp/expected"
-  curl --fail --silent --show-error "$proxy/github.com/!tuntii/kilim/@v/list" > "$tmp/list"
+  # All kilim versions were refused because their module paths do not match.
+  kilim="$proxy/github.com/!tuntii/kilim/@v/list"
+  status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "$kilim")
+  [[ "$status" == 404 ]] || { echo "$kilim returned $status, not 404." >&2; exit 1; }
+  printf '%s\n' v0.2.0 v0.2.1 v0.3.0 v0.3.1 v0.4.0 v0.5.0 v0.6.0 > "$tmp/expected"
+  curl --fail --silent --show-error "$proxy/github.com/iyilang/pg/@v/list" > "$tmp/list"
+  diff -u "$tmp/expected" "$tmp/list"
+  printf '%s\n' v0.2.0 v0.3.0 v0.3.1 v0.4.0 v0.5.0 v0.6.0 > "$tmp/expected"
+  curl --fail --silent --show-error "$proxy/github.com/iyilang/sqlite/@v/list" > "$tmp/list"
   diff -u "$tmp/expected" "$tmp/list"
   status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "$proxy/github.com/iyilang/nope/@v/list")
   [[ "$status" == 404 ]] || { echo "Unknown module returned $status, not 404." >&2; exit 1; }

@@ -264,4 +264,6 @@ require("TF_VAR_try_public_access: 'false'" in apply,
         "each apply must begin with Try public access disabled")
 require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
         "private preview proof must use scoped service identities")
+require("TF_VAR_try_public_access: ${{ steps.try_release.outputs.public || 'false' }}" in apply,
+        "Hosting must use the checked public-release step output")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")

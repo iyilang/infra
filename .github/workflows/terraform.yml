@@ -414,12 +414,15 @@ jobs:
           id_token_audience: ${{ steps.try_audiences.outputs.guides }}
           id_token_include_email: true
       - name: Prove and release Try services
+        id: try_release
         if: ${{ env.TF_VAR_try_accounts_ready == 'true' }}
         env:
           IYI_TRY_PROOF_TOKEN: ${{ steps.try_proof_auth.outputs.id_token }}
           IYI_GUIDES_PROOF_TOKEN: ${{ steps.guides_proof_auth.outputs.id_token }}
         run: bash scripts/try-proof-release.sh
       - name: Deploy Hosting
+        env:
+          TF_VAR_try_public_access: ${{ steps.try_release.outputs.public || 'false' }}
         run: bash scripts/deploy.sh
       - name: Run configured ingestion jobs
         run: |

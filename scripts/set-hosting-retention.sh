@@ -7,9 +7,9 @@ if [[ "$project" != iyi-lang ]]; then
   exit 2
 fi
 
-# Only the three owned sites are addressed. A token is passed through stdin,
+# Only the owned sites are addressed. A token is passed through stdin,
 # not a command-line argument or file. The API mask changes no other setting.
-for site in iyi-proxy iyi-sum iyi-probe; do
+for site in iyi-proxy iyi-sum iyi-probe iyi-packs; do
   printf 'header = "Authorization: Bearer %s"\n' "$(gcloud auth print-access-token)" |
     curl --fail --silent --show-error --config - --request PATCH \
       --header "X-Goog-User-Project: $project" --header 'Content-Type: application/json' \

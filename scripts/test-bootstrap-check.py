@@ -14,6 +14,7 @@ SCRIPT = ROOT / "bootstrap" / "bootstrap.sh"
 MARKER = "managed-by: iyilang/infra bootstrap"
 PROVIDER = "projects/477913052471/locations/global/workloadIdentityPools/iyi-github/providers/github"
 LABELS = {"stack": "iyi", "managed_by": "iyi_infra"}
+NEW_ACCOUNTS = ("iyi-try", "iyi-try-runner", "iyi-guides")
 
 
 def arguments(words):
@@ -59,6 +60,13 @@ def build_fixture():
         "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
     assert not any("serviceAccount:iyi-packs@iyi-lang.iam.gserviceaccount.com" in binding["members"]
                    for bindings in fixture["policies"].values() for binding in bindings)
+    for name in NEW_ACCOUNTS:
+        email = f"{name}@iyi-lang.iam.gserviceaccount.com"
+        key = f"iam service-accounts {email}"
+        assert fixture["policies"][key] == [{"role": "roles/iam.serviceAccountUser",
+            "members": ["serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"]}]
+        assert not any(f"serviceAccount:{email}" in binding["members"]
+                       for bindings in fixture["policies"].values() for binding in bindings)
     return fixture
 
 
@@ -95,6 +103,9 @@ def fake_gcloud(words):
                       "google.subject": "assertion.sub", "attribute.repository": "assertion.repository",
                       "attribute.repo_event": "assertion.repository + ':' + assertion.event_name"}}
     elif words[:3] == ["iam", "service-accounts", "describe"]:
+        if scenario == "missing-new-accounts" and words[3].split("@", 1)[0] in NEW_ACCOUNTS:
+            print("ERROR: NOT_FOUND 404: service account not found", file=sys.stderr)
+            raise SystemExit(1)
         result = {"description": MARKER}
     elif words[:3] == ["storage", "buckets", "describe"]:
         result = {"projectNumber": "477913052471", "location": "US-CENTRAL1", "labels": LABELS,
@@ -166,6 +177,13 @@ def main():
                 raise AssertionError(f"{scenario}: expected a clean check, got exit {result.returncode}\n{result.stderr}\n{result.stdout}")
             if "Bootstrap check: all required resources are present and compatible." not in result.stdout:
                 raise AssertionError(f"{scenario}: missing clean summary")
+        result = run_check(directory, "missing-new-accounts")
+        if result.returncode == 0:
+            raise AssertionError("missing new runtime accounts were accepted")
+        for name in NEW_ACCOUNTS:
+            expected = f"service account {name}@iyi-lang.iam.gserviceaccount.com: ABSENT"
+            if expected not in result.stdout + result.stderr:
+                raise AssertionError(f"missing account not reported: {expected}\n{result.stderr}\n{result.stdout}")
         for scenario in ("wrong-format", "wrong-label"):
             result = run_check(directory, scenario)
             if result.returncode == 0 or "wrong format or ownership labels" not in result.stderr:

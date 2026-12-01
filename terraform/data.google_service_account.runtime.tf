@@ -5,6 +5,7 @@ data "google_service_account" "runtime" {
     "iyi-sum-sequencer",
     "iyi-ingest",
     "iyi-probe",
+    "iyi-packs",
   ])
 
   project    = var.project_id

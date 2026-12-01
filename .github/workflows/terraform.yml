@@ -31,12 +31,31 @@ jobs:
           terraform -chdir=terraform init -backend=false -input=false
           terraform -chdir=terraform validate
           python3 scripts/test-plan-gate.py
+          python3 scripts/test-images.py
           python3 scripts/test-workflow-gate.py
           python3 scripts/check-bootstrap-gcloud-help.py
           python3 scripts/test-bootstrap-check.py
           python3 scripts/test-sanitized-log.py
           python3 scripts/test-terraform-state.py
           shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh
+
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build changed pinned images
+        run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iyi-images
+          path: ${{ runner.temp }}/iyi-images
+          retention-days: 1
+
 
   plan:
     if: ${{ github.repository == 'iyilang/infra' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -47,7 +66,7 @@ jobs:
       pull-requests: write
     env:
       IYI_WIF_PROVIDER: ${{ vars.IYI_WIF_PROVIDER }}
-      IYI_SERVICE_IMAGES: ${{ vars.IYI_SERVICE_IMAGES || '{}' }}
+      # Planned image tags derive solely from the committed pins.
       TF_VAR_public_base_urls: ${{ vars.IYI_PUBLIC_BASE_URLS || '{}' }}
       TF_VAR_custom_domains_enabled: ${{ vars.IYI_CUSTOM_DOMAINS_ENABLED || 'false' }}
       TF_VAR_production_namespace_ready: ${{ vars.IYI_PRODUCTION_NAMESPACE_READY || 'false' }}
@@ -82,17 +101,7 @@ jobs:
           terraform_wrapper: false
       - name: Prepare planned images
         run: |
-          [[ "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Invalid pull request revision.'; exit 1; }
-          image="us-central1-docker.pkg.dev/iyi-lang/iyi/probe:$PR_HEAD_SHA"
-          if ! images=$(jq -ce --arg image "$image" '
-            if type == "object" and all(.[]; type == "string") then
-              . + {"iyi-probe-public": $image, "iyi-probe-internal": $image}
-            else error("invalid service images") end
-          ' <<<"$IYI_SERVICE_IMAGES" 2>"$RUNNER_TEMP/iyi-images-error.log"); then
-            echo '::error::IYI_SERVICE_IMAGES must be a JSON object of service names to image strings.'
-            python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-images-error.log" || echo 'Diagnostic output withheld: it could not be sanitized.'
-            exit 1
-          fi
+          images=$(python3 scripts/images.py plan)
           printf 'TF_VAR_service_images=%s\n' "$images" >> "$GITHUB_ENV"
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         id: preinit_auth
@@ -183,7 +192,7 @@ jobs:
 
   apply:
     if: ${{ github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: validate
+    needs: [validate, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -195,7 +204,6 @@ jobs:
       IYI_WIF_PROVIDER: ${{ vars.IYI_WIF_PROVIDER }}
       IYI_PROJECT_ID: ${{ vars.IYI_PROJECT_ID }}
       IYI_DEPLOYER_SERVICE_ACCOUNT: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-      IYI_SERVICE_IMAGES: ${{ vars.IYI_SERVICE_IMAGES || '{}' }}
       TF_VAR_public_base_urls: ${{ vars.IYI_PUBLIC_BASE_URLS || '{}' }}
       TF_VAR_custom_domains_enabled: ${{ vars.IYI_CUSTOM_DOMAINS_ENABLED || 'false' }}
       TF_VAR_production_namespace_ready: ${{ vars.IYI_PRODUCTION_NAMESPACE_READY || 'false' }}
@@ -277,44 +285,31 @@ jobs:
             fi
             echo 'Created a staging signing key version.'
           fi
-      - name: Verify registry and build probe image
-        run: |
-          if ! gcloud artifacts repositories describe iyi --project="$IYI_PROJECT_ID" --location=us-central1 --format='value(name)' >"$RUNNER_TEMP/iyi-registry.log" 2>&1; then
-            echo '::error::Cannot read the iyi Artifact Registry repository. Check bootstrap and deployer access.'
-            python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-registry.log" || echo 'Diagnostic output withheld: it could not be sanitized.'
-            exit 1
-          fi
-          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
-          image="us-central1-docker.pkg.dev/iyi-lang/iyi/probe:$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          printf 'PROBE_IMAGE_TAG=%s\n' "$image" >> "$GITHUB_ENV"
-          docker build --tag "$image" probe
-      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          project_id: ${{ vars.IYI_PROJECT_ID }}
-          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
-          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-      - name: Push probe image
+          name: iyi-images
+          path: ${{ runner.temp }}/iyi-images
+      - name: Load and push pinned images
         run: |
-          docker push "$PROBE_IMAGE_TAG"
-      - name: Prepare deployment images
+          gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+          if [[ -f "$RUNNER_TEMP/iyi-images/images.tar" ]]; then
+            docker load -i "$RUNNER_TEMP/iyi-images/images.tar"
+          fi
+          while IFS= read -r image; do
+            if ! gcloud artifacts docker images describe "$image" --format='value(image_summary.digest)' > /dev/null 2>&1; then
+              docker push "$image"
+            fi
+          done < <(jq -r '.[]' "$RUNNER_TEMP/iyi-images/tags.json")
+      - name: Resolve pinned image digests
         run: |
-          if ! digest=$(gcloud artifacts docker images describe "$PROBE_IMAGE_TAG" --format='value(image_summary.digest)' 2>"$RUNNER_TEMP/iyi-digest-error.log"); then
-            echo '::error::Cannot resolve the pushed probe image digest. Check Artifact Registry reader access.'
-            python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-digest-error.log" || echo 'Diagnostic output withheld: it could not be sanitized.'
-            exit 1
-          fi
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo '::error::Artifact Registry returned an invalid probe image digest.'; exit 1; }
-          image="us-central1-docker.pkg.dev/iyi-lang/iyi/probe@$digest"
-          if ! images=$(jq -ce --arg image "$image" '
-            if type == "object" and all(.[]; type == "string") then
-              . + {"iyi-probe-public": $image, "iyi-probe-internal": $image}
-            else error("invalid service images") end
-          ' <<<"$IYI_SERVICE_IMAGES" 2>"$RUNNER_TEMP/iyi-images-error.log"); then
-            echo '::error::IYI_SERVICE_IMAGES must be a JSON object of service names to image strings.'
-            python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-images-error.log" || echo 'Diagnostic output withheld: it could not be sanitized.'
-            exit 1
-          fi
-          printf 'TF_VAR_service_images=%s\n' "$images" >> "$GITHUB_ENV"
+          images=$(python3 scripts/images.py plan)
+          resolved='{}'
+          while IFS=$'\t' read -r service image; do
+            digest=$(gcloud artifacts docker images describe "$image" --format='value(image_summary.digest)')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Invalid image digest.' >&2; exit 1; }
+            resolved=$(jq -c --arg service "$service" --arg image "${image%:*}@$digest" '. + {($service): $image}' <<<"$resolved")
+          done < <(jq -r 'to_entries[] | [.key, .value] | @tsv' <<<"$images")
+          printf 'TF_VAR_service_images=%s\n' "$resolved" >> "$GITHUB_ENV"
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -369,6 +364,15 @@ jobs:
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
       - name: Deploy Hosting
         run: bash scripts/deploy.sh
+      - name: Run configured ingestion jobs
+        run: |
+          for job in iyi-ingest iyi-sum-sequencer; do
+            if jq -e --arg job "$job" 'has($job)' <<<"$TF_VAR_service_images" >/dev/null; then
+              gcloud run jobs execute "$job" --project="$IYI_PROJECT_ID" --region=us-central1 --wait
+            fi
+          done
+      - name: Smoke deployed services
+        run: bash scripts/smoke.sh
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}

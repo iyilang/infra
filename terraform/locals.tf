@@ -1,12 +1,13 @@
 locals {
-  sites = toset(["iyi-proxy", "iyi-sum", "iyi-probe"])
+  sites = toset(["iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs"])
 
   # Only explicitly supplied, nonempty images are deployed.
   service_definitions = {
-    iyi-proxy          = { site = "iyi-proxy", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-proxy" }
-    iyi-sum            = { site = "iyi-sum", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-sum-reader" }
-    iyi-probe-public   = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-probe" }
-    iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe" }
+    iyi-proxy          = { site = "iyi-proxy", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-proxy", args = ["proxy"], env = { SUM_ORIGIN = google_firebase_hosting_site.sites["iyi-sum"].default_url } }
+    iyi-sum            = { site = "iyi-sum", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-sum-reader", args = ["sum"], env = {} }
+    iyi-packs          = { site = "iyi-packs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-packs", args = [], env = {} }
+    iyi-probe-public   = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-probe", args = [], env = {} }
+    iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe", args = [], env = {} }
   }
 
   enabled_services = {
@@ -15,8 +16,10 @@ locals {
   }
 
   job_definitions = {
-    iyi-ingest        = "iyi-ingest"
-    iyi-sum-sequencer = "iyi-sum-sequencer"
+    iyi-ingest = { account = "iyi-ingest", args = ["ingest"], env = {} }
+    iyi-sum-sequencer = { account = "iyi-sum-sequencer", args = ["sequence"], env = {
+      PROXY_ORIGIN = try(google_cloud_run_v2_service.services["iyi-proxy"].uri, "")
+    } }
   }
 
   enabled_jobs = {

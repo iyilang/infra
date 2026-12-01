@@ -93,7 +93,7 @@ def check(plan):
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
         if kind == "google_firebase_hosting_site":
-            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe"}:
+            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs"}:
                 errors.append("unexpected Hosting site")
         if kind == "google_project_service":
             if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:

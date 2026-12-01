@@ -17,6 +17,9 @@ assert first == images.resolve("HEAD")["packs"][1]
 assert first.endswith("-" + first.rsplit("-", 1)[1])
 files["images/packs/Dockerfile"] += b"LABEL changed=yes\n"
 assert first != images.resolve("HEAD")["packs"][1]
+pin["context"] = "."
+files["deploy/images.json"] = json.dumps({"packs": pin}).encode()
+assert images.resolve("HEAD")["packs"]
 pin["context"] = "../escape"
 files["deploy/images.json"] = json.dumps({"packs": pin}).encode()
 try:

@@ -61,6 +61,21 @@ require("id-token: write" not in validate and "google-github-actions/auth" not i
         "credential-free validation must not request a cloud identity")
 require("contents: read" in build and "id-token" not in build and "google-github-actions/auth" not in build,
         "image builds must not request a cloud identity")
+def build_token_is_scoped(body):
+    step = re.search(r"(?ms)^      - name: Build changed pinned images\n(.*?)(?=^      - |\Z)", body)
+    if not step:
+        return False
+    expected = "          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.token }}"
+    return (body.count(expected) == 1 and expected in step.group(1)
+            and len(re.findall(r"(?i)token|secrets\.", body)) == 2
+            and re.search(r"(?ms)^    permissions:\n      contents: read\n    steps:", body) is not None)
+
+
+require(build_token_is_scoped(build), "build must receive only its step-scoped GitHub token")
+require(not build_token_is_scoped(build.replace("${{ github.token }}", "${{ secrets.OTHER }}")),
+        "build token gate must reject a different secret")
+require(not build_token_is_scoped(build + "\n    env:\n      OTHER_TOKEN: value\n"),
+        "build token gate must reject additional tokens")
 require("scripts/images.py build" in build and "actions/upload-artifact@" in build,
         "image build must publish its artifact")
 require("id-token: write" in plan and "pull-requests: write" in plan,

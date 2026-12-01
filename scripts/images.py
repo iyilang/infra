@@ -45,6 +45,13 @@ def resolve(revision):
     return result
 
 
+def docker_build_command(tag, dockerfile, context, has_github_token):
+    command = ["docker", "build", "--tag", tag, "--file", str(dockerfile)]
+    if has_github_token:
+        command += ["--secret", "id=github_token,env=IMAGE_BUILD_GITHUB_TOKEN"]
+    return command + [str(context)]
+
+
 def main():
     revision = os.environ.get("GITHUB_SHA", "HEAD")
     images = resolve(revision)
@@ -68,7 +75,8 @@ def main():
             subprocess.run(["git", "clone", "--no-checkout", "--filter=blob:none", pin["source"], str(source)], check=True)
             subprocess.run(["git", "-C", str(source), "checkout", "--detach", pin["commit"]], check=True)
             dockerfile = ROOT / pin["dockerfile"][6:] if pin["dockerfile"].startswith("infra:") else source / pin["dockerfile"]
-            subprocess.run(["docker", "build", "--tag", tag, "--file", str(dockerfile), str(source / pin["context"])], check=True)
+            subprocess.run(docker_build_command(tag, dockerfile, source / pin["context"],
+                                                bool(os.environ.get("IMAGE_BUILD_GITHUB_TOKEN"))), check=True)
         tags.append(tag)
     (output / "tags.json").write_text(json.dumps(tags))
     if tags:

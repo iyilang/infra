@@ -49,6 +49,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Build changed pinned images
+        env:
+          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

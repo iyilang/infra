@@ -28,4 +28,10 @@ except ValueError:
     pass
 else:
     raise AssertionError("unsafe path accepted")
+without_token = images.docker_build_command("image", "Dockerfile", ".", False)
+with_token = images.docker_build_command("image", "Dockerfile", ".", True)
+assert "--secret" not in without_token
+assert with_token == without_token[:-1] + ["--secret", "id=github_token,env=IMAGE_BUILD_GITHUB_TOKEN", "."]
+assert not any(arg.startswith("--build-arg") for arg in with_token)
+assert not any(arg.startswith("--build-arg") for arg in without_token)
 print("Pinned tags are deterministic, change with inputs, and reject unsafe paths.")

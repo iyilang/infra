@@ -181,6 +181,8 @@ def fake_gcloud(words):
             bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]
         if scenario == "project-runtime-role" and key == "projects iyi-lang":
             bindings = bindings + [{"role": "roles/run.invoker", "members": ["serviceAccount:iyi-try-runner@iyi-lang.iam.gserviceaccount.com"]}]
+        if scenario == "newsletter-unscoped-role" and key == "projects iyi-lang":
+            bindings = bindings + [{"role": "roles/cloudsql.client", "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
         result = {"bindings": [{"role": "roles/owner", "members": "not an array"}]} if scenario == "malformed-policy" else {"bindings": bindings}
     else:
         raise SystemExit(f"fake gcloud rejected non-read or unknown command: {words!r}")
@@ -247,6 +249,7 @@ def main():
             ("billing-disabled", "DRIFT: the supplied billing account"),
             ("account-extra-grant", f"DRIFT: service account {RUNTIME_EMAIL} grants access beyond"),
             ("project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("newsletter-unscoped-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
             ("user-managed-key", f"DRIFT: service account {RUNTIME_EMAIL} has a user-managed key"),
         ):
             result = run_check(directory, scenario)

@@ -156,11 +156,12 @@ assert not module.check(child_state)
 # The policy accepts the dedicated instance and rejects each material deviation.
 import copy
 instance = {
-    "name": "iyi-newsletter", "project": "iyi-lang", "database_version": "POSTGRES_16",
+    "name": "iyi-newsletter", "project": "iyi-lang", "region": "us-central1", "database_version": "POSTGRES_16",
     "deletion_protection": True,
     "settings": [{"tier": "db-f1-micro", "edition": "ENTERPRISE", "availability_type": "ZONAL",
                   "disk_size": 10, "disk_autoresize_limit": 10, "deletion_protection_enabled": True,
-                  "backup_configuration": [{"enabled": True}],
+                  "backup_configuration": [{"enabled": True, "point_in_time_recovery_enabled": False,
+                     "backup_retention_settings": [{"retained_backups": 7, "retention_unit": "COUNT"}]}],
                   "ip_configuration": [{"ipv4_enabled": True, "ssl_mode": "ENCRYPTED_ONLY",
                                         "authorized_networks": []}]}],
 }
@@ -188,6 +189,14 @@ for field, value in (("ipv4_enabled", False), ("ssl_mode", "ALLOW_UNENCRYPTED_AN
     assert module.check(sql_plan("google_sql_database_instance", candidate), database_provision=True), field
 candidate = copy.deepcopy(instance)
 candidate["settings"][0]["backup_configuration"][0]["enabled"] = False
+assert module.check(sql_plan("google_sql_database_instance", candidate), database_provision=True)
+for field, value in (("point_in_time_recovery_enabled", True),
+                     ("backup_retention_settings", [{"retained_backups": 1, "retention_unit": "COUNT"}])):
+    candidate = copy.deepcopy(instance)
+    candidate["settings"][0]["backup_configuration"][0][field] = value
+    assert module.check(sql_plan("google_sql_database_instance", candidate), database_provision=True), field
+candidate = copy.deepcopy(instance)
+candidate["region"] = "us-east1"
 assert module.check(sql_plan("google_sql_database_instance", candidate), database_provision=True)
 candidate = sql_plan("google_sql_database_instance", instance)
 candidate["resource_changes"][0]["change"]["after_unknown"] = {"settings": [{"ip_configuration": [{"authorized_networks": True}]}]}

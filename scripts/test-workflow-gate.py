@@ -266,4 +266,12 @@ require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
         "private preview proof must use scoped service identities")
 require("TF_VAR_try_public_access: ${{ steps.try_release.outputs.public || 'false' }}" in apply,
         "Hosting must use the checked public-release step output")
+containment = re.search(r"(?ms)^      - name: Close Try after failed or cancelled release\n(.*?)(?=^      - |\Z)", apply)
+require(containment is not None and
+        "if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}" in containment.group(1),
+        "final containment must cover failed and cancelled runs")
+require(apply.rfind("      - name: Close Try after failed or cancelled release") >
+        apply.rfind("      - name: Provision newsletter database credential") and
+        not re.search(r"(?m)^      - (?:name|uses):", apply[containment.end():]),
+        "containment must be the final apply step")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")

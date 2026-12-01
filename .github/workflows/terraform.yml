@@ -433,9 +433,6 @@ jobs:
           done
       - name: Smoke deployed services
         run: bash scripts/smoke.sh
-      - name: Close Try after failed release
-        if: ${{ failure() && env.TF_VAR_try_accounts_ready == 'true' }}
-        run: bash scripts/try-quarantine.sh
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -445,3 +442,12 @@ jobs:
         run: bash scripts/set-hosting-retention.sh
       - name: Provision newsletter database credential
         run: python3 scripts/provision-newsletter-db.py
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - name: Close Try after failed or cancelled release
+        if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}
+        run: bash scripts/try-quarantine.sh

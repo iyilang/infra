@@ -19,3 +19,30 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     echo 'Packs health and homepage: ok'
   )
 fi
+if jq -e 'has("iyi-proxy") and has("iyi-sum")' <<<"$images" >/dev/null; then
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  proxy=https://iyi-proxy.web.app
+  sum=https://iyi-sum.web.app
+  zip="$proxy/github.com/iyilang/db/@v/v0.5.0.zip"
+  curl --fail --silent --show-error --head "$zip" > "$tmp/headers"
+  grep -Eiq '^cache-control:.*immutable' "$tmp/headers"
+  grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers"
+  length=$(awk 'BEGIN { IGNORECASE = 1 } tolower($1) == "content-length:" { gsub("\r", "", $2); print $2 }' "$tmp/headers")
+  [[ "$length" =~ ^[0-9]+$ ]] || { echo 'Archive Content-Length missing.' >&2; exit 1; }
+  curl --fail --silent --show-error "$zip" -o "$tmp/archive"
+  [[ $(wc -c < "$tmp/archive" | tr -d ' ') == "$length" ]] || { echo 'Archive length mismatch.' >&2; exit 1; }
+  printf '%s\n' v0.1.0 v0.1.1 v0.2.0 v0.3.0 v0.4.0 v0.5.0 v0.6.0 > "$tmp/expected"
+  curl --fail --silent --show-error "$proxy/github.com/iyilang/db/@v/list" > "$tmp/list"
+  diff -u "$tmp/expected" "$tmp/list"
+  printf '%s\n' v0.1.0 v0.1.1 v0.1.2 v0.1.3 v0.1.4 v0.2.0 v0.2.1 v0.3.0 > "$tmp/expected"
+  curl --fail --silent --show-error "$proxy/github.com/!tuntii/kilim/@v/list" > "$tmp/list"
+  diff -u "$tmp/expected" "$tmp/list"
+  status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "$proxy/github.com/iyilang/nope/@v/list")
+  [[ "$status" == 404 ]] || { echo "Unknown module returned $status, not 404." >&2; exit 1; }
+  curl --fail --silent --show-error "$sum/latest" > "$tmp/latest"
+  grep -qx 'sum-staging.iyi.dev' "$tmp/latest"
+  grep -q '^— sum-staging.iyi.dev ' "$tmp/latest"
+  curl --fail --silent --show-error "$proxy/sumdb/sum-staging.iyi.dev/supported" > /dev/null
+  echo 'Proxy and staging sum smoke checks passed; signature verification requires a trusted key.'
+fi

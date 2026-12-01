@@ -32,6 +32,8 @@ jobs:
           terraform -chdir=terraform validate
           python3 scripts/test-plan-gate.py
           python3 scripts/test-images.py
+          python3 scripts/test-check-docs.py
+          python3 scripts/test-catalog-guard.py
           python3 scripts/test-workflow-gate.py
           python3 scripts/check-bootstrap-gcloud-help.py
           python3 scripts/test-bootstrap-check.py
@@ -49,6 +51,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Build changed pinned images
+        env:
+          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
         run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

@@ -60,6 +60,26 @@ def build_fixture():
     newsletter_key = "secrets iyi-newsletter-resend-api-key"
     assert fixture["policies"][newsletter_key] == [{"role": "roles/secretmanager.secretAccessor",
         "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
+    database_key = "secrets iyi-newsletter-database-url"
+    assert sorted((b["role"], m) for b in fixture["policies"][database_key] for m in b["members"]) == sorted([
+        ("roles/secretmanager.secretVersionAdder", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+        ("roles/secretmanager.viewer", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+        ("roles/secretmanager.secretAccessor", "serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"),
+    ]), fixture["policies"][database_key]
+    # The only conditional project grant for the database is Cloud SQL Client on the one instance.
+    cloudsql = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/cloudsql.client"]
+    assert cloudsql == [{"role": "roles/cloudsql.client",
+                         "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"],
+                         "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}], cloudsql
+    sql_role = fixture["roles"]["iyiNewsletterSqlInstance"]
+    assert set(sql_role) == {"cloudsql.instances.update"}
+    assert not any(p.startswith("cloudsql.") for p in fixture["roles"]["iyiTerraformPlanRead"])
+    assert not any(p in fixture["roles"]["iyiTerraformApply"] for p in sql_role)
+    scoped = [b for b in fixture["policies"]["projects iyi-lang"]
+              if b["role"] == "projects/iyi-lang/roles/iyiNewsletterSqlInstance"]
+    assert scoped == [{"role": "projects/iyi-lang/roles/iyiNewsletterSqlInstance",
+                       "members": ["serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"],
+                       "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}]
     assert not any("serviceAccount:iyi-packs@iyi-lang.iam.gserviceaccount.com" in binding["members"]
                    for bindings in fixture["policies"].values() for binding in bindings)
     for name in NEW_ACCOUNTS:
@@ -90,7 +110,7 @@ def fake_gcloud(words):
         print("\n".join(["iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
                          "cloudresourcemanager.googleapis.com", "artifactregistry.googleapis.com",
                          "secretmanager.googleapis.com", "storage.googleapis.com", "billingbudgets.googleapis.com",
-                         "cloudbilling.googleapis.com"]))
+                         "cloudbilling.googleapis.com", "sqladmin.googleapis.com"]))
         return
     elif words[:3] == ["billing", "projects", "describe"]:
         account = "XYZ999-XYZ999-XYZ999" if scenario == "billing-other-account" else "ABC123-DEF456-ABC123"
@@ -161,6 +181,8 @@ def fake_gcloud(words):
             bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]
         if scenario == "project-runtime-role" and key == "projects iyi-lang":
             bindings = bindings + [{"role": "roles/run.invoker", "members": ["serviceAccount:iyi-try-runner@iyi-lang.iam.gserviceaccount.com"]}]
+        if scenario == "newsletter-unscoped-role" and key == "projects iyi-lang":
+            bindings = bindings + [{"role": "roles/cloudsql.client", "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
         result = {"bindings": [{"role": "roles/owner", "members": "not an array"}]} if scenario == "malformed-policy" else {"bindings": bindings}
     else:
         raise SystemExit(f"fake gcloud rejected non-read or unknown command: {words!r}")
@@ -227,6 +249,7 @@ def main():
             ("billing-disabled", "DRIFT: the supplied billing account"),
             ("account-extra-grant", f"DRIFT: service account {RUNTIME_EMAIL} grants access beyond"),
             ("project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("newsletter-unscoped-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
             ("user-managed-key", f"DRIFT: service account {RUNTIME_EMAIL} has a user-managed key"),
         ):
             result = run_check(directory, scenario)
@@ -253,7 +276,7 @@ def main():
             if result.returncode == 0 or "Binding roles/storage.objectUser on bucket gs://iyi-iyi-lang-sum-staging-objects" not in result.stdout:
                 raise AssertionError(f"{scenario}: accepted missing or incorrect condition\n{result.stderr}\n{result.stdout}")
         result = run_check(directory, "legacy-apply-role")
-        if result.returncode == 0 or "needs the additional job execution permissions" not in result.stderr:
+        if result.returncode == 0 or "custom role iyiTerraformApply needs additional permissions" not in result.stderr:
             raise AssertionError(f"legacy role: failed to identify required update\n{result.stderr}\n{result.stdout}")
         for scenario, expected in (
             ("malformed-config", "UNREADABLE (invalid auth section)"),

@@ -10,6 +10,7 @@ These controls describe proposed infrastructure, not observed production billing
   The human bootstrap needs billing-account budget-list and budget-create access. It leaves an incompatible existing budget unchanged for human review.
 - Immutable public responses use `Cache-Control: public, max-age=31536000, immutable, s-maxage=31536000`. The probe measures whether Hosting caches them; no CDN result is assumed before measurement.
 - [Hosting version retention](../scripts/set-hosting-retention.sh) requests a limit of 10 finalized versions per site after an approved deployment. The API operation and actual retention have not yet been exercised.
+- [Newsletter database](../terraform/resource.google_sql_database_instance.newsletter.tf), when enabled, uses a dedicated `db-f1-micro` in Iowa, POSTGRES_16 and 10 GiB SSD. [Google's list prices](https://cloud.google.com/sql/pricing) are $0.0105 per hour for compute and $0.000232877 per GiB-hour for SSD: approximately $9.37 for 730 hours. Used backup storage is $0.000109589 per GiB-hour, with network charges additional. Shared-core instances have no Cloud SQL SLA. This is list pricing, not observed billing.
 
 - Try's front and runner each scale from zero to at most one instance. The
   runner has two vCPUs, 2 GiB of memory and a 512 MiB in-memory scratch volume.
@@ -33,3 +34,11 @@ Google provider v8.11.0 supports `invoker_iam_disabled` for Cloud Run. [Google's
 The deployer can create project log exclusions and enable project APIs. Those permissions have project-wide effect. Artifact Registry writer access is scoped to the one bootstrapped repository; state-object access is scoped to the state bucket. CI has no budget permissions. The deployment jobs and the plan gate are not substitutes for those IAM boundaries.
 
 The existing Firebase admin service account holds project-wide token-creator permission. The deployer must not be able to impersonate it. Effective permission checks and the first CI plan remain unproven until the one-time bootstrap has run.
+
+## Newsletter database credential
+
+The trusted main CI job initializes the database credential outside Terraform state only if the newsletter user and all secret versions are absent. If both exist and the latest version is enabled, it makes no changes. If exactly one exists, or initialization fails after SQL accepted the user creation but before the secret version was added, it stops for manual recovery. Never enable database wiring while the credential state is partial or uncertain.
+
+To recover, a human must inspect the Cloud SQL user and secret version metadata, then deliberately set a fresh password and add a matching secret version without printing either. Verify a database login using the intended connector before enabling wiring. Rotation is a separate reviewed human operation that coordinates the password, secret version and a new Cloud Run revision; it can interrupt connections. Do not put the credential in Terraform.
+
+The `database_provision` flag defaults false. Turning it off can unblock a failed creation only if neither SQL resource was recorded in Terraform state. If creation may have completed outside state, inspect Cloud SQL and state first: the plan gate forbids imports and deletes, so resolve adoption or cleanup in a separately reviewed change. If the instance is in state, setting the flag false proposes deletion and is refused by the plan gate and deletion protections. Fix forward instead.

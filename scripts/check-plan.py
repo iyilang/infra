@@ -5,6 +5,7 @@ import json
 import re
 import sys
 from collections import Counter
+from pathlib import Path
 
 ALLOWED = {
     "google_cloud_run_v2_job",
@@ -14,9 +15,12 @@ ALLOWED = {
     "google_firebase_hosting_site",
     "google_logging_project_exclusion",
     "google_project_service",
+    "google_sql_database",
+    "google_sql_database_instance",
 }
 SERVICES = {
     "run.googleapis.com",
+    "sqladmin.googleapis.com",
 }
 
 
@@ -53,7 +57,16 @@ def first_plan(plan):
     return root is None or not _has_managed_resources(root)
 
 
-def check(plan):
+def check(plan, *, database_provision=None, database_ready=False):
+    if database_provision is None:
+        with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
+            rollout = json.load(source)
+        if set(rollout) != {"database_provision", "database_ready"} or any(type(v) is not bool for v in rollout.values()):
+            return ["invalid newsletter rollout flags"]
+        database_ready = rollout["database_ready"]
+        database_provision = rollout["database_provision"]
+        if rollout["database_ready"] and not database_provision:
+            return ["newsletter ready without provisioning"]
     if not isinstance(plan, dict):
         return ["invalid plan"]
     try:
@@ -73,6 +86,8 @@ def check(plan):
         if resource["mode"] == "data":
             continue
         kind = resource.get("type")
+        if kind in {"google_sql_database", "google_sql_database_instance"} and not database_provision:
+            errors.append("newsletter database provisioning disabled")
         change = resource.get("change")
         if not isinstance(change, dict):
             errors.append("invalid resource change")
@@ -111,12 +126,56 @@ def check(plan):
                     after.get("role") != "roles/run.invoker" or
                     after.get("member") != "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"):
                 errors.append("unexpected Cloud Run invoker grant")
+        if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-newsletter":
+            try:
+                for container in after["template"][0]["containers"]:
+                    for env in container.get("env", []):
+                        if env.get("name") in {"DATABASE_URL", "RESEND_API_KEY"}:
+                            if not database_ready:
+                                errors.append("newsletter secret wiring disabled")
+                            expected = {"DATABASE_URL": "iyi-newsletter-database-url",
+                                        "RESEND_API_KEY": "iyi-newsletter-resend-api-key"}[env["name"]]
+                            ref = env["value_source"][0]["secret_key_ref"][0]
+                            if ref.get("secret") != expected or ref.get("version") != "latest":
+                                errors.append("unexpected newsletter secret reference")
+            except (KeyError, IndexError, TypeError):
+                errors.append("invalid newsletter service template")
         if kind == "google_firebase_hosting_site":
             if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter", "iyi-try", "iyi-guides"}:
                 errors.append("unexpected Hosting site")
         if kind == "google_project_service":
             if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:
                 errors.append("API or project outside the intended scope")
+        if kind == "google_sql_database_instance":
+            try:
+                settings = after["settings"][0]
+                network = settings["ip_configuration"][0]
+                backups = settings["backup_configuration"][0]
+                unknown = change.get("after_unknown", {})
+                unknown_settings = unknown.get("settings", [{}])
+                unknown_network = (unknown_settings[0].get("ip_configuration", [{}]) if isinstance(unknown_settings, list) else [True])[0]
+                valid = (resource.get("address") == "google_sql_database_instance.newsletter[0]"
+                         and after.get("name") == "iyi-newsletter" and after.get("project") == "iyi-lang"
+                         and after.get("region") == "us-central1"
+                         and after.get("database_version") == "POSTGRES_16" and after.get("deletion_protection") is True
+                         and settings.get("deletion_protection_enabled") is True
+                         and settings.get("tier") == "db-f1-micro" and settings.get("edition") == "ENTERPRISE"
+                         and settings.get("availability_type") == "ZONAL" and settings.get("disk_size") == 10
+                         and settings.get("disk_autoresize_limit") == 10
+                         and backups.get("enabled") is True and network.get("ipv4_enabled") is True
+                         and backups.get("point_in_time_recovery_enabled") is False
+                         and backups.get("backup_retention_settings") == [{"retained_backups": 7, "retention_unit": "COUNT"}]
+                         and network.get("ssl_mode") == "ENCRYPTED_ONLY" and network.get("authorized_networks") == []
+                         and isinstance(unknown_network, dict) and not unknown_network.get("authorized_networks"))
+            except (KeyError, IndexError, TypeError, AttributeError):
+                valid = False
+            if not valid:
+                errors.append("unexpected Cloud SQL instance")
+        if kind == "google_sql_database":
+            if (resource.get("address") != "google_sql_database.newsletter[0]" or after.get("project") != "iyi-lang"
+                    or after.get("instance") != "iyi-newsletter" or after.get("name") != "newsletter"
+                    or after.get("deletion_policy") != "PREVENT"):
+                errors.append("unexpected Cloud SQL database")
     return errors
 
 

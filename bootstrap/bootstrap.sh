@@ -15,6 +15,8 @@ PROXY_BUCKET=iyi-iyi-lang-proxy-objects
 SUM_BUCKET=iyi-iyi-lang-sum-staging-objects
 SECRET=iyi-sum-staging-signing-key
 NEWSLETTER_SECRET=iyi-newsletter-resend-api-key
+NEWSLETTER_DATABASE_SECRET=iyi-newsletter-database-url
+NEWSLETTER_INSTANCE=iyi-newsletter
 REGISTRY=iyi
 BUDGET_NAME='iyi-lang monthly alert'
 OWNER_LABELS='stack=iyi,managed_by=iyi_infra'
@@ -33,10 +35,11 @@ BUCKET_READ_ROLE=iyiTerraformBucketRead
 REGISTRY_READ_ROLE=iyiTerraformRegistryRead
 SECRET_READ_ROLE=iyiTerraformSecretRead
 RUN_POLICY_ROLE=iyiRunSetIamPolicy
-APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update'
+SQL_INSTANCE_ROLE=iyiNewsletterSqlInstance
+APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update,cloudsql.instances.create,cloudsql.instances.get,cloudsql.databases.create,cloudsql.databases.get,cloudsql.databases.list,cloudsql.databases.update,cloudsql.users.create,cloudsql.users.list'
 PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list'
 RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-newsletter iyi-try iyi-try-runner iyi-guides)
-APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com cloudbilling.googleapis.com)
+APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com cloudbilling.googleapis.com sqladmin.googleapis.com)
 MODE=check
 MODE_SET=0
 ACTIVATE_REGISTRY_CLEANUP=0
@@ -287,21 +290,22 @@ ensure_role() {
     gcloud iam roles describe "$name" --project="$PROJECT" --format=json -- \
     gcloud iam roles create "$name" --project="$PROJECT" --title="$name" \
       --stage=GA --permissions="$permissions" --description="$OWNER_MARKER"
-  if [[ "$MODE" == dry-run && "$name" == "$APPLY_ROLE" ]]; then
+  if [[ "$MODE" == dry-run && ( "$name" == "$APPLY_ROLE" || "$name" == "$PLAN_ROLE" ) ]]; then
     echo "If owned custom role ${name} has the prior permissions:"
     mutate gcloud iam roles update "$name" --project="$PROJECT" --permissions="$permissions"
   fi
   ((PRESENT)) || return 0
   if [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; then
-    if [[ "$name" == "$APPLY_ROLE" ]] && jq -e --arg marker "$OWNER_MARKER" \
-      --arg permissions "${APPLY_PERMISSIONS/,run.jobs.run,run.executions.get,run.executions.list/}" \
+    if [[ "$name" == "$APPLY_ROLE" || "$name" == "$PLAN_ROLE" ]] && jq -e \
+      --arg marker "$OWNER_MARKER" --arg permissions "$permissions" \
       '(.deleted != true) and (.stage == "GA") and (.description == $marker) and
-       ((.includedPermissions | sort) == ($permissions | split(",") | sort))' \
+       ((.includedPermissions | sort) != ($permissions | split(",") | sort)) and
+       ((.includedPermissions - ($permissions | split(","))) | length == 0)' \
       <<<"$DESCRIPTION" >/dev/null; then
       if [[ "$MODE" == apply ]]; then
         mutate gcloud iam roles update "$name" --project="$PROJECT" --permissions="$permissions"
       else
-        drift "custom role ${name} needs the additional job execution permissions"
+        drift "custom role ${name} needs additional permissions"
       fi
       return
     fi
@@ -397,7 +401,7 @@ runtime_project_preflight() {
   local -a runtime_members=()
   if [[ "$MODE" == dry-run ]]; then
     print_read_command gcloud projects get-iam-policy "$PROJECT" --format=json
-    echo 'Effective preflight: the project policy may name no runtime account as a member.'
+    echo 'Effective preflight: runtime accounts have no project grants except the instance-scoped newsletter Cloud SQL client grant.'
     return 0
   fi
   for name in "${RUNTIME_ACCOUNTS[@]}"; do runtime_members+=("serviceAccount:${name}@${PROJECT}.iam.gserviceaccount.com"); done
@@ -409,7 +413,11 @@ runtime_project_preflight() {
   policy=$CAPTURED
   require_iam_policy "project IAM policy on ${PROJECT}" "$policy" || exit 1
   if ! jq -e --argjson members "$members" \
-    'all(.bindings[]?; all(.members[]?; . as $member | ($members | index($member)) == null))' \
+    --arg newsletter "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" \
+    --arg expression "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
+    'all(.bindings[]?; . as $binding | all(.members[]?; . as $member |
+       (($members | index($member)) == null) or
+       ($member == $newsletter and $binding.role == "roles/cloudsql.client" and $binding.condition.expression == $expression)))' \
     <<<"$policy" >/dev/null; then
     drift "project ${PROJECT} grants a project role to a runtime account; refusing adoption. Review and remove the grant by hand."
   fi
@@ -781,12 +789,24 @@ if ((newsletter_secret_present)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]];
   fi
 fi
 
+ensure_resource "newsletter database URL secret ${NEWSLETTER_DATABASE_SECRET}" \
+  gcloud secrets describe "$NEWSLETTER_DATABASE_SECRET" --project="$PROJECT" --format=json -- \
+  gcloud secrets create "$NEWSLETTER_DATABASE_SECRET" --project="$PROJECT" --replication-policy=automatic --labels="$OWNER_LABELS"
+database_secret_present=$PRESENT
+if ((database_secret_present)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; then
+  if ! jq -e '.labels.stack == "iyi" and .labels.managed_by == "iyi_infra"' <<<"$DESCRIPTION" >/dev/null; then
+    drift "newsletter database secret ${NEWSLETTER_DATABASE_SECRET} lacks the ownership labels; refusing adoption"
+    database_secret_present=0
+  fi
+fi
+
 ensure_role "$APPLY_ROLE" "$APPLY_PERMISSIONS"
 ensure_role "$PLAN_ROLE" "$PLAN_PERMISSIONS"
 ensure_role "$BUCKET_READ_ROLE" 'storage.buckets.get'
 ensure_role "$REGISTRY_READ_ROLE" 'artifactregistry.repositories.get'
 ensure_role "$SECRET_READ_ROLE" 'secretmanager.secrets.get'
 ensure_role "$RUN_POLICY_ROLE" 'run.services.setIamPolicy'
+ensure_role "$SQL_INSTANCE_ROLE" 'cloudsql.instances.update'
 
 # Firebase Hosting does not support custom roles. These predefined roles have
 # project-wide scope. Admin can delete every site, including the default site.
@@ -795,6 +815,16 @@ project_binding "$DEPLOYER_MEMBER" "projects/${PROJECT}/roles/${RUN_POLICY_ROLE}
 project_binding "$DEPLOYER_MEMBER" roles/firebasehosting.admin
 project_binding "$PR_MEMBER" "projects/${PROJECT}/roles/${PLAN_ROLE}"
 project_binding "$PR_MEMBER" roles/firebasehosting.viewer
+ensure_binding "project ${PROJECT}" "$DEPLOYER_MEMBER" "projects/${PROJECT}/roles/${SQL_INSTANCE_ROLE}" \
+  "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
+  gcloud projects get-iam-policy "$PROJECT" --format=json -- \
+  gcloud projects add-iam-policy-binding "$PROJECT" \
+    "--condition=title=newsletter-sql-admin,expression=resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
+ensure_binding "project ${PROJECT}" "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" roles/cloudsql.client \
+  "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
+  gcloud projects get-iam-policy "$PROJECT" --format=json -- \
+  gcloud projects add-iam-policy-binding "$PROJECT" \
+    "--condition=title=newsletter-sql,expression=resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
 
 
 if ((state_present)); then
@@ -833,6 +863,11 @@ fi
 if ((newsletter_secret_present)); then
   secret_binding "$NEWSLETTER_SECRET" "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
 fi
+if ((database_secret_present)); then
+  secret_binding "$NEWSLETTER_DATABASE_SECRET" "$DEPLOYER_MEMBER" roles/secretmanager.secretVersionAdder
+  secret_binding "$NEWSLETTER_DATABASE_SECRET" "$DEPLOYER_MEMBER" roles/secretmanager.viewer
+  secret_binding "$NEWSLETTER_DATABASE_SECRET" "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
+fi
 
 cat <<EOF
 Repository variables (commands are not run by this script):
@@ -846,6 +881,7 @@ Principal-set grants trust the whole pool. A provider added or enabled later cou
 Artifact Registry writer is granted only on ${REGISTRY} after it exists, never project-wide.
 Registry cleanup deletes versions older than 30 days except the five most recent per package; an active older image may be deleted. Apply activates it only with --activate-registry-cleanup.
 No production sum bucket, production secret, secret value, or key version is created.
+No newsletter database password is generated by bootstrap; the trusted main CI job creates the credential outside Terraform state.
 Firebase Hosting Admin can modify and delete every Hosting site in the project, including the default site.
 run.services.setIamPolicy applies project-wide and can change access on any Cloud Run service.
 API enablement, Cloud Run creation/updates, and log exclusions are project-wide.

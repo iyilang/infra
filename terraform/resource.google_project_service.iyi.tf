@@ -3,6 +3,7 @@
 resource "google_project_service" "iyi" {
   for_each = toset([
     "run.googleapis.com",
+    "sqladmin.googleapis.com",
   ])
 
   project            = var.project_id

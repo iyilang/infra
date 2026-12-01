@@ -52,6 +52,11 @@ variable "production_sumdb_key_name" {
   }
 }
 
+variable "enable_newsletter_resend" {
+  description = "Expose the Resend key to the newsletter only after its secret has an enabled version."
+  type        = bool
+  default     = false
+}
 variable "try_accounts_ready" {
   description = "Enable Try and Guides only after the runtime accounts have been bootstrapped."
   type        = bool

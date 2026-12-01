@@ -44,6 +44,18 @@ locals {
     if try(length(trimspace(var.service_images[name])) > 0, false)
   }
 
+  newsletter_database_ready     = jsondecode(file("${path.module}/../deploy/newsletter.json")).database_ready
+  newsletter_database_provision = jsondecode(file("${path.module}/../deploy/newsletter.json")).database_provision
+  service_database = local.newsletter_database_ready ? {
+    iyi-newsletter = {
+      connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
+      secret_env = merge(
+        { DATABASE_URL = "iyi-newsletter-database-url" },
+        var.enable_newsletter_resend ? { RESEND_API_KEY = "iyi-newsletter-resend-api-key" } : {},
+      )
+    }
+  } : {}
+
   custom_domains = {
     iyi-proxy = "proxy.iyi.dev"
     iyi-sum   = "sum.iyi.dev"

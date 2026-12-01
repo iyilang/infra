@@ -34,6 +34,105 @@ echo "bin/update failed on all 8 attempts" >&2
 exit 1
 UPDATE
 
+# Docs fetch from the toolchain stage, never from build, so packages' source
+# does not enter the docs filesystem. Each allowlisted version is fetched into
+# a fresh scratch project with a fresh cache; only the module checkout and the
+# cache entries it needs are kept.
+FROM toolchain AS docs-fetch
+ENV GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+COPY <<'ALLOWLIST' /docs/allowlist.txt
+github.com/iyilang/db v0.1.0
+github.com/iyilang/db v0.1.1
+github.com/iyilang/db v0.2.0
+github.com/iyilang/db v0.3.0
+github.com/iyilang/db v0.4.0
+github.com/iyilang/db v0.5.0
+github.com/iyilang/db v0.6.0
+github.com/iyilang/mysql v0.2.0
+github.com/iyilang/mysql v0.3.0
+github.com/iyilang/pg v0.2.0
+github.com/iyilang/pg v0.2.1
+github.com/iyilang/pg v0.3.0
+github.com/iyilang/pg v0.3.1
+github.com/iyilang/pg v0.4.0
+github.com/iyilang/pg v0.5.0
+github.com/iyilang/pg v0.6.0
+github.com/iyilang/sqlite v0.2.0
+github.com/iyilang/sqlite v0.3.0
+github.com/iyilang/sqlite v0.3.1
+github.com/iyilang/sqlite v0.4.0
+github.com/iyilang/sqlite v0.5.0
+github.com/iyilang/sqlite v0.6.0
+github.com/jwaldrip/markd v0.1.0
+github.com/sdogruyol/iyi-web v0.1.0
+github.com/sdogruyol/iyi-web v0.1.1
+github.com/sdogruyol/iyi-web v0.2.0
+github.com/sdogruyol/iyi-web v0.3.0
+github.com/sdogruyol/iyi-web v0.4.0
+github.com/sdogruyol/iyi-web v0.5.0
+github.com/sdogruyol/iyi-web v0.5.1
+github.com/sdogruyol/iyi-web v0.6.0
+github.com/sdogruyol/iyi-web v0.7.0
+github.com/sdogruyol/iyi-web v0.8.0
+ALLOWLIST
+RUN <<'FETCH'
+set -eu
+mkdir -p /docs/src /docs/cache/mod
+while read -r path version; do
+  [ -n "$path" ] || continue
+  work=$(mktemp -d)
+  cache=$(mktemp -d)
+  cd "$work"
+  IYI_CACHE_DIR="$cache" iyi init docs-scratch
+  IYI_CACHE_DIR="$cache" iyi get "$path@$version"
+  mkdir -p "/docs/src/$path"
+  cp -a "$cache/mod/$path@$version" "/docs/src/$path/$version"
+  cp -an "$cache/mod/." /docs/cache/mod/
+  cd /
+  rm -rf "$work" "$cache"
+  echo "fetched $path $version"
+done < /docs/allowlist.txt
+FETCH
+
+# No secret is mounted here, and the network is off, so package macros run
+# with no credentials and cannot reach the network. A version that does not
+# build leaves <v>.error.txt with the reason and no <v>.json.
+FROM docs-fetch AS docs
+RUN --network=none <<'DOCS'
+set -u
+mkdir -p /docs/out
+while read -r path version; do
+  [ -n "$path" ] || continue
+  dir="/docs/out/$path/@v"
+  mkdir -p "$dir"
+  IYI_CACHE_DIR=/docs/cache IYI_MOD_MIRROR=/nonexistent timeout 600 iyi doc --json "/docs/src/$path/$version" > "$dir/$version.json" 2> "$dir/$version.stderr"
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    rm -f "$dir/$version.stderr"
+    echo "built $path $version"
+  else
+    rm -f "$dir/$version.json"
+    {
+      cat "$dir/$version.stderr"
+      if [ "$status" -eq 124 ]; then
+        echo "iyi doc --json timed out after 600 seconds"
+      else
+        echo "iyi doc --json exited with status $status"
+      fi
+    } > "$dir/$version.error.txt"
+    rm -f "$dir/$version.stderr"
+    echo "FAILED $path $version: exit $status"
+  fi
+done < /docs/allowlist.txt
+cd /docs/out
+awk '{ print $1 }' /docs/allowlist.txt | sort -u > packages.txt
+while read -r path; do
+  awk -v p="$path" '$1 == p { print $2 }' /docs/allowlist.txt | sort -V > "$path/@v/list"
+done < packages.txt
+echo "Versions that did not build:"
+find . -name '*.error.txt' | sort
+DOCS
+
 FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 app
 WORKDIR /app
@@ -41,5 +140,7 @@ COPY --from=build /src/bin/packs /usr/local/bin/packs
 COPY --from=build /src/public/ ./public/
 COPY --from=build /src/db/migrations/ ./db/migrations/
 COPY --from=build --chown=10001:10001 /src/data/ ./data/
+COPY --from=docs /docs/out/ ./docs/
+ENV DOCS_DIR=/app/docs
 USER 10001
 ENTRYPOINT ["/usr/local/bin/packs"]

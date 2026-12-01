@@ -11,6 +11,17 @@ These controls describe proposed infrastructure, not observed production billing
 - Immutable public responses use `Cache-Control: public, max-age=31536000, immutable, s-maxage=31536000`. The probe measures whether Hosting caches them; no CDN result is assumed before measurement.
 - [Hosting version retention](../scripts/set-hosting-retention.sh) requests a limit of 10 finalized versions per site after an approved deployment. The API operation and actual retention have not yet been exercised.
 
+- Try's front and runner each scale from zero to at most one instance. The
+  runner has two vCPUs, 2 GiB of memory and a 512 MiB in-memory scratch volume.
+  The container memory ceiling is below the submission's 3 GiB address-space
+  limit and the watchdog's 2.5 GiB RSS threshold. If memory is exhausted first,
+  the request fails and Cloud Run replaces the instance; the watchdog is an
+  availability control, not a guaranteed memory boundary.
+- `IYI_TRY_DAILY_RUNNER_SECONDS` defaults to 36,000. Its front-process counter
+  resets on restart, so the instance ceilings remain the platform-enforced
+  bounds. Neither the budget alert nor the in-memory counter is a hard billing
+  cap.
+
 ## Privilege boundaries
 
 The deployer receives no Owner, Editor, project IAM administration, or service-account administration role. The human bootstrap grants `actAs` on each fixed runtime account individually. Pull-request plans use a separate read-only Workload Identity principal, not the deployer service account.

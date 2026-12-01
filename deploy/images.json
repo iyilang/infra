@@ -22,5 +22,23 @@
     "commit": "d9c0b24fc54984564820aadd357e57629fb9668b",
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
+  },
+  "try": {
+    "source": "https://github.com/iyilang/try.git",
+    "commit": "d0274a626ece4b0ec78d9d3640e0b039fc5cf263",
+    "context": ".",
+    "dockerfile": "Dockerfile"
+  },
+  "try-runner": {
+    "source": "https://github.com/iyilang/try.git",
+    "commit": "d0274a626ece4b0ec78d9d3640e0b039fc5cf263",
+    "context": ".",
+    "dockerfile": "runner/Dockerfile"
+  },
+  "guides": {
+    "source": "https://github.com/iyilang/guides.git",
+    "commit": "8a9d513ab209e0c04ce00aa33da4289afbc98c51",
+    "context": ".",
+    "dockerfile": "Dockerfile"
   }
 }

@@ -1,5 +1,5 @@
 data "google_service_account" "runtime" {
-  for_each = toset([
+  for_each = toset(concat([
     "iyi-proxy",
     "iyi-sum-reader",
     "iyi-sum-sequencer",
@@ -7,7 +7,7 @@ data "google_service_account" "runtime" {
     "iyi-probe",
     "iyi-packs",
     "iyi-newsletter",
-  ])
+  ], var.try_accounts_ready ? ["iyi-try", "iyi-try-runner", "iyi-guides"] : []))
 
   project    = var.project_id
   account_id = each.value

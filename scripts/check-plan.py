@@ -7,6 +7,7 @@ from collections import Counter
 ALLOWED = {
     "google_cloud_run_v2_job",
     "google_cloud_run_v2_service",
+    "google_cloud_run_v2_service_iam_member",
     "google_firebase_hosting_custom_domain",
     "google_firebase_hosting_site",
     "google_logging_project_exclusion",
@@ -92,8 +93,24 @@ def check(plan):
         if kind in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
+            if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-try-runner":
+                scaling = after.get("scaling")
+                template = after.get("template")
+                if after.get("invoker_iam_disabled") is not False:
+                    errors.append("runner must require invoker IAM")
+                if (not isinstance(scaling, list) or len(scaling) != 1 or
+                        not isinstance(scaling[0], dict) or scaling[0].get("max_instance_count") != 1):
+                    errors.append("runner must have at most one instance")
+                if (not isinstance(template, list) or len(template) != 1 or
+                        not isinstance(template[0], dict) or template[0].get("max_instance_request_concurrency") != 1):
+                    errors.append("runner must have concurrency one")
+        if kind == "google_cloud_run_v2_service_iam_member":
+            if (after.get("project") != "iyi-lang" or after.get("name") != "iyi-try-runner" or
+                    after.get("role") != "roles/run.invoker" or
+                    after.get("member") != "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"):
+                errors.append("unexpected Cloud Run invoker grant")
         if kind == "google_firebase_hosting_site":
-            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"}:
+            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter", "iyi-try", "iyi-guides"}:
                 errors.append("unexpected Hosting site")
         if kind == "google_project_service":
             if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:

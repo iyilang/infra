@@ -23,6 +23,9 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     [[ "$status" == 200 ]] || { echo "Packs returned HTTP $status." >&2; exit 1; }
     grep -iqE '^x-robots-tag:[[:space:]]*.*noindex' "$tmp/headers" || { echo 'Packs noindex header missing.' >&2; exit 1; }
     grep -Fq '<link rel="canonical" href="https://iyi-packs.web.app/">' "$tmp/body" || { echo 'Packs canonical link missing.' >&2; exit 1; }
+    status=$(curl --silent --show-error --output "$tmp/deque" --write-out '%{http_code}' https://iyi-packs.web.app/packages/deque)
+    [[ "$status" == 200 ]] || { echo "Deque returned HTTP $status." >&2; exit 1; }
+    grep -Fq '<h1>Deque</h1>' "$tmp/deque" || { echo 'Deque heading is missing or has an accent span.' >&2; exit 1; }
     echo 'Packs health and homepage: ok'
   )
 fi

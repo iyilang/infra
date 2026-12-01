@@ -59,12 +59,39 @@ for repo, event, head_repo, allowed in (
 
 require("id-token: write" not in validate and "google-github-actions/auth" not in validate,
         "credential-free validation must not request a cloud identity")
-require("contents: read" in build and "id-token" not in build and "google-github-actions/auth" not in build,
+require("id-token" not in build and "google-github-actions/auth" not in build,
         "image builds must not request a cloud identity")
+
+BUILD_PERMISSIONS = {"contents": "read"}
+
+
+def job_permissions(body):
+    # The job's `permissions:` block parsed as a map; None when absent or duplicated.
+    match = re.search(r"(?m)^    permissions:[ \t]*\n((?:^      [^\n]+\n)+)", body)
+    if not match:
+        return None
+    perms = {}
+    for line in match.group(1).splitlines():
+        key, sep, value = line.strip().partition(":")
+        if not sep or key in perms:
+            return None
+        perms[key] = value.strip()
+    return perms
+
+
+require(job_permissions(build) == BUILD_PERMISSIONS,
+        "image build must hold exactly the permissions {contents: read}")
+# Inert negative fixtures: each must fail the same exact-map check.
+require(job_permissions(build.replace("      contents: read\n", "      contents: read\n      issues: write\n", 1)) != BUILD_PERMISSIONS,
+        "permission gate must reject an extra permission")
+require(job_permissions(build.replace("      contents: read\n", "      contents: write\n", 1)) != BUILD_PERMISSIONS,
+        "permission gate must reject a broadened permission")
+require(job_permissions(build.replace("    permissions:\n      contents: read\n", "", 1)) != BUILD_PERMISSIONS,
+        "permission gate must reject an absent permissions block")
 def build_token_is_scoped(body, full_workflow):
     step = re.search(r"(?ms)^      - name: Build changed pinned images\n(.*?)(?=^      - |\Z)", body)
     checkout = re.search(r"(?ms)^      - uses: actions/checkout@[^\n]+\n(.*?)(?=^      - |\Z)", body)
-    expected = "          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.token }}"
+    expected = "          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}"
     prefix = full_workflow.split("\njobs:", 1)[0]
     workflow_env = re.findall(r"(?ms)^env:\n(.*?)(?=^[^ \n]|\Z)", prefix)
     if not step or not checkout or len(workflow_env) != 1:
@@ -86,6 +113,8 @@ def build_token_is_scoped(body, full_workflow):
 
 
 require(build_token_is_scoped(build, workflow), "build must receive only its step-scoped GitHub token")
+require(not build_token_is_scoped(build.replace("IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}", "IMAGE_BUILD_GITHUB_TOKEN: ${{ github.token }}"), workflow),
+        "build gate must reject the token without the push-to-main condition")
 require(not build_token_is_scoped(build.replace("persist-credentials: false", "persist-credentials: true"), workflow),
         "build gate must reject persistent checkout credentials")
 require(not build_token_is_scoped(build.replace("fetch-depth: 0", "fetch-depth: 0\n        env:\n          SECOND: ${{ secrets['EXTRA'] }}"), workflow),

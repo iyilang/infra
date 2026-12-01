@@ -15,7 +15,9 @@ RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get
 RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN <<'UPDATE'
 set -eu
 if [ -z "${GITHUB_TOKEN:-}" ]; then
-  echo "No authorized catalog token; retaining migration-seeded catalog."
+  # No catalog token for this build (a pull request, or any event other than a push to main):
+  # keep the migration-seeded catalog, checked for integrity and README bounds only.
+  python3 /tmp/catalog_guard.py --seed data/packs.db
   exit 0
 fi
 attempt=1

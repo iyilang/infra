@@ -31,44 +31,57 @@ def api(method, path, body=None):
         return json.load(response)
 
 
-def provision():
-    users = api("GET", f"/instances/{INSTANCE}/users").get("items", [])
-    exists = any(u.get("name") == "newsletter" and u.get("type", "BUILT_IN") == "BUILT_IN" for u in users)
-    enabled = gcloud("secrets", "versions", "list", SECRET, "--filter=state:ENABLED", "--format=value(name)").strip()
-    with open("deploy/newsletter.json", encoding="utf-8") as config:
-        ready = json.load(config)["database_ready"]
-    if type(ready) is not bool:
-        raise ValueError("database_ready must be a boolean")
-    if ready:
-        if enabled:
-            enabled = gcloud("secrets", "versions", "describe", "latest", "--secret=" + SECRET,
-                             "--format=value(state)").strip() == b"ENABLED"
-        if not exists or not enabled:
-            raise RuntimeError("Newsletter credential is missing")
-        print("Newsletter user and enabled secret version exist.")
+def provision(preflight=False):
+    with open("deploy/newsletter.json", encoding="utf-8") as source:
+        config = json.load(source)
+    if set(config) != {"database_provision", "database_ready"} or any(type(v) is not bool for v in config.values()):
+        raise ValueError("invalid newsletter deployment flags")
+    if preflight and not config["database_ready"]:
         return
+    if not config["database_provision"]:
+        if config["database_ready"]:
+            raise ValueError("database cannot be ready without provisioning")
+        print("Newsletter database provisioning is disabled.")
+        return
+    users = api("GET", f"/instances/{INSTANCE}/users").get("items", [])
+    matches = [u for u in users if u.get("name") == "newsletter"]
+    if len(matches) > 1 or (matches and matches[0].get("type", "BUILT_IN") != "BUILT_IN"):
+        raise RuntimeError("Newsletter user has unexpected identity")
+    exists = bool(matches)
+    versions = gcloud("secrets", "versions", "list", SECRET, "--format=value(name)").strip()
+    if exists and versions:
+        latest = gcloud("secrets", "versions", "describe", "latest", "--secret=" + SECRET,
+                        "--format=value(state)").strip()
+        if latest != b"ENABLED":
+            raise RuntimeError("Latest newsletter secret is not enabled")
+        print("Newsletter user and latest enabled secret version exist; no changes made.")
+        return
+    if exists or versions or config["database_ready"]:
+        raise RuntimeError("Partial credential state; manual recovery required")
     password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(40))
     url = f"postgres://newsletter:{password}@/newsletter?host=/cloudsql/{PROJECT}:us-central1:{INSTANCE}"
     path = f"/instances/{INSTANCE}/users"
-    if exists:
-        operation = api("PUT", path + "?name=" + quote("newsletter"), {"name": "newsletter", "password": password})
-    else:
-        operation = api("POST", path, {"name": "newsletter", "password": password})
+    operation = api("POST", path, {"name": "newsletter", "password": password})
     operation_name = operation["name"]
-    while True:
+    deadline = time.monotonic() + 300
+    while time.monotonic() < deadline:
         operation = api("GET", "/operations/" + quote(operation_name, safe=""))
         if operation.get("status") == "DONE":
             if operation.get("error"):
                 raise RuntimeError("Cloud SQL user operation failed")
             break
         time.sleep(3)
+    else:
+        raise RuntimeError("Cloud SQL user operation timed out; manual recovery required")
     gcloud("secrets", "versions", "add", SECRET, "--data-file=-", input_bytes=url.encode())
     print("Newsletter credential provisioned.")
 
 
 if __name__ == "__main__":
     try:
-        provision()
+        if sys.argv[1:] not in ([], ["--preflight"]):
+            raise ValueError("unsupported arguments")
+        provision(preflight=bool(sys.argv[1:]))
     except Exception:
         print("Newsletter credential provisioning failed; inspect user and secret version state before retrying.", file=sys.stderr)
         sys.exit(1)

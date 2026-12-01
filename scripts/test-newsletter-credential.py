@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise credential sequencing without contacting Cloud SQL or Secret Manager."""
+"""Exercise one-time initialization and replay without cloud calls."""
 import importlib.util
 import io
 import json
@@ -12,7 +12,7 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
-def run(ready, exists, version, fail_secret=False):
+def run(provision, ready, exists, version, latest=b"ENABLED", fail_add=False):
     events = []
     def api(method, path, body=None):
         events.append((method, path, body))
@@ -26,38 +26,46 @@ def run(ready, exists, version, fail_secret=False):
         if args[1:3] == ("versions", "list"):
             return b"1" if version else b""
         if args[1:3] == ("versions", "describe"):
-            return b"ENABLED"
-        if fail_secret:
+            return latest
+        if fail_add:
             raise RuntimeError("secret write failed")
         return b""
     with patch.object(module, "api", api), patch.object(module, "gcloud", gcloud), \
-         patch("builtins.open", return_value=io.StringIO(json.dumps({"database_ready": ready}))):
+         patch("builtins.open", return_value=io.StringIO(json.dumps({"database_provision": provision, "database_ready": ready}))):
         module.provision()
     return events
 
-for exists in (False, True):
-    for version in (False, True):
-        events = run(False, exists, version)
-        changes = [e for e in events if e[0] in ("POST", "PUT")]
-        adds = [e for e in events if e[0] == "gcloud" and e[1][1:3] == ("versions", "add")]
-        assert len(changes) == len(adds) == 1
-        assert events.index(changes[0]) < events.index(adds[0])
-        assert changes[0][2]["password"].encode() in adds[0][2]
-        if exists and version:
-            events = run(True, exists, version)
-            assert not any(e[0] in ("POST", "PUT") or (e[0] == "gcloud" and e[1][1:3] == ("versions", "add")) for e in events)
-        else:
-            try:
-                run(True, exists, version)
-                raise AssertionError("missing credential accepted")
-            except RuntimeError:
-                pass
+assert run(False, False, False, False) == []
+events = run(True, False, False, False)
+changes = [e for e in events if e[0] == "POST"]
+adds = [e for e in events if e[0] == "gcloud" and e[1][1:3] == ("versions", "add")]
+assert len(changes) == len(adds) == 1 and events.index(changes[0]) < events.index(adds[0])
+assert changes[0][2]["password"].encode() in adds[0][2]
+for ready in (False, True):
+    events = run(True, ready, True, True)
+    assert not any(e[0] in ("POST", "PUT") or (e[0] == "gcloud" and e[1][1:3] == ("versions", "add")) for e in events)
+    for exists, version in ((True, False), (False, True)):
+        try:
+            run(True, ready, exists, version)
+        except RuntimeError:
+            continue
+        raise AssertionError("partial credential state was accepted")
+for kwargs in ({"latest": b"DISABLED"},):
+    try:
+        run(True, True, True, True, **kwargs)
+    except RuntimeError:
+        continue
+    raise AssertionError("disabled latest version was accepted")
 try:
-    run(False, True, True, fail_secret=True)
-    raise AssertionError("failed secret write was accepted")
+    run(True, False, False, False, fail_add=True)
 except RuntimeError:
     pass
-retry = run(False, True, True)
-assert any(e[0] == "PUT" for e in retry)
-assert any(e[0] == "gcloud" and e[1][1:3] == ("versions", "add") for e in retry)
-print("Credential provisioning respects the rollout gate and write ordering.")
+else:
+    raise AssertionError("failed version creation was accepted")
+try:
+    run(True, False, True, False)
+except RuntimeError:
+    pass
+else:
+    raise AssertionError("retry after partial user creation was accepted")
+print("Initialization is one-time, replay-safe and fails closed on partial state.")

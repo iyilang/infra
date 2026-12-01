@@ -4,6 +4,7 @@
 # Public IPv4 has no authorized networks. Connector access is controlled by IAM.
 # The dedicated instance permits the newsletter user its default cloudsqlsuperuser role.
 resource "google_sql_database_instance" "newsletter" {
+  count               = local.newsletter_database_provision ? 1 : 0
   project             = var.project_id
   name                = "iyi-newsletter"
   region              = var.region
@@ -49,9 +50,10 @@ resource "google_sql_database_instance" "newsletter" {
 }
 
 resource "google_sql_database" "newsletter" {
+  count           = local.newsletter_database_provision ? 1 : 0
   project         = var.project_id
   name            = "newsletter"
-  instance        = google_sql_database_instance.newsletter.name
+  instance        = google_sql_database_instance.newsletter[0].name
   deletion_policy = "PREVENT"
 }
 

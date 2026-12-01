@@ -107,42 +107,44 @@ instance = {
 database = {"name": "newsletter", "instance": "iyi-newsletter", "project": "iyi-lang", "deletion_policy": "PREVENT"}
 def sql_plan(kind, after, actions=("create",)):
     candidate = plan(kind, list(actions), after, existing=True)
-    candidate["resource_changes"][0]["address"] = kind + ".newsletter"
+    candidate["resource_changes"][0]["address"] = kind + ".newsletter[0]"
     return candidate
 
 for kind, value in (("google_sql_database_instance", instance), ("google_sql_database", database)):
-    assert not module.check(sql_plan(kind, value))
+    assert module.check(sql_plan(kind, value), database_provision=False)
+    assert not module.check(sql_plan(kind, value), database_provision=True)
     for actions in (("delete",), ("delete", "create"), ("create", "delete")):
-        assert module.check(sql_plan(kind, value, actions))
+        assert module.check(sql_plan(kind, value, actions), database_provision=True)
 for field, value in (("tier", "db-custom-16-61440"), ("edition", "ENTERPRISE_PLUS"),
                      ("deletion_protection_enabled", False), ("disk_size", 100),
                      ("disk_autoresize_limit", 100), ("availability_type", "REGIONAL")):
     candidate = copy.deepcopy(instance)
     candidate["settings"][0][field] = value
-    assert module.check(sql_plan("google_sql_database_instance", candidate)), field
+    assert module.check(sql_plan("google_sql_database_instance", candidate), database_provision=True), field
 for field, value in (("ipv4_enabled", False), ("ssl_mode", "ALLOW_UNENCRYPTED_AND_ENCRYPTED"),
                      ("authorized_networks", [{"value": "0.0.0.0/0"}])):
     candidate = copy.deepcopy(instance)
     candidate["settings"][0]["ip_configuration"][0][field] = value
-    assert module.check(sql_plan("google_sql_database_instance", candidate)), field
+    assert module.check(sql_plan("google_sql_database_instance", candidate), database_provision=True), field
 candidate = copy.deepcopy(instance)
 candidate["settings"][0]["backup_configuration"][0]["enabled"] = False
-assert module.check(sql_plan("google_sql_database_instance", candidate))
+assert module.check(sql_plan("google_sql_database_instance", candidate), database_provision=True)
 candidate = sql_plan("google_sql_database_instance", instance)
 candidate["resource_changes"][0]["change"]["after_unknown"] = {"settings": [{"ip_configuration": [{"authorized_networks": True}]}]}
-assert module.check(candidate)
+assert module.check(candidate, database_provision=True)
 for kind in ("google_sql_user", "random_password", "google_secret_manager_secret_version", "google_secret_manager_secret"):
     assert module.check(plan(kind, ["create"], {})), kind
 assert not module.check(plan("google_project_service", ["create"], {"project": "iyi-lang", "service": "sqladmin.googleapis.com"}))
 with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
     import json
     rollout = json.load(source)
-assert set(rollout) == {"database_ready"} and type(rollout["database_ready"]) is bool
+assert set(rollout) == {"database_provision", "database_ready"} and all(type(v) is bool for v in rollout.values())
 service = {"name": "iyi-newsletter", "template": [{"containers": [{"env": [
     {"name": "DATABASE_URL", "value_source": [{"secret_key_ref": [
         {"secret": "iyi-newsletter-database-url", "version": "latest"}]}]}]}]}]}
-assert not module.check(plan("google_cloud_run_v2_service", ["create"], service))
+assert module.check(plan("google_cloud_run_v2_service", ["create"], service))
+assert not module.check(plan("google_cloud_run_v2_service", ["create"], service), database_provision=True, database_ready=True)
 wrong = copy.deepcopy(service)
 wrong["template"][0]["containers"][0]["env"][0]["value_source"][0]["secret_key_ref"][0]["secret"] = "projects/other/secrets/iyi-newsletter-database-url"
-assert module.check(plan("google_cloud_run_v2_service", ["create"], wrong))
+assert module.check(plan("google_cloud_run_v2_service", ["create"], wrong), database_provision=True, database_ready=True)
 print("Plan gate rejects initial updates, deletes, replacements, imports, and unexpected resources.")

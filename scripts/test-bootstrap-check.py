@@ -61,7 +61,6 @@ def build_fixture():
     assert sorted((b["role"], m) for b in fixture["policies"][database_key] for m in b["members"]) == sorted([
         ("roles/secretmanager.secretVersionAdder", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
         ("roles/secretmanager.viewer", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
-        ("roles/secretmanager.viewer", "principalSet://iam.googleapis.com/projects/477913052471/locations/global/workloadIdentityPools/iyi-github/attribute.repo_event/iyilang/infra:pull_request"),
         ("roles/secretmanager.secretAccessor", "serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"),
     ]), fixture["policies"][database_key]
     # The only conditional project grant for the database is Cloud SQL Client on the one instance.
@@ -70,7 +69,7 @@ def build_fixture():
                          "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"],
                          "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}], cloudsql
     sql_role = fixture["roles"]["iyiNewsletterSqlInstance"]
-    assert set(sql_role) == {"cloudsql.instances.get", "cloudsql.instances.update"}
+    assert set(sql_role) == {"cloudsql.instances.update"}
     assert not any(p.startswith("cloudsql.") for p in fixture["roles"]["iyiTerraformPlanRead"])
     assert not any(p in fixture["roles"]["iyiTerraformApply"] for p in sql_role)
     scoped = [b for b in fixture["policies"]["projects iyi-lang"]

@@ -3,6 +3,7 @@
 import json
 import sys
 from collections import Counter
+from pathlib import Path
 
 ALLOWED = {
     "google_cloud_run_v2_job",
@@ -53,7 +54,16 @@ def first_plan(plan):
     return root is None or not _has_managed_resources(root)
 
 
-def check(plan):
+def check(plan, *, database_provision=None, database_ready=False):
+    if database_provision is None:
+        with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
+            rollout = json.load(source)
+        if set(rollout) != {"database_provision", "database_ready"} or any(type(v) is not bool for v in rollout.values()):
+            return ["invalid newsletter rollout flags"]
+        database_ready = rollout["database_ready"]
+        database_provision = rollout["database_provision"]
+        if rollout["database_ready"] and not database_provision:
+            return ["newsletter ready without provisioning"]
     if not isinstance(plan, dict):
         return ["invalid plan"]
     try:
@@ -73,6 +83,8 @@ def check(plan):
         if resource["mode"] == "data":
             continue
         kind = resource.get("type")
+        if kind in {"google_sql_database", "google_sql_database_instance"} and not database_provision:
+            errors.append("newsletter database provisioning disabled")
         change = resource.get("change")
         if not isinstance(change, dict):
             errors.append("invalid resource change")
@@ -100,6 +112,8 @@ def check(plan):
                 for container in after["template"][0]["containers"]:
                     for env in container.get("env", []):
                         if env.get("name") in {"DATABASE_URL", "RESEND_API_KEY"}:
+                            if not database_ready:
+                                errors.append("newsletter secret wiring disabled")
                             expected = {"DATABASE_URL": "iyi-newsletter-database-url",
                                         "RESEND_API_KEY": "iyi-newsletter-resend-api-key"}[env["name"]]
                             ref = env["value_source"][0]["secret_key_ref"][0]
@@ -121,7 +135,7 @@ def check(plan):
                 unknown = change.get("after_unknown", {})
                 unknown_settings = unknown.get("settings", [{}])
                 unknown_network = (unknown_settings[0].get("ip_configuration", [{}]) if isinstance(unknown_settings, list) else [True])[0]
-                valid = (resource.get("address") == "google_sql_database_instance.newsletter"
+                valid = (resource.get("address") == "google_sql_database_instance.newsletter[0]"
                          and after.get("name") == "iyi-newsletter" and after.get("project") == "iyi-lang"
                          and after.get("database_version") == "POSTGRES_16" and after.get("deletion_protection") is True
                          and settings.get("deletion_protection_enabled") is True
@@ -136,7 +150,7 @@ def check(plan):
             if not valid:
                 errors.append("unexpected Cloud SQL instance")
         if kind == "google_sql_database":
-            if (resource.get("address") != "google_sql_database.newsletter" or after.get("project") != "iyi-lang"
+            if (resource.get("address") != "google_sql_database.newsletter[0]" or after.get("project") != "iyi-lang"
                     or after.get("instance") != "iyi-newsletter" or after.get("name") != "newsletter"
                     or after.get("deletion_policy") != "PREVENT"):
                 errors.append("unexpected Cloud SQL database")

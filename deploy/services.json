@@ -3,6 +3,7 @@
   "iyi-sum": "modproxy",
   "iyi-ingest": "modproxy",
   "iyi-sum-sequencer": "modproxy",
+  "iyi-newsletter": "newsletter",
   "iyi-probe-public": "probe",
   "iyi-probe-internal": "probe",
   "iyi-packs": "packs"

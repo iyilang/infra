@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.10
 FROM ubuntu:24.04 AS toolchain
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential libsqlite3-dev python3 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential libsqlite3-dev && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/v0.22.0/install.sh | IYI_VERSION=0.22.0 IYI_PREFIX=/opt/iyi sh
 ENV PATH=/opt/iyi/bin:$PATH
 ENV IYI_CACHE_DIR=/iyi-cache
@@ -10,6 +10,8 @@ WORKDIR /src
 COPY . .
 COPY --from=infra scripts/catalog_guard.py /tmp/catalog_guard.py
 RUN make check && make test && make build && ./bin/migrate up
+# python3 is installed after the iyi compile steps: its tzdata dependency made iyi check fail on /UTC.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN <<'UPDATE'
 set -eu
 if [ -z "${GITHUB_TOKEN:-}" ]; then

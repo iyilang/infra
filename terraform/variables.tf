@@ -72,3 +72,9 @@ variable "try_daily_runner_seconds" {
     error_message = "The Try daily runner budget must be a positive 32-bit integer."
   }
 }
+
+variable "try_public_access" {
+  description = "Permit anonymous Try and Guides invocation only after the current deployment passes its private proof."
+  type        = bool
+  default     = false
+}

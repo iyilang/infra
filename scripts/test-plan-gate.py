@@ -66,6 +66,19 @@ for key, value in (
     assert module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], bad_invoker)), (
         "unexpected runner invoker must be rejected", key, value)
 
+for service in ("iyi-try", "iyi-guides"):
+    proof_invoker = {**invoker, "name": service,
+                     "member": "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"}
+    assert not module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], proof_invoker))
+    public_service = plan("google_cloud_run_v2_service", ["create"],
+                          {"name": service, "invoker_iam_disabled": True})
+    private_service = plan("google_cloud_run_v2_service", ["create"],
+                           {"name": service, "invoker_iam_disabled": False})
+    assert module.check(public_service), "private proof plan must reject a public service"
+    assert not module.check(private_service), "private proof plan must accept authenticated-only access"
+    assert module.check(private_service, try_public_access=True), "release plan must request the public phase"
+    assert not module.check(public_service, try_public_access=True)
+
 for site_id in ("iyi-try", "iyi-guides"):
     assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": site_id}))
 
@@ -94,6 +107,10 @@ env_update = copy.deepcopy(image_update)
 env_update["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"] = [{"name": "X", "value": "secret"}]
 assert "non-image fields" in module.summary(env_update, []), "other template changes must be identified"
 assert "secret" not in module.summary(env_update, []), "plan values must stay private"
+template_update = copy.deepcopy(image_update)
+template_update["resource_changes"][0]["change"]["after"]["template"][0]["timeout"] = "30s"
+assert "image reference and non-image fields" in module.summary(template_update, []), (
+    "image and simultaneous template-level changes must both be identified")
 assert not module.check(plan("google_project_service", ["create"], {
     "project": "iyi-lang", "service": "run.googleapis.com",
 }))

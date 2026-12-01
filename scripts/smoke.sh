@@ -7,7 +7,24 @@ curl() {
   done
   command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
 }
+try_curl() {
+  if [[ -n "${IYI_TRY_PROOF_TOKEN:-}" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$IYI_TRY_PROOF_TOKEN" | curl --config - "$@"
+  else
+    curl "$@"
+  fi
+}
+guides_curl() {
+  if [[ -n "${IYI_GUIDES_PROOF_TOKEN:-}" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$IYI_GUIDES_PROOF_TOKEN" | curl --config - "$@"
+  else
+    curl "$@"
+  fi
+}
 images=${TF_VAR_service_images:?TF_VAR_service_images is required}
+if [[ "${IYI_TRY_PROOF_MODE:-false}" == true ]]; then
+  images=$(jq -c 'with_entries(select(.key == "iyi-try" or .key == "iyi-guides"))' <<<"$images")
+fi
 if jq -e 'has("iyi-probe-public")' <<<"$images" >/dev/null; then
   result=$(curl --fail --silent --show-error https://iyi-probe.web.app/public/_probe/health)
   [[ "$result" == ok ]] || { echo 'Probe health did not return ok.' >&2; exit 1; }
@@ -102,18 +119,18 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-try")'
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    base=https://iyi-try.web.app
-    curl --fail --silent --show-error "$base/health" | jq -e '.status == "ok"' >/dev/null
-    curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/" -o "$tmp/home"
+    base=${IYI_TRY_PROOF_URL:-https://iyi-try.web.app}
+    try_curl --fail --silent --show-error "$base/health" | jq -e '.status == "ok"' >/dev/null
+    try_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/" -o "$tmp/home"
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
-    curl --fail --silent --show-error "$base/api/v1/versions" | jq -e '.versions[0].version == "0.22.0"' >/dev/null
+    try_curl --fail --silent --show-error "$base/api/v1/versions" | jq -e '.versions[0].version == "0.22.0"' >/dev/null
 
     runner_url=$(gcloud run services describe iyi-try-runner --project=iyi-lang --region=us-central1 --format='value(status.url)')
     [[ "$runner_url" == https://*.run.app ]] || { echo 'Runner URL is unavailable.' >&2; exit 1; }
     status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -X POST "$runner_url/execute")
     [[ "$status" == 403 ]] || { echo "Anonymous runner request returned HTTP $status, not 403." >&2; exit 1; }
 
-    curl --fail --silent --show-error -H 'Content-Type: application/json' \
+    try_curl --fail --silent --show-error -H 'Content-Type: application/json' \
       --data-binary '{"source":"puts \"hello, iyi\"\n","fresh":true}' \
       "$base/api/v1/run" >"$tmp/hello.json"
     jq -e '.phase == "run" and .exit_code == 0 and .stdout == "hello, iyi\n"' "$tmp/hello.json" >/dev/null || {
@@ -125,32 +142,38 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-try")'
     curl --fail --silent --show-error "$fixtures/hostile.iyi" >"$tmp/hostile.iyi"
     curl --fail --silent --show-error "$fixtures/expect-confined.txt" >"$tmp/expect-confined.txt"
     jq -n --rawfile source "$tmp/hostile.iyi" '{source: $source, fresh: true}' >"$tmp/hostile-request.json"
-    curl --fail --silent --show-error -H 'Content-Type: application/json' \
+    try_curl --fail --silent --show-error -H 'Content-Type: application/json' \
       --data-binary @"$tmp/hostile-request.json" "$base/api/v1/run" >"$tmp/hostile-result.json"
     python3 scripts/check-try-probes.py "$tmp/expect-confined.txt" "$tmp/hostile-result.json"
     echo 'Try deployed hostile probe: passed against the pinned runner expectations.'
 
-    # TRY-IP-001: compare the front's reported identity, not assumptions about
-    # what Hosting overwrites. The endpoint does not expose the raw headers.
+    # Verify the Hosting result against both an unmodified request and a
+    # direct-path negative control. The API exposes only its derived address.
     front_url=$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')
     [[ "$front_url" == https://*.run.app ]] || { echo 'Front URL is unavailable.' >&2; exit 1; }
-    curl --fail --silent --show-error "$base/api/v1/limits" >"$tmp/ip-normal.json"
-    curl --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
+    caller_ip=$(curl --ipv4 --fail --silent --show-error https://api.ipify.org)
+    [[ "$caller_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Cannot determine caller IPv4.' >&2; exit 1; }
+    try_curl --ipv4 --fail --silent --show-error "$base/api/v1/limits" >"$tmp/ip-normal.json"
+    try_curl --ipv4 --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
       "$base/api/v1/limits" >"$tmp/ip-hosting-forged.json"
-    curl --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
+    try_curl --ipv4 --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
       "$front_url/api/v1/limits" >"$tmp/ip-direct-forged.json"
     for ip_result in "$tmp/ip-normal.json" "$tmp/ip-hosting-forged.json" "$tmp/ip-direct-forged.json"; do
       jq -e '.client.ip | type == "string"' "$ip_result" >/dev/null
-      jq -e '.client.source | type == "string"' "$ip_result" >/dev/null
+      jq -e '.client.source == "fastly-client-ip"' "$ip_result" >/dev/null
     done
+    normal_ip=$(jq -er '.client.ip | select(. != "unknown" and . != "")' "$tmp/ip-normal.json")
+    forged_ip=$(jq -er '.client.ip' "$tmp/ip-hosting-forged.json")
+    direct_ip=$(jq -er '.client.ip' "$tmp/ip-direct-forged.json")
+    [[ "$normal_ip" == "$caller_ip" && "$forged_ip" == "$caller_ip" && "$direct_ip" == 192.0.2.1 ]] || {
+      echo 'TRY-IP-001 failed: Hosting identity differs from the caller or direct-path control failed.' >&2; exit 1;
+    }
     jq -e --argjson budget "${TF_VAR_try_daily_runner_seconds:-36000}" \
       '.global.daily_runner_seconds == $budget and .global.runner_slots == 1' "$tmp/ip-normal.json" >/dev/null
     printf 'TRY-IP-001 Hosting normal: '; jq -c '.client | {ip, source}' "$tmp/ip-normal.json"
-    printf 'TRY-IP-001 Hosting forged Fastly-Client-IP=192.0.2.1 X-Forwarded-For=198.51.100.7: '
-    jq -c '.client | {ip, source}' "$tmp/ip-hosting-forged.json"
-    printf 'TRY-IP-001 direct run.app with the same forged headers: '
-    jq -c '.client | {ip, source}' "$tmp/ip-direct-forged.json"
-    echo 'TRY-IP-001 reports derived values only; the caller address, raw forwarded headers and IPv6 remain to be verified.'
+    printf 'TRY-IP-001 Hosting forged headers: '; jq -c '.client | {ip, source}' "$tmp/ip-hosting-forged.json"
+    printf 'TRY-IP-001 direct run.app forged headers: '; jq -c '.client | {ip, source}' "$tmp/ip-direct-forged.json"
+    echo 'TRY-IP-001 checks IPv4; raw forwarded headers and IPv6 remain to be verified.'
   )
 fi
 
@@ -158,17 +181,17 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-guides
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    base=https://iyi-guides.web.app
-    health=$(curl --fail --silent --show-error "$base/health")
+    base=${IYI_GUIDES_PROOF_URL:-https://iyi-guides.web.app}
+    health=$(guides_curl --fail --silent --show-error "$base/health")
     [[ "$health" == ok ]] || { echo 'Guides health did not return ok.' >&2; exit 1; }
-    curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/installing" -o "$tmp/installing"
+    guides_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/installing" -o "$tmp/installing"
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Guides noindex header missing.' >&2; exit 1; }
-    curl --fail --silent --show-error -H 'Accept: text/markdown' "$base/installing" >"$tmp/negotiated"
-    curl --fail --silent --show-error "$base/installing.md" >"$tmp/twin"
+    guides_curl --fail --silent --show-error -H 'Accept: text/markdown' "$base/installing" >"$tmp/negotiated"
+    guides_curl --fail --silent --show-error "$base/installing.md" >"$tmp/twin"
     cmp -s "$tmp/negotiated" "$tmp/twin" || { echo 'Guides Markdown negotiation differs from its twin.' >&2; exit 1; }
-    curl --fail --silent --show-error "$base/guides.json" |
+    guides_curl --fail --silent --show-error "$base/guides.json" |
       jq -e '[.parts[].chapters[].slug] | index("installing") != null' >/dev/null
-    curl --fail --silent --show-error "$base/api/v1/versions" |
+    try_curl --fail --silent --show-error "$base/api/v1/versions" |
       jq -e '.versions[0].version == "0.22.0"' >/dev/null
     echo 'Guides health, noindex, Markdown, content and same-origin API: passed.'
   )

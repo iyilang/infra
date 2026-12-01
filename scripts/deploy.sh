@@ -64,7 +64,7 @@ for entry in "iyi-probe-public iyi-probe probe/firebase.json" \
              "iyi-guides iyi-guides hosting/guides.firebase.json"; do
   read -r service site config <<<"$entry"
   if [[ "$service" == iyi-try || "$service" == iyi-guides ]]; then
-    [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] || continue
+    [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${TF_VAR_try_public_access:-false}" == true ]] || continue
   fi
   if jq -e --arg service "$service" '.[$service] | strings | test("[^[:space:]]")' <<<"$images" >/dev/null; then
     gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >"$runner_temp/iyi-$service.log" 2>&1

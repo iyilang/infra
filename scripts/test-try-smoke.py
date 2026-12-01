@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Exercise the real Try smoke against fake HTTP and runner responses."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("try_probes", root / "scripts/check-try-probes.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+entries = [f"{name}: {verdict}" for name, verdict in module.REQUIRED.items()]
+manifest = "\n".join(entries) + "\n"
+hostile = "\n".join("PROBE " + entry for entry in entries) + "\nLESSON_OK sum=20\n"
+
+with tempfile.TemporaryDirectory() as directory:
+    tmp = Path(directory)
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir()
+    (tmp / "manifest").write_text(manifest)
+    (tmp / "hostile").write_text(hostile)
+    (bin_dir / "gcloud").write_text('''#!/bin/bash
+if [[ "$*" == *iyi-try-runner* ]]; then echo https://runner-test.run.app; else echo https://front-test.run.app; fi
+''')
+    (bin_dir / "curl").write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+if '--config' in args: sys.stdin.read()
+url = next((x for x in args if x.startswith('https://')), '')
+def arg(name): return args[args.index(name) + 1] if name in args else None
+status = '200'
+headers = 'HTTP/2 200\\r\\nX-Robots-Tag: noindex, nofollow\\r\\n\\r\\n'
+if 'runner-test.run.app' in url: status, body = '403', ''
+elif url == 'https://api.ipify.org': body = '203.0.113.10'
+elif url.endswith('/hostile.iyi'): body = 'puts 1\\n'
+elif url.endswith('/expect-confined.txt'): body = pathlib.Path(os.environ['TEST_MANIFEST']).read_text()
+elif url.endswith('/health'): body = json.dumps({'status': 'ok'})
+elif url.endswith('/api/v1/versions'): body = json.dumps({'versions': [{'version': '0.22.0'}]})
+elif url.endswith('/api/v1/run'):
+    hostile = any('hostile-request.json' in x for x in args)
+    out = pathlib.Path(os.environ['TEST_HOSTILE']).read_text() if hostile else 'hello, iyi\\n'
+    if hostile and os.environ.get('LEAK') == 'true': out = out.replace('runtime-net: REFUSED errno=97', 'runtime-net: LEAK socket created')
+    body = json.dumps({'phase': 'run', 'exit_code': 0, 'timed_out': False, 'stdout_truncated': False, 'stdout': out})
+elif url.endswith('/api/v1/limits'):
+    forged = any('Fastly-Client-IP:' in x for x in args)
+    ip = '192.0.2.1' if 'front-test.run.app' in url or (forged and os.environ.get('SPOOF') == 'true') else '203.0.113.10'
+    body = json.dumps({'client': {'ip': ip, 'source': 'fastly-client-ip'}, 'global': {'daily_runner_seconds': 36000, 'runner_slots': 1}})
+else: body = '<html></html>'
+if arg('--dump-header'): pathlib.Path(arg('--dump-header')).write_text(headers)
+if arg('-o'): pathlib.Path(arg('-o')).write_text(body)
+else: sys.stdout.write(body)
+if arg('-w'): sys.stdout.write(status)
+''')
+    for command in bin_dir.iterdir():
+        command.chmod(0o755)
+    env = os.environ | {
+        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "TEST_MANIFEST": str(tmp / "manifest"),
+        "TEST_HOSTILE": str(tmp / "hostile"), "TF_VAR_try_accounts_ready": "true",
+        "TF_VAR_service_images": json.dumps({"iyi-try": "front"}), "IYI_TRY_PROOF_MODE": "true",
+        "IYI_TRY_PROOF_URL": "https://iyi-try--preview.web.app", "IYI_TRY_PROOF_TOKEN": "local-fake-token",
+    }
+    script = root / "scripts/smoke.sh"
+    for extra, success, message in (({}, True, ""), ({"SPOOF": "true"}, False, "TRY-IP-001 failed"),
+                                    ({"LEAK": "true"}, False, "Deployed confinement check failed")):
+        result = subprocess.run(["bash", str(script)], cwd=root, env=env | extra, capture_output=True, text=True)
+        assert (result.returncode == 0) == success and message in result.stderr, (extra, result.stdout, result.stderr)
+print("Try smoke rejects spoofed client headers and hostile runner leaks.")

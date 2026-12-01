@@ -48,11 +48,11 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
         "TF_VAR_service_images": IMAGES,
     }
 
-    def run(script, ready, *, fail_curl=False):
+    def run(script, ready, *, fail_curl=False, public="false"):
         calls.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", str(ROOT / "scripts" / script)], cwd=ROOT,
-            env=env | {"TF_VAR_try_accounts_ready": ready,
+            env=env | {"TF_VAR_try_accounts_ready": ready, "TF_VAR_try_public_access": public,
                        "MOCK_FAIL_CURL": str(fail_curl).lower()},
             capture_output=True, text=True,
         )
@@ -67,8 +67,13 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
     result, log = run("set-hosting-retention.sh", "false")
     assert result.returncode == 0 and "/sites/iyi-try/" not in log and "/sites/iyi-guides/" not in log, (
         "disabled Try/Guides must skip retention", log)
-
     result, log = run("deploy.sh", "true")
+    assert result.returncode == 0, result.stderr
+    assert "gcloud run services describe iyi-try" not in log and " deploy --only hosting " not in log, (
+        "ready accounts must not publish Try/Guides before the public gate", log)
+
+
+    result, log = run("deploy.sh", "true", public="true")
     assert result.returncode == 0, result.stderr
     assert "gcloud run services describe iyi-try " in log
     assert "gcloud run services describe iyi-guides " in log

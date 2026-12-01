@@ -2,6 +2,7 @@
 """Check a saved Terraform plan without printing its contents."""
 import copy
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -57,7 +58,7 @@ def first_plan(plan):
     return root is None or not _has_managed_resources(root)
 
 
-def check(plan, *, database_provision=None, database_ready=False):
+def check(plan, *, database_provision=None, database_ready=False, try_public_access=False):
     if database_provision is None:
         with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
             rollout = json.load(source)
@@ -110,6 +111,9 @@ def check(plan, *, database_provision=None, database_ready=False):
         if kind in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
+            if kind == "google_cloud_run_v2_service" and after.get("name") in {"iyi-try", "iyi-guides"}:
+                if after.get("invoker_iam_disabled") is not try_public_access:
+                    errors.append("Try and Guides invocation does not match the release phase")
             if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-try-runner":
                 scaling = after.get("scaling")
                 template = after.get("template")
@@ -122,9 +126,14 @@ def check(plan, *, database_provision=None, database_ready=False):
                         not isinstance(template[0], dict) or template[0].get("max_instance_request_concurrency") != 1):
                     errors.append("runner must have concurrency one")
         if kind == "google_cloud_run_v2_service_iam_member":
-            if (after.get("project") != "iyi-lang" or after.get("name") != "iyi-try-runner" or
-                    after.get("role") != "roles/run.invoker" or
-                    after.get("member") != "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"):
+            allowed_invoker = (
+                (after.get("name") == "iyi-try-runner" and
+                 after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
+                (after.get("name") in {"iyi-try", "iyi-guides"} and
+                 after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
+            )
+            if (after.get("project") != "iyi-lang" or after.get("role") != "roles/run.invoker" or
+                    not allowed_invoker):
                 errors.append("unexpected Cloud Run invoker grant")
         if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-newsletter":
             try:
@@ -187,8 +196,10 @@ def image_change_kind(kind, change):
     after = change.get("after")
     if not isinstance(before, dict) or not isinstance(after, dict):
         return "unclassified"
-    before = copy.deepcopy(before)
-    after = copy.deepcopy(after)
+    before_root = copy.deepcopy(before)
+    after_root = copy.deepcopy(after)
+    before = before_root
+    after = after_root
     path = ("template", "template", "containers") if kind == "google_cloud_run_v2_job" else ("template", "containers")
     for field in path:
         if not isinstance(before, dict) or not isinstance(after, dict):
@@ -202,7 +213,7 @@ def image_change_kind(kind, change):
         return "unclassified"
     if before.pop("image", None) == after.pop("image", None):
         return "non-image fields"
-    return "image reference" if before == after else "image reference and non-image fields"
+    return "image reference" if before_root == after_root else "image reference and non-image fields"
 
 
 def summary(plan, errors):
@@ -258,7 +269,7 @@ def main():
     try:
         with open(sys.argv[1], encoding="utf-8") as source:
             plan = json.load(source)
-        errors = check(plan)
+        errors = check(plan, try_public_access=os.environ.get("TF_VAR_try_public_access", "false") == "true")
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):
         print("Terraform plan rejected: invalid or unavailable plan data.")

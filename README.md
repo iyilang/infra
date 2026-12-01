@@ -72,8 +72,17 @@ lookups, Cloud Run services, Hosting sites, deploys, smoke checks, and retention
 changes remain disabled until the three accounts exist. After the bootstrap
 preflight and `--apply`, set the repository variable
 `IYI_TRY_ACCOUNTS_READY` to `true` and merge a reviewed infra change. Changing
-the variable alone does not trigger CI. A main-branch push then creates the
-services and their `web.app` sites.
+the variable alone does not trigger CI. Each main-branch deployment first closes
+existing Try and Guides services to anonymous callers and applies new images
+with invoker IAM enforced. CI then tests authenticated Hosting previews,
+including the runner, hello, and the client-IP header control. Only a passing
+proof permits a second checked Terraform apply to allow anonymous invocation
+and a live Hosting release. A failed proof leaves those services closed.
+
+The deployer receives invoker access to the two private services for this
+proof. Firebase's documentation calls for a public Cloud Run backend; whether
+Hosting forwards the proof identity to a private backend has not been tested.
+If it does not, the preview check fails closed and no public release follows.
 
 `IYI_TRY_DAILY_RUNNER_SECONDS` sets the front's daily budget; its default is
 36,000 seconds. The front runs one instance and the runner runs at most one

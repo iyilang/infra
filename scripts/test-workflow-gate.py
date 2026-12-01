@@ -250,4 +250,20 @@ for required in ("iyi-probe-public", "probe/firebase.json", "hosting/packs.fireb
                  "hosting/newsletter.firebase.json", "hosting/proxy.firebase.json", "hosting/sum.firebase.json",
                  "hosting/try.firebase.json", "hosting/guides.firebase.json", "noindex"):
     require(required in deploy, f"Hosting deployment is missing {required}")
+proof_order = (
+    "bash scripts/try-quarantine.sh",
+    "terraform -chdir=terraform plan",
+    "terraform -chdir=terraform apply",
+    "bash scripts/try-proof-release.sh",
+    "bash scripts/deploy.sh",
+)
+proof_positions = [apply.find(phrase) for phrase in proof_order]
+require(all(position >= 0 for position in proof_positions) and proof_positions == sorted(proof_positions),
+        "Try must be quarantined, privately deployed and proven before public Hosting")
+require("TF_VAR_try_public_access: 'false'" in apply,
+        "each apply must begin with Try public access disabled")
+require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
+        "private preview proof must use scoped service identities")
+require("TF_VAR_try_public_access: ${{ steps.try_release.outputs.public || 'false' }}" in apply,
+        "Hosting must use the checked public-release step output")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")

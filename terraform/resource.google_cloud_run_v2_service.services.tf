@@ -4,7 +4,7 @@ resource "google_cloud_run_v2_service" "services" {
   name                 = each.key
   location             = var.region
   ingress              = each.value.ingress
-  invoker_iam_disabled = true
+  invoker_iam_disabled = contains(["iyi-try", "iyi-guides"], each.key) ? var.try_public_access : true
   deletion_protection  = false
 
   scaling {

@@ -183,6 +183,6 @@ require("GITHUB_REPOSITORY" in deploy and "iyilang/infra" in deploy and
         "GITHUB_EVENT_NAME" in deploy and "refs/heads/main" in deploy,
         "Hosting script must refuse forks and non-main or non-push execution")
 for required in ("iyi-probe-public", "probe/firebase.json", "hosting/packs.firebase.json",
-                 "hosting/proxy.firebase.json", "hosting/sum.firebase.json", "noindex"):
+                 "hosting/newsletter.firebase.json", "hosting/proxy.firebase.json", "hosting/sum.firebase.json", "noindex"):
     require(required in deploy, f"Hosting deployment is missing {required}")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")

@@ -52,4 +52,12 @@ for exists in (False, True):
                 raise AssertionError("missing credential accepted")
             except RuntimeError:
                 pass
+try:
+    run(False, True, True, fail_secret=True)
+    raise AssertionError("failed secret write was accepted")
+except RuntimeError:
+    pass
+retry = run(False, True, True)
+assert any(e[0] == "PUT" for e in retry)
+assert any(e[0] == "gcloud" and e[1][1:3] == ("versions", "add") for e in retry)
 print("Credential provisioning respects the rollout gate and write ordering.")

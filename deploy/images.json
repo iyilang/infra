@@ -7,7 +7,7 @@
   },
   "newsletter": {
     "source": "https://github.com/iyilang/newsletter.git",
-    "commit": "222d1d2b451423ab0607fb41b2edf7b5e5c6a753",
+    "commit": "f7724627a9a6be283d67bf908ada280df80b027f",
     "context": ".",
     "dockerfile": "Dockerfile"
   },

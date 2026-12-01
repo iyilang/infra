@@ -69,6 +69,15 @@ def build_fixture():
     assert cloudsql == [{"role": "roles/cloudsql.client",
                          "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"],
                          "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}], cloudsql
+    sql_role = fixture["roles"]["iyiNewsletterSqlInstance"]
+    assert set(sql_role) == {"cloudsql.instances.get", "cloudsql.instances.update"}
+    assert not any(p.startswith("cloudsql.") for p in fixture["roles"]["iyiTerraformPlanRead"])
+    assert not any(p in fixture["roles"]["iyiTerraformApply"] for p in sql_role)
+    scoped = [b for b in fixture["policies"]["projects iyi-lang"]
+              if b["role"] == "projects/iyi-lang/roles/iyiNewsletterSqlInstance"]
+    assert scoped == [{"role": "projects/iyi-lang/roles/iyiNewsletterSqlInstance",
+                       "members": ["serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"],
+                       "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}]
     assert not any("serviceAccount:iyi-packs@iyi-lang.iam.gserviceaccount.com" in binding["members"]
                    for bindings in fixture["policies"].values() for binding in bindings)
     return fixture

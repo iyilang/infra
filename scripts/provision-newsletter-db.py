@@ -40,6 +40,9 @@ def provision():
     if type(ready) is not bool:
         raise ValueError("database_ready must be a boolean")
     if ready:
+        if enabled:
+            enabled = gcloud("secrets", "versions", "describe", "latest", "--secret=" + SECRET,
+                             "--format=value(state)").strip() == b"ENABLED"
         if not exists or not enabled:
             raise RuntimeError("Newsletter credential is missing")
         print("Newsletter user and enabled secret version exist.")

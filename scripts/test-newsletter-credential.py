@@ -25,6 +25,8 @@ def run(ready, exists, version, fail_secret=False):
         events.append(("gcloud", args, input_bytes))
         if args[1:3] == ("versions", "list"):
             return b"1" if version else b""
+        if args[1:3] == ("versions", "describe"):
+            return b"ENABLED"
         if fail_secret:
             raise RuntimeError("secret write failed")
         return b""

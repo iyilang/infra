@@ -27,7 +27,7 @@ jobs:
           version: '580.0.0'
       - name: Validate without cloud credentials
         run: |
-          terraform -chdir=terraform fmt -check -recursive
+          terraform -chdir=terraform fmt -check -diff -recursive
           terraform -chdir=terraform init -backend=false -input=false
           terraform -chdir=terraform validate
           python3 scripts/test-plan-gate.py

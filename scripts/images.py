@@ -11,6 +11,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = "us-central1-docker.pkg.dev/iyi-lang/iyi"
+PACKS_SOURCES = {"https://github.com/iyilang/packs.git", "https://github.com/jwaldrip/packs.git"}
+PACKS_GUARD = "scripts/catalog_guard.py"
+TOKEN_ENV = "IMAGE_BUILD_GITHUB_TOKEN"
 
 
 def git_file(revision, path):
@@ -40,13 +43,27 @@ def resolve(revision):
             if data is None:
                 raise ValueError("infra Dockerfile missing")
             inputs += b"\0" + data
+        if name == "packs":
+            guard = git_file(revision, PACKS_GUARD)
+            if guard is not None:
+                inputs += b"\0" + guard
         tag = f"{REGISTRY}/{name}:{pin['commit'][:12]}-{hashlib.sha256(inputs).hexdigest()[:12]}"
         result[name] = (pin, tag)
     return result
 
 
-def docker_build_command(tag, dockerfile, context, has_github_token):
+def allow_packs_secret(name, pin, base_pin, event, token):
+    if not token or name != "packs" or pin["source"] not in PACKS_SOURCES:
+        return False
+    if event == "pull_request":
+        return base_pin is not None and pin == base_pin
+    return event == "push"
+
+
+def docker_build_command(tag, dockerfile, context, has_github_token, packs=False):
     command = ["docker", "build", "--tag", tag, "--file", str(dockerfile)]
+    if packs:
+        command += ["--build-context", f"infra={ROOT}"]
     if has_github_token:
         command += ["--secret", "id=github_token,env=IMAGE_BUILD_GITHUB_TOKEN"]
     return command + [str(context)]
@@ -63,6 +80,15 @@ def main():
         return
     if sys.argv[1] != "build":
         raise ValueError("expected plan or build")
+    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    base_images = {}
+    if event == "pull_request":
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event_file:
+            base_sha = json.load(event_file)["pull_request"]["base"]["sha"]
+        if not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+            raise ValueError("invalid pull request base")
+        base_raw = git_file(base_sha, "deploy/images.json")
+        base_images = json.loads(base_raw) if base_raw is not None else {}
     previous = resolve(f"{revision}^")
     output = Path(sys.argv[2])
     output.mkdir(parents=True, exist_ok=True)
@@ -70,13 +96,18 @@ def main():
     for name, (pin, tag) in images.items():
         if name in previous and previous[name][1] == tag:
             continue
+        base_pin = base_images.get(name)
+        allowed = allow_packs_secret(name, pin, base_pin, event, os.environ.get(TOKEN_ENV))
+        build_env = os.environ.copy()
+        if not allowed:
+            build_env.pop(TOKEN_ENV, None)
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "source"
-            subprocess.run(["git", "clone", "--no-checkout", "--filter=blob:none", pin["source"], str(source)], check=True)
-            subprocess.run(["git", "-C", str(source), "checkout", "--detach", pin["commit"]], check=True)
+            subprocess.run(["git", "clone", "--no-checkout", "--filter=blob:none", pin["source"], str(source)], check=True, env={k: v for k, v in build_env.items() if k != TOKEN_ENV})
+            subprocess.run(["git", "-C", str(source), "checkout", "--detach", pin["commit"]], check=True, env={k: v for k, v in build_env.items() if k != TOKEN_ENV})
             dockerfile = ROOT / pin["dockerfile"][6:] if pin["dockerfile"].startswith("infra:") else source / pin["dockerfile"]
-            subprocess.run(docker_build_command(tag, dockerfile, source / pin["context"],
-                                                bool(os.environ.get("IMAGE_BUILD_GITHUB_TOKEN"))), check=True)
+            subprocess.run(docker_build_command(tag, dockerfile, source / pin["context"], allowed, name == "packs"),
+                           check=True, env=build_env)
         tags.append(tag)
     (output / "tags.json").write_text(json.dumps(tags))
     if tags:

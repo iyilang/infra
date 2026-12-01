@@ -6,6 +6,7 @@ data "google_service_account" "runtime" {
     "iyi-ingest",
     "iyi-probe",
     "iyi-packs",
+    "iyi-newsletter",
   ])
 
   project    = var.project_id

@@ -58,7 +58,8 @@ deploy_site() {
 for entry in "iyi-probe-public iyi-probe probe/firebase.json" \
              "iyi-proxy iyi-proxy hosting/proxy.firebase.json" \
              "iyi-sum iyi-sum hosting/sum.firebase.json" \
-             "iyi-packs iyi-packs hosting/packs.firebase.json"; do
+             "iyi-packs iyi-packs hosting/packs.firebase.json" \
+             "iyi-newsletter iyi-newsletter hosting/newsletter.firebase.json"; do
   read -r service site config <<<"$entry"
   if jq -e --arg service "$service" '.[$service] | strings | test("[^[:space:]]")' <<<"$images" >/dev/null; then
     gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >"$runner_temp/iyi-$service.log" 2>&1

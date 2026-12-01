@@ -39,11 +39,11 @@ assert not module.check(plan("google_project_service", ["create"], {
 }))
 assert not module.check(plan("google_cloud_run_v2_job", ["create"], {"name": "iyi-ingest"}))
 assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": "iyi-packs"}))
-assert module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": "iyi-newsletter"}))
+assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": "iyi-newsletter"}))
 
 # Hosting site IDs must never be deleted or replaced in either order.
 for existing in (False, True):
-    for site_id in ("iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs"):
+    for site_id in ("iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"):
         for actions in (["delete"], ["delete", "create"], ["create", "delete"]):
             candidate = plan("google_firebase_hosting_site", actions, {"site_id": site_id}, existing=existing)
             assert module.check(candidate), (existing, site_id, actions)

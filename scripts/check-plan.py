@@ -122,7 +122,7 @@ def check(plan, *, database_provision=None, database_ready=False):
             except (KeyError, IndexError, TypeError):
                 errors.append("invalid newsletter service template")
         if kind == "google_firebase_hosting_site":
-            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs"}:
+            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"}:
                 errors.append("unexpected Hosting site")
         if kind == "google_project_service":
             if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:

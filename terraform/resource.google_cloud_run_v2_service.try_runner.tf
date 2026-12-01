@@ -4,9 +4,9 @@ resource "google_cloud_run_v2_service" "try_runner" {
     if var.try_accounts_ready && name == "iyi-try-runner" && length(trimspace(image)) > 0
   }
 
-  project              = var.project_id
-  name                 = each.key
-  location             = var.region
+  project  = var.project_id
+  name     = each.key
+  location = var.region
   # The front reaches the run.app URL without VPC egress. Internal-only ingress
   # would reject that path; IAM authentication is the invocation boundary.
   ingress              = "INGRESS_TRAFFIC_ALL"

@@ -3,11 +3,11 @@ locals {
 
   # Only explicitly supplied, nonempty images are deployed.
   service_definitions = {
-    iyi-proxy          = { site = "iyi-proxy", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-proxy", args = ["proxy"], env = { SUM_ORIGIN = google_firebase_hosting_site.sites["iyi-sum"].default_url } }
-    iyi-sum            = { site = "iyi-sum", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-sum-reader", args = ["sum"], env = {} }
-    iyi-packs          = { site = "iyi-packs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-packs", args = [], env = { PACKS_URL = lookup(var.public_base_urls, "iyi-packs", google_firebase_hosting_site.sites["iyi-packs"].default_url), IYI_WEB_ENV = "production" } }
-    iyi-newsletter     = { site = "iyi-newsletter", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-newsletter", args = [], env = { BASE_URL = lookup(var.public_base_urls, "iyi-newsletter", google_firebase_hosting_site.sites["iyi-newsletter"].default_url), IYI_WEB_ENV = "production" } }
-    iyi-try            = { site = "iyi-try", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-try", args = [], env = {
+    iyi-proxy      = { site = "iyi-proxy", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-proxy", args = ["proxy"], env = { SUM_ORIGIN = google_firebase_hosting_site.sites["iyi-sum"].default_url } }
+    iyi-sum        = { site = "iyi-sum", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-sum-reader", args = ["sum"], env = {} }
+    iyi-packs      = { site = "iyi-packs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-packs", args = [], env = { PACKS_URL = lookup(var.public_base_urls, "iyi-packs", google_firebase_hosting_site.sites["iyi-packs"].default_url), IYI_WEB_ENV = "production" } }
+    iyi-newsletter = { site = "iyi-newsletter", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-newsletter", args = [], env = { BASE_URL = lookup(var.public_base_urls, "iyi-newsletter", google_firebase_hosting_site.sites["iyi-newsletter"].default_url), IYI_WEB_ENV = "production" } }
+    iyi-try = { site = "iyi-try", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-try", args = [], env = {
       RUNNER_URL           = var.try_accounts_ready ? google_cloud_run_v2_service.try_runner["iyi-try-runner"].uri : ""
       RUNNER_AUTH          = "metadata"
       GUIDES_URL           = var.try_accounts_ready ? lookup(var.public_base_urls, "iyi-guides", google_firebase_hosting_site.sites["iyi-guides"].default_url) : ""
@@ -18,7 +18,7 @@ locals {
       ROBOTS_MODE          = "noindex"
       BLOCKLIST            = ""
     } }
-    iyi-guides         = { site = "iyi-guides", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-guides", args = [], env = {
+    iyi-guides = { site = "iyi-guides", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-guides", args = [], env = {
       TRY_URL     = var.try_accounts_ready ? lookup(var.public_base_urls, "iyi-try", google_firebase_hosting_site.sites["iyi-try"].default_url) : ""
       IYI_WEB_ENV = "production"
       ROBOTS      = "noindex"

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Check a saved Terraform plan without printing its contents."""
+import copy
 import json
 import re
 import sys
@@ -119,6 +120,32 @@ def check(plan):
     return errors
 
 
+def image_change_kind(kind, change):
+    """Classify image-only updates without logging image references or state."""
+    if kind not in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
+        return None
+    before = change.get("before")
+    after = change.get("after")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return "unclassified"
+    before = copy.deepcopy(before)
+    after = copy.deepcopy(after)
+    path = ("template", "template", "containers") if kind == "google_cloud_run_v2_job" else ("template", "containers")
+    for field in path:
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return "unclassified"
+        before = before.get(field)
+        after = after.get(field)
+        if not isinstance(before, list) or not isinstance(after, list) or len(before) != 1 or len(after) != 1:
+            return "unclassified"
+        before, after = before[0], after[0]
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return "unclassified"
+    if before.pop("image", None) == after.pop("image", None):
+        return "non-image fields"
+    return "image reference" if before == after else "image reference and non-image fields"
+
+
 def summary(plan, errors):
     mode = "initial creation-only" if first_plan(plan) else "subsequent non-destructive"
     counts = Counter()
@@ -157,7 +184,8 @@ def summary(plan, errors):
             after = after if isinstance(after, dict) else {}
             name = after.get("site_id" if kind == "google_firebase_hosting_site" else "name")
             if isinstance(name, str) and re.fullmatch(r"iyi-[a-z0-9-]{1,58}", name):
-                labels.append(f"{kind}:{name}")
+                detail = image_change_kind(kind, resource["change"]) if action == "update" else None
+                labels.append(f"{kind}:{name}" + (f" ({detail})" if detail else ""))
             else:
                 labels.append(kind)
         if labels:

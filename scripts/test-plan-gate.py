@@ -83,6 +83,17 @@ assert "subsequent non-destructive" in module.summary(later_update, [])
 runner_update = plan("google_cloud_run_v2_service", ["update"], runner, existing=True)
 assert "google_cloud_run_v2_service:iyi-try-runner" in module.summary(runner_update, []), (
     "plan summary must identify changed Cloud Run resources")
+image_update = plan("google_cloud_run_v2_service", ["update"], {
+    "name": "iyi-packs", "template": [{"containers": [{"image": "example:tag"}]}],
+}, existing=True)
+image_update["resource_changes"][0]["change"]["before"] = {
+    "name": "iyi-packs", "template": [{"containers": [{"image": "example@sha256:digest"}]}],
+}
+assert "image reference" in module.summary(image_update, []), "image-only updates must be identified"
+env_update = copy.deepcopy(image_update)
+env_update["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"] = [{"name": "X", "value": "secret"}]
+assert "non-image fields" in module.summary(env_update, []), "other template changes must be identified"
+assert "secret" not in module.summary(env_update, []), "plan values must stay private"
 assert not module.check(plan("google_project_service", ["create"], {
     "project": "iyi-lang", "service": "run.googleapis.com",
 }))

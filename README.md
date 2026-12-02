@@ -67,6 +67,8 @@ The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
 
 ## Try and guides readiness
 
+As of 2026-12-02, Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`; deployment and public access remain gated.
+
 `try_accounts_ready` defaults to false. The Try and Guides runtime-account
 lookups, Cloud Run services, Hosting sites, deploys, smoke checks, and retention
 changes remain disabled until the three accounts exist. After the bootstrap

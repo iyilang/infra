@@ -91,11 +91,24 @@ The plan gate permits a delete-then-create only for that exact resource when
 Terraform's `action_reason` is `replace_because_tainted`, its before-state has
 deletion protection off and no ready revision or URI, and its invoker check is
 enabled. The checked main apply also requires a different resolved image digest
-and verifies the live runner has no ready revision, traffic, or service IAM
-bindings. Advisory PR plans contain image tags, so they cannot prove the digest
-changed. The existing allowlisted invoker creates remain permitted; IAM updates
-and all other deletions and replacements remain forbidden. Remove this recovery
-exception after the runner becomes healthy once.
+and verifies the live runner has no ready revision or traffic, exactly the
+temporary service-scoped delete grant, and no effective project-level delete.
+Advisory PR plans contain tags and cannot prove the digest changed. The
+allowlisted invoker creates remain permitted; IAM updates and all other
+deletions and replacements remain forbidden.
+
+After this recovery change merges, a human runs
+`bootstrap/bootstrap.sh --dry-run --grant-runner-recovery-delete`, then
+`bootstrap/bootstrap.sh --apply --grant-runner-recovery-delete` in the command
+palette. The opt-in role contains only `run.services.delete` and is bound only
+to the deployer on the existing runner service. Cloud Run does not support a
+project-level `resource.name` condition for this operation. A PR plan reports a
+missing grant as a notice; the checked main apply refuses it. After the runner
+becomes healthy, run `bootstrap/bootstrap.sh --apply --revoke-runner-recovery-delete`
+and remove this recovery exception together. The service-scoped binding is
+expected to disappear when the old service is deleted; verify it on the new
+service. Revoking an already absent binding is a no-op. The unbound custom role
+remains in the project.
 
 The final apply step attempts to close and verify both services after a failed
 or cancelled run. GitHub cannot guarantee that step after force cancellation,

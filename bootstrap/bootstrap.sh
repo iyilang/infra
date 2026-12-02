@@ -36,6 +36,11 @@ REGISTRY_READ_ROLE=iyiTerraformRegistryRead
 SECRET_READ_ROLE=iyiTerraformSecretRead
 RUN_POLICY_ROLE=iyiRunSetIamPolicy
 SQL_INSTANCE_ROLE=iyiNewsletterSqlInstance
+RECOVERY_ROLE=iyiTryRunnerRecoveryDelete
+RECOVERY_ROLE_NAME="projects/${PROJECT}/roles/${RECOVERY_ROLE}"
+RECOVERY_SERVICE=iyi-try-runner
+RECOVERY_ACTION=
+BILLING_SET=0
 APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update,cloudsql.instances.create,cloudsql.instances.get,cloudsql.databases.create,cloudsql.databases.get,cloudsql.databases.list,cloudsql.databases.update,cloudsql.users.create,cloudsql.users.list'
 PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list'
 RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-newsletter iyi-try iyi-try-runner iyi-guides)
@@ -50,11 +55,11 @@ CREATED=0
 DESCRIPTION=
 CAPTURED=
 CAPTURE_ERROR=
-
 usage() {
-  printf '%s\n' 'Usage: bootstrap.sh [--check | --dry-run | --apply] [--billing-account ACCOUNT] [--activate-registry-cleanup]' \
+  printf '%s\n' 'Usage: bootstrap.sh [--check | --dry-run | --apply] [--billing-account ACCOUNT] [--activate-registry-cleanup] [--grant-runner-recovery-delete | --revoke-runner-recovery-delete]' \
     'Default --check is read-only; --dry-run is offline; --apply requires an approved human and gcloud CLI login.' \
-    'For --check and --apply, supply the billing account through IYI_BILLING_ACCOUNT or --billing-account.' \
+    'For ordinary --check and --apply, supply the billing account through IYI_BILLING_ACCOUNT or --billing-account.' \
+    'Recovery flags operate only on the failed runner service and do not require a billing account.' \
     '--activate-registry-cleanup is valid only with --apply, after reviewing images older than 30 days that deployments and rollbacks still need.'
 }
 
@@ -68,17 +73,23 @@ while (($#)); do
     --billing-account)
       if (($# < 2)); then usage >&2; exit 2; fi
       BILLING_ACCOUNT=$2
+      BILLING_SET=1
       shift
       ;;
-    --billing-account=*) BILLING_ACCOUNT=${1#--billing-account=} ;;
+    --billing-account=*) BILLING_ACCOUNT=${1#--billing-account=}; BILLING_SET=1 ;;
     --activate-registry-cleanup) ACTIVATE_REGISTRY_CLEANUP=1 ;;
+    --grant-runner-recovery-delete|--revoke-runner-recovery-delete)
+      [[ -z "$RECOVERY_ACTION" ]] || { usage >&2; exit 2; }
+      RECOVERY_ACTION=${1#--}
+      ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
   shift
 done
+if [[ -n "$RECOVERY_ACTION" ]] && ((BILLING_SET || ACTIVATE_REGISTRY_CLEANUP)); then usage >&2; exit 2; fi
 if ((ACTIVATE_REGISTRY_CLEANUP)) && [[ "$MODE" != apply ]]; then usage >&2; exit 2; fi
-if [[ "$MODE" != dry-run ]]; then
+if [[ "$MODE" != dry-run && -z "$RECOVERY_ACTION" ]]; then
   BILLING_ACCOUNT=${BILLING_ACCOUNT#billingAccounts/}
   if [[ ! "$BILLING_ACCOUNT" =~ ^[[:alnum:]]{6}-[[:alnum:]]{6}-[[:alnum:]]{6}$ ]]; then
     echo 'Supply a valid billing account via IYI_BILLING_ACCOUNT or --billing-account; its value will not be printed.' >&2
@@ -135,6 +146,147 @@ require_json() {
     'length == 1 and (.[0] | type == $expected)' <<<"$data" >/dev/null 2>&1; then
     printf '%s: UNREADABLE (expected a single JSON %s)\n' "$label" "$expected" >&2
     return 1
+  fi
+}
+
+# The temporary delete role is bound only on the failed Cloud Run service.
+# Cloud Run does not support resource.name conditions for DeleteService.
+runner_recovery() {
+  local project_policy service service_policy role_json role_state=absent policy_state=empty rc
+  local sql_expression="resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
+  local -a service_describe=(gcloud run services describe "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --format=json)
+  local -a service_policy_read=(gcloud run services get-iam-policy "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --format=json)
+  local -a role_read=(gcloud iam roles describe "$RECOVERY_ROLE" --project="$PROJECT" --format=json)
+  if [[ "$MODE" == dry-run ]]; then
+    print_read_command gcloud projects get-iam-policy "$PROJECT" --format=json
+    print_read_command "${service_describe[@]}"
+    print_read_command "${service_policy_read[@]}"
+    print_read_command "${role_read[@]}"
+    if [[ "$RECOVERY_ACTION" == grant-runner-recovery-delete ]]; then
+      echo 'If the role is absent:'
+      mutate gcloud iam roles create "$RECOVERY_ROLE" --project="$PROJECT" --title="$RECOVERY_ROLE" --stage=GA --permissions=run.services.delete --description="$OWNER_MARKER"
+      echo 'If the owned role is disabled:'
+      mutate gcloud iam roles update "$RECOVERY_ROLE" --project="$PROJECT" --stage=GA
+      echo 'If the exact service binding is absent:'
+      mutate gcloud run services add-iam-policy-binding "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --member="$DEPLOYER_MEMBER" --role="$RECOVERY_ROLE_NAME" --condition=None
+    else
+      echo 'If the exact service binding is present:'
+      mutate gcloud run services remove-iam-policy-binding "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --member="$DEPLOYER_MEMBER" --role="$RECOVERY_ROLE_NAME" --condition=None
+    fi
+    return
+  fi
+  if ! capture_output gcloud projects get-iam-policy "$PROJECT" --format=json --quiet; then
+    echo 'UNREADABLE project IAM policy; refusing recovery grant action.' >&2; exit 1
+  fi
+  project_policy=$CAPTURED
+  require_iam_policy 'project IAM policy' "$project_policy" || exit 1
+  if ! jq -e --arg role "$RECOVERY_ROLE_NAME" --arg deployer "$DEPLOYER_MEMBER" --arg expression "$sql_expression" \
+    'all(.bindings[]?; . as $b |
+      ($b.role != $role) and
+      (if ($b.members | index($deployer)) == null then true else
+        (([$b.members[]] == [$deployer]) and
+         ((($b.role == "projects/iyi-lang/roles/iyiTerraformApply" or
+            $b.role == "projects/iyi-lang/roles/iyiRunSetIamPolicy" or
+            $b.role == "roles/firebasehosting.admin") and $b.condition == null) or
+          ($b.role == "projects/iyi-lang/roles/iyiNewsletterSqlInstance" and $b.condition.expression == $expression)))
+       end))' <<<"$project_policy" >/dev/null; then
+    drift 'project IAM has a recovery role binding or unexpected deployer grant; refusing recovery action'
+    return 1
+  fi
+  if ! capture_output "${service_describe[@]}"; then
+    if [[ "$RECOVERY_ACTION" == revoke-runner-recovery-delete ]] &&
+       [[ "$CAPTURE_ERROR" == *'Cannot find service [iyi-try-runner]'* ]]; then
+      echo 'Runner recovery delete grant: REVOKED'
+      return
+    fi
+    echo "UNREADABLE runner service: $CAPTURE_ERROR" >&2; exit 1
+  fi
+  service=$CAPTURED
+  require_json 'runner service' object "$service" || exit 1
+  if [[ "$RECOVERY_ACTION" == grant-runner-recovery-delete ]] && ! jq -e \
+    '.metadata.name == "iyi-try-runner" and (.status.url == null or .status.url == "") and
+     (.status.latestReadyRevisionName == null or .status.latestReadyRevisionName == "") and
+     (.status.traffic == null or .status.traffic == []) and
+     ([.status.conditions[]? | select(.type == "Ready" and .status == "False")] | length == 1) and
+     ([.status.conditions[]? | select(.type == "Ready")] | length == 1)' <<<"$service" >/dev/null; then
+    drift 'runner is ready, routed, or has incomplete status; refusing recovery grant'
+    return 1
+  fi
+  if ! capture_output "${service_policy_read[@]}"; then
+    echo 'UNREADABLE runner IAM policy; refusing recovery action.' >&2; exit 1
+  fi
+  service_policy=$CAPTURED
+  require_iam_policy 'runner IAM policy' "$service_policy" || exit 1
+  if jq -e --arg role "$RECOVERY_ROLE_NAME" --arg member "$DEPLOYER_MEMBER" \
+    '(.auditConfigs // []) == [] and (.bindings // []) == []' <<<"$service_policy" >/dev/null; then
+    policy_state=empty
+  elif jq -e --arg role "$RECOVERY_ROLE_NAME" --arg member "$DEPLOYER_MEMBER" \
+    '(.auditConfigs // []) == [] and (.bindings | length == 1) and
+     (.bindings[0] | .role == $role and .members == [$member] and .condition == null)' <<<"$service_policy" >/dev/null; then
+    policy_state=exact
+  elif [[ "$RECOVERY_ACTION" == grant-runner-recovery-delete ]]; then
+    drift 'runner IAM is not empty or the exact unconditional recovery grant'
+    return 1
+  elif [[ "$RECOVERY_ACTION" == revoke-runner-recovery-delete ]] && jq -e --arg role "$RECOVERY_ROLE_NAME" \
+    'all(.bindings[]?; .role != $role)' <<<"$service_policy" >/dev/null; then
+    policy_state=empty
+  elif [[ "$RECOVERY_ACTION" == revoke-runner-recovery-delete ]] && jq -e \
+    --arg role "$RECOVERY_ROLE_NAME" --arg member "$DEPLOYER_MEMBER" \
+    '[.bindings[]? | select(.role == $role)] |
+     length == 1 and (.[0] | .members == [$member] and .condition == null)' <<<"$service_policy" >/dev/null; then
+    policy_state=exact
+  else
+    policy_state=other
+  fi
+  if describe "custom role ${RECOVERY_ROLE}" "${role_read[@]}"; then
+    role_json=$DESCRIPTION
+    if ! jq -e --arg marker "$OWNER_MARKER" \
+      '(.deleted != true) and (.description == $marker) and (.includedPermissions == ["run.services.delete"]) and
+       (.stage == "GA" or .stage == "DISABLED")' <<<"$role_json" >/dev/null; then
+      drift 'runner recovery role has unexpected permissions, stage, or ownership'
+      return 1
+    fi
+    role_state=$(jq -r '.stage' <<<"$role_json")
+  else
+    rc=$?
+    ((rc == 1)) || return "$rc"
+  fi
+  if [[ "$RECOVERY_ACTION" == grant-runner-recovery-delete ]]; then
+    if [[ "$MODE" == check ]]; then
+      [[ "$role_state" == GA && "$policy_state" == exact ]] || { echo 'Runner recovery delete grant: NOT READY'; return 1; }
+    else
+      if [[ "$role_state" == absent ]]; then
+        mutate gcloud iam roles create "$RECOVERY_ROLE" --project="$PROJECT" --title="$RECOVERY_ROLE" --stage=GA --permissions=run.services.delete --description="$OWNER_MARKER"
+      elif [[ "$role_state" == DISABLED ]]; then
+        mutate gcloud iam roles update "$RECOVERY_ROLE" --project="$PROJECT" --stage=GA
+      fi
+      if [[ "$policy_state" == empty ]]; then
+        mutate gcloud run services add-iam-policy-binding "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --member="$DEPLOYER_MEMBER" --role="$RECOVERY_ROLE_NAME" --condition=None
+      fi
+      capture_output "${service_policy_read[@]}" || { echo 'Cannot verify runner recovery binding.' >&2; exit 1; }
+      if ! jq -e --arg role "$RECOVERY_ROLE_NAME" --arg member "$DEPLOYER_MEMBER" \
+        '(.auditConfigs // []) == [] and (.bindings | length == 1) and
+         (.bindings[0] | .role == $role and .members == [$member] and .condition == null)' <<<"$CAPTURED" >/dev/null; then
+        echo 'Runner recovery binding readback failed.' >&2; exit 1
+      fi
+    fi
+    echo 'Runner recovery delete grant: READY'
+  else
+    if [[ "$policy_state" == other ]]; then
+      drift 'runner IAM contains unexpected bindings; refusing automatic revoke'
+      return 1
+    fi
+    if [[ "$policy_state" == exact ]]; then
+      if [[ "$MODE" == apply ]]; then
+        mutate gcloud run services remove-iam-policy-binding "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --member="$DEPLOYER_MEMBER" --role="$RECOVERY_ROLE_NAME" --condition=None
+        capture_output "${service_policy_read[@]}" || { echo 'Cannot verify runner recovery revoke.' >&2; exit 1; }
+        jq -e --arg role "$RECOVERY_ROLE_NAME" 'all(.bindings[]?; .role != $role)' <<<"$CAPTURED" >/dev/null || { echo 'Runner recovery revoke readback failed.' >&2; exit 1; }
+      else
+        echo 'Runner recovery delete grant: NOT REVOKED'
+        return 1
+      fi
+    fi
+    echo 'Runner recovery delete grant: REVOKED'
   fi
 }
 
@@ -636,6 +788,11 @@ else
   print_read_command "${access_token_command[@]}"
   print_read_command "${project_command[@]}"
   print_read_command "${services_command[@]}"
+fi
+
+if [[ -n "$RECOVERY_ACTION" ]]; then
+  runner_recovery
+  exit $?
 fi
 
 for api in "${APIS[@]}"; do

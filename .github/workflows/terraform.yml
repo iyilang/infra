@@ -46,6 +46,7 @@ jobs:
           python3 scripts/test-try-smoke.py
           python3 scripts/test-try-probes.py
           python3 scripts/test-try-recovery-live.py
+          python3 scripts/test-runner-recovery-bootstrap.py
           python3 scripts/test-terraform-state.py
           python3 scripts/test-newsletter-credential.py
           shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh
@@ -176,6 +177,14 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-gate-errors.log" || echo 'Diagnostic output withheld: it could not be sanitized.'
           fi
           exit "$status"
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        if: ${{ steps.state.outputs.state == 'present' }}
+        with:
+          version: '580.0.0'
+      - name: Inspect runner recovery grant
+        id: recovery_preflight
+        if: ${{ steps.state.outputs.state == 'present' }}
+        run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json" --advisory
       - name: Comment plan verdict
         if: ${{ always() }}
         env:
@@ -187,6 +196,7 @@ jobs:
           PLAN_AUTH_OUTCOME: ${{ steps.plan_auth.outcome }}
           STATE_STATUS: ${{ steps.state.outputs.state }}
           PLAN_SUMMARY: ${{ steps.gate.outputs.summary }}
+          RECOVERY_OUTCOME: ${{ steps.recovery_preflight.outcome }}
         run: |
           [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] || { echo 'Invalid pull request number.' >&2; exit 1; }
           if [[ "$PROVIDER_STATUS" == missing || "$PROVIDER_STATUS" == invalid ]]; then
@@ -200,6 +210,8 @@ jobs:
             message='Terraform plan blocked: WIF authentication failed. Check the bootstrap provider and plan identity grants.'
           elif [[ "$STATE_STATUS" == absent ]]; then
             message='No Terraform state yet: the first apply on main creates it; PR plans work after that'
+          elif [[ "$RECOVERY_OUTCOME" == failure ]]; then
+            message='Terraform plan blocked: live runner recovery preflight failed. See the workflow run.'
           else
             message=${PLAN_SUMMARY:-'Terraform plan blocked before the policy check. See the workflow run.'}
           fi

@@ -78,7 +78,7 @@ def is_tainted_runner_replacement(resource):
         before.get("name") == "iyi-try-runner" and before.get("project") == "iyi-lang" and
         before.get("location") == "us-central1" and before.get("deletion_protection") is False and
         before.get("invoker_iam_disabled") is False and "latest_ready_revision" in before and
-        before["latest_ready_revision"] is None and "uri" in before and before["uri"] is None and
+        before["latest_ready_revision"] in (None, "") and "uri" in before and before["uri"] in (None, "") and
         after.get("name") == "iyi-try-runner" and after.get("project") == "iyi-lang" and
         after.get("location") == "us-central1"
     )

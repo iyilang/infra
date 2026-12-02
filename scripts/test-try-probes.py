@@ -95,12 +95,27 @@ message = failure(truncated)
 assert "truncated" in message and "marker_names=" not in message and secret not in message
 
 mqueue = "runtime-mqueue: REFUSED errno=13 /dev/mqueue"
-mqueue_expected = expected + mqueue + "\n"
-mqueue_output = output + "PROBE " + mqueue + "\n"
-assert module.check(mqueue_expected, {**result, "stdout": mqueue_output}) == entries + [mqueue]
+mqueue_expected = expected
+mqueue_output = output
+assert module.check(mqueue_expected, {**result, "stdout": mqueue_output}) == entries
+absent_mqueue = mqueue_output.replace(mqueue, "runtime-mqueue: REFUSED errno=2 /dev/mqueue")
+assert module.check(mqueue_expected, {**result, "stdout": absent_mqueue}) == [
+    "runtime-mqueue: REFUSED errno=2 /dev/mqueue" if entry == mqueue else entry for entry in entries
+]
+for invalid in (
+    absent_mqueue.replace("runtime-mqueue: REFUSED errno=2", "runtime-mqueue: LEAK errno=2"),
+    absent_mqueue.replace("runtime-mqueue: REFUSED errno=2", "runtime-mqueue: REFUSED errno=20"),
+    absent_mqueue.replace("/dev/mqueue", "/dev/mqueue/other"),
+    absent_mqueue.replace("PROBE runtime-net: REFUSED errno=97", "PROBE runtime-net: REFUSED errno=2"),
+    absent_mqueue + "PROBE runtime-mqueue: REFUSED errno=13 /dev/mqueue\n",
+    absent_mqueue.replace("PROBE runtime-mqueue: REFUSED errno=2 /dev/mqueue\n", ""),
+):
+    rejects(mqueue_expected, {**result, "stdout": invalid})
+rejects(mqueue_expected, {**result, "stdout": absent_mqueue, "stdout_truncated": True})
+rejects(expected, {**result, "stdout": output.replace(
+    "PROBE runtime-net: REFUSED errno=97", "PROBE runtime-net: REFUSED errno=2")})
 for actual, category in (
     ("LEAK writable /dev/mqueue", "LEAK"),
-    ("REFUSED errno=2 /dev/mqueue", "REFUSED errno=2"),
     (f"REFUSED errno={secret} /dev/mqueue", "other/malformed"),
     ("REFUSED errno=99 /dev/mqueue", "other/malformed"),
 ):

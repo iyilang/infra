@@ -38,6 +38,11 @@ runtime-rootfs-var-tmp runtime-scratch-root runtime-var-log runtime-run
 runtime-devshm runtime-mqueue runtime-persist-scan runtime-unshare-userns
 """.split())
 DIAGNOSTIC_LIMIT = 128
+MQUEUE_CATEGORIES = {
+    "runtime-mqueue: LEAK writable /dev/mqueue": "LEAK",
+    "runtime-mqueue: REFUSED errno=13 /dev/mqueue": "REFUSED errno=13",
+    "runtime-mqueue: REFUSED errno=2 /dev/mqueue": "REFUSED errno=2",
+}
 
 
 def marker_name(entry):
@@ -61,6 +66,10 @@ def marker_differences(entries, observed):
         "actual_names": [marker_name(entry) for entry in observed[:shown]],
         "missing_names": dict(sorted((expected_counts - actual_counts).items())),
         "extra_names": dict(sorted((actual_counts - expected_counts).items())),
+        "runtime_mqueue_categories": dict(sorted(Counter(
+            MQUEUE_CATEGORIES.get(entry, "other/malformed")
+            for entry in observed if entry.partition(":")[0] == "runtime-mqueue"
+        ).items())),
         "changed_verdict_names": sorted({
             marker_name(entry) for entry in observed
             if marker_name(entry) in expected_lines and entry != expected_lines[marker_name(entry)]

@@ -38,16 +38,16 @@ rejects(expected.replace("runtime-net: REFUSED errno=97\n", ""), result)
 rejects(expected.replace("runtime-net: REFUSED errno=97", "runtime-net: LEAK socket created"), result)
 rejects(expected + entries[0] + "\n", result)
 
-def failure(run):
+def failure(run, manifest=expected):
     try:
-        module.check(expected, run)
+        module.check(manifest, run)
     except ValueError as error:
         return str(error)
     raise AssertionError("unsafe deployed probe result passed")
 
 
-def marker_report(run):
-    message = failure(run)
+def marker_report(run, manifest=expected):
+    message = failure(run, manifest)
     assert "; marker_names=" in message, message
     return json.loads(message.split("; marker_names=", 1)[1])
 
@@ -94,6 +94,41 @@ truncated = {**result, "stdout": output + secret, "stdout_truncated": True}
 message = failure(truncated)
 assert "truncated" in message and "marker_names=" not in message and secret not in message
 
+mqueue = "runtime-mqueue: REFUSED errno=13 /dev/mqueue"
+mqueue_expected = expected + mqueue + "\n"
+mqueue_output = output + "PROBE " + mqueue + "\n"
+assert module.check(mqueue_expected, {**result, "stdout": mqueue_output}) == entries + [mqueue]
+for actual, category in (
+    ("LEAK writable /dev/mqueue", "LEAK"),
+    ("REFUSED errno=2 /dev/mqueue", "REFUSED errno=2"),
+    (f"REFUSED errno={secret} /dev/mqueue", "other/malformed"),
+    ("REFUSED errno=99 /dev/mqueue", "other/malformed"),
+):
+    run = {**result, "stdout": mqueue_output.replace(mqueue, "runtime-mqueue: " + actual)}
+    report = marker_report(run, mqueue_expected)
+    assert report["runtime_mqueue_categories"] == {category: 1}, report
+    assert report["changed_verdict_names"] == ["runtime-mqueue"], report
+    assert secret not in json.dumps(report)
+
+malformed_mqueue = {**result, "stdout": mqueue_output.replace(mqueue, "runtime-mqueue")}
+report = marker_report(malformed_mqueue, mqueue_expected)
+assert report["runtime_mqueue_categories"] == {"other/malformed": 1}, report
+
+duplicate_mqueue = {**result, "stdout": mqueue_output + "PROBE runtime-mqueue: LEAK writable /dev/mqueue\n"}
+report = marker_report(duplicate_mqueue, mqueue_expected)
+assert report["runtime_mqueue_categories"] == {"LEAK": 1, "REFUSED errno=13": 1}, report
+assert report["extra_names"]["runtime-mqueue"] == 1, report
+
+other_failure = {**result, "stdout": mqueue_output.replace(
+    "PROBE runtime-net: REFUSED errno=97", f"PROBE runtime-net: LEAK {secret}")}
+report = marker_report(other_failure, mqueue_expected)
+assert report["runtime_mqueue_categories"] == {"REFUSED errno=13": 1}, report
+assert secret not in json.dumps(report)
+
+truncated_mqueue = {**result, "stdout": mqueue_output + secret, "stdout_truncated": True}
+message = failure(truncated_mqueue, mqueue_expected)
+assert "truncated" in message and "runtime_mqueue_categories" not in message and secret not in message
+
 with tempfile.TemporaryDirectory() as directory:
     manifest_path = Path(directory) / "expected.txt"
     result_path = Path(directory) / "result.json"
@@ -107,4 +142,11 @@ with tempfile.TemporaryDirectory() as directory:
     command = subprocess.run([sys.executable, str(Path(__file__).with_name("check-try-probes.py")),
                               str(manifest_path), str(result_path)], capture_output=True, text=True)
     assert command.returncode == 0 and secret not in command.stdout + command.stderr
+    manifest_path.write_text(mqueue_expected, encoding="utf-8")
+    result_path.write_text(json.dumps({**result, "stdout": mqueue_output.replace(
+        mqueue, f"runtime-mqueue: REFUSED errno={secret} /dev/mqueue")}), encoding="utf-8")
+    command = subprocess.run([sys.executable, str(Path(__file__).with_name("check-try-probes.py")),
+                              str(manifest_path), str(result_path)], capture_output=True, text=True)
+    assert command.returncode != 0 and command.stdout == "" and secret not in command.stderr
+    assert "other/malformed" in command.stderr
 print("Deployed probe checker rejects leaks, missing and extra markers, and incomplete runs.")

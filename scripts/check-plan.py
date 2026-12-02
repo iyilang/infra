@@ -188,8 +188,10 @@ def check(plan, *, database_provision=None, database_ready=False, try_public_acc
                 (name in ("iyi-try", "iyi-guides") and
                  after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
             )
-            if (after.get("project") != "iyi-lang" or after.get("role") != "roles/run.invoker" or
-                    not allowed_invoker):
+            unknown = change.get("after_unknown", {})
+            if (after.get("project") != "iyi-lang" or after.get("location") != "us-central1" or
+                    not isinstance(unknown, dict) or unknown.get("location", False) is not False or
+                    after.get("role") != "roles/run.invoker" or not allowed_invoker):
                 errors.append("unexpected Cloud Run invoker grant")
         if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-newsletter":
             try:

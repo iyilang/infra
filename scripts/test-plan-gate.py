@@ -133,6 +133,7 @@ assert not module.check(plan("google_cloud_run_v2_service", ["create"], runner))
 invoker = {
     "name": "iyi-try-runner",
     "project": "iyi-lang",
+    "location": "us-central1",
     "role": "roles/run.invoker",
     "member": "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com",
 }
@@ -150,6 +151,19 @@ for service, member in canonical_grants:
             "the provider's canonical form must be accepted for an allowlisted grant", service, actions)
     with_canonical_grants["resource_changes"].extend(
         plan("google_cloud_run_v2_service_iam_member", ["no-op"], grant)["resource_changes"])
+for service, member in canonical_grants:
+    for name in (service, f"projects/iyi-lang/locations/us-central1/services/{service}"):
+        for location in ("europe-west1", None):
+            grant = {**invoker, "name": name, "member": member, "location": location}
+            assert module.check(plan("google_cloud_run_v2_service_iam_member", ["no-op"], grant, existing=True)), (
+                "wrong or null invoker location must be rejected", name, location)
+        grant = {**invoker, "name": name, "member": member}
+        del grant["location"]
+        assert module.check(plan("google_cloud_run_v2_service_iam_member", ["no-op"], grant, existing=True)), (
+            "missing invoker location must be rejected", name)
+        unknown = plan("google_cloud_run_v2_service_iam_member", ["no-op"], {**invoker, "name": name, "member": member}, existing=True)
+        unknown["resource_changes"][0]["change"]["after_unknown"] = {"location": True}
+        assert module.check(unknown), ("unknown invoker location must be rejected", name)
 assert not module.check(with_canonical_grants), "canonical no-op grants must remain valid during runner recovery"
 for name in ("projects/other/locations/us-central1/services/iyi-try-runner",
              "projects/iyi-lang/locations/europe-west1/services/iyi-try-runner",
@@ -178,6 +192,8 @@ for actions in (["update"], ["delete"], ["delete", "create"], ["create", "delete
 for key, value in (
     ("name", "iyi-guides"),
     ("project", "another-project"),
+    ("location", "europe-west1"),
+    ("location", None),
     ("role", "roles/run.admin"),
     ("member", "allUsers"),
     ("member", "allAuthenticatedUsers"),

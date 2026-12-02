@@ -89,7 +89,8 @@ If it does not, the preview check fails closed and no public release follows.
 The failed first runner start left `iyi-try-runner` tainted in Terraform state.
 The plan gate permits a delete-then-create only for that exact resource when
 Terraform's `action_reason` is `replace_because_tainted`, its before-state has
-deletion protection off and no ready revision or URI, and its invoker check is
+deletion protection off and no ready revision or URI (null in the unrefreshed
+PR plan, empty in the refreshed main plan), and its invoker check is
 enabled. The checked main apply also requires a different resolved image digest
 and verifies the live runner has no ready revision or traffic, exactly the
 temporary service-scoped delete grant, and no effective project-level delete.

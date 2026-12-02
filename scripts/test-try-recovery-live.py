@@ -93,6 +93,19 @@ if [[ "$*" == *cloudresourcemanager.googleapis.com* ]]; then printf '%s\\n' "$PR
     result = subprocess.run(["python3", str(script), str(plan_file)], cwd=root, env=env, capture_output=True, text=True)
     assert result.returncode == 0 and len(calls.read_text().splitlines()) == 5, (result.stdout, result.stderr)
     assert "local-fake-token" not in calls.read_text(), "access tokens must not appear in command arguments"
+    refreshed_resource = copy.deepcopy(resource)
+    refreshed_resource["change"]["before"].update({"latest_ready_revision": "", "uri": ""})
+    refreshed_file = tmp / "refreshed-plan.json"
+    refreshed_file.write_text(json.dumps({"resource_changes": [refreshed_resource]}), encoding="utf-8")
+    calls.write_text("")
+    result = subprocess.run(["python3", str(script), str(refreshed_file)], cwd=root, env=env, capture_output=True, text=True)
+    assert result.returncode == 0 and len(calls.read_text().splitlines()) == 5, (
+        "a refreshed tainted runner must still receive the live IAM and readiness preflight", result.stdout, result.stderr)
+    ready = copy.deepcopy(service)
+    ready["status"]["latestReadyRevisionName"] = "iyi-try-runner-00001"
+    result = subprocess.run(["python3", str(script), str(refreshed_file)], cwd=root,
+                            env=env | {"SERVICE_JSON": json.dumps(ready)}, capture_output=True, text=True)
+    assert result.returncode != 0, "refreshed plans must still refuse an actually ready runner"
     calls.write_text("")
     advisory_exact = subprocess.run(["python3", str(script), str(plan_file), "--advisory"], cwd=root,
                                     env=env, capture_output=True, text=True)

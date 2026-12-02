@@ -7,16 +7,58 @@ curl() {
   done
   command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
 }
+proof_curl() {
+  local token=$1 arg url='' meta attempt=1 result status now remaining max_time rc
+  shift
+  if [[ -z "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - "$@"
+    return
+  fi
+  for arg in "$@"; do
+    [[ "$arg" == https://* ]] && url=$arg
+  done
+  meta=$(mktemp)
+  while :; do
+    : >"$meta"
+    now=$(date +%s)
+    remaining=$((IYI_TRY_PROOF_DEADLINE - now))
+    max_time=15
+    if (( remaining > 0 && remaining < max_time )); then max_time=$remaining; fi
+    rc=0
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+      command curl --config - "$@" --connect-timeout 5 --max-time "$max_time" \
+        --write-out "%output{$meta}%{http_code} server=%header{server} cache-control=%header{cache-control} age=%header{age} x-cache=%header{x-cache} x-served-by=%header{x-served-by}" || rc=$?
+    result=$(<"$meta")
+    status=${result%% *}
+    [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
+    echo "Proof $url attempt $attempt: HTTP ${result:-000}" >&2
+    if (( rc == 0 )); then
+      rm -f "$meta"
+      return 0
+    fi
+    if [[ "$status" == 404 || "$status" == 502 || "$status" == 503 ]]; then
+      now=$(date +%s)
+      if (( now + IYI_TRY_PROOF_INTERVAL < IYI_TRY_PROOF_DEADLINE )); then
+        sleep "$IYI_TRY_PROOF_INTERVAL"
+        attempt=$((attempt + 1))
+        continue
+      fi
+    fi
+    rm -f "$meta"
+    echo "curl failed: $url" >&2
+    return 1
+  done
+}
 try_curl() {
   if [[ -n "${IYI_TRY_PROOF_TOKEN:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$IYI_TRY_PROOF_TOKEN" | curl --config - "$@"
+    proof_curl "$IYI_TRY_PROOF_TOKEN" "$@"
   else
     curl "$@"
   fi
 }
 guides_curl() {
   if [[ -n "${IYI_GUIDES_PROOF_TOKEN:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$IYI_GUIDES_PROOF_TOKEN" | curl --config - "$@"
+    proof_curl "$IYI_GUIDES_PROOF_TOKEN" "$@"
   else
     curl "$@"
   fi

@@ -57,8 +57,54 @@ def first_plan(plan):
     root = values.get("root_module")
     return root is None or not _has_managed_resources(root)
 
+def is_tainted_runner_replacement(resource):
+    """Allow only the never-ready, IAM-protected runner's tainted replacement."""
+    if not isinstance(resource, dict) or resource.get("mode") != "managed":
+        return False
+    if (resource.get("type") != "google_cloud_run_v2_service" or
+            resource.get("address") != 'google_cloud_run_v2_service.try_runner["iyi-try-runner"]' or
+            resource.get("action_reason") != "replace_because_tainted" or
+            resource.get("deposed") is not None or resource.get("previous_address") is not None):
+        return False
+    change = resource.get("change")
+    if not isinstance(change, dict) or change.get("actions") != ["delete", "create"]:
+        return False
+    before = change.get("before")
+    after = change.get("after")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    return (
+        before.get("id") == "projects/iyi-lang/locations/us-central1/services/iyi-try-runner" and
+        before.get("name") == "iyi-try-runner" and before.get("project") == "iyi-lang" and
+        before.get("location") == "us-central1" and before.get("deletion_protection") is False and
+        before.get("invoker_iam_disabled") is False and "latest_ready_revision" in before and
+        before["latest_ready_revision"] is None and "uri" in before and before["uri"] is None and
+        after.get("name") == "iyi-try-runner" and after.get("project") == "iyi-lang" and
+        after.get("location") == "us-central1"
+    )
 
-def check(plan, *, database_provision=None, database_ready=False, try_public_access=False):
+
+
+def recovery_image_changed(resource, allow_unresolved_tag=False):
+    """Require a new resolved runner digest on apply; PR plans only have tags."""
+    try:
+        change = resource["change"]
+        before = change["before"]["template"][0]["containers"][0]["image"]
+        after = change["after"]["template"][0]["containers"][0]["image"]
+    except (KeyError, IndexError, TypeError):
+        return False
+    image = r"us-central1-docker\.pkg\.dev/iyi-lang/iyi/try-runner"
+    digest = image + r"@sha256:[0-9a-f]{64}"
+    tag = image + r":[0-9a-f]{12}-[0-9a-f]{12}"
+    if not isinstance(before, str) or not re.fullmatch(digest, before) or not isinstance(after, str):
+        return False
+    if re.fullmatch(digest, after):
+        return after != before
+    return allow_unresolved_tag and re.fullmatch(tag, after) is not None
+
+
+def check(plan, *, database_provision=None, database_ready=False, try_public_access=False,
+          recovery_allow_tag=False):
     if database_provision is None:
         with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
             rollout = json.load(source)
@@ -80,6 +126,9 @@ def check(plan, *, database_provision=None, database_ready=False, try_public_acc
     changes = plan.get("resource_changes")
     if not isinstance(changes, list):
         return errors + ["missing resource changes"]
+    recoveries = sum(is_tainted_runner_replacement(resource) for resource in changes)
+    if recoveries > 1:
+        errors.append("multiple runner recoveries are forbidden")
     for resource in changes:
         if not isinstance(resource, dict) or resource.get("mode") not in {"managed", "data"}:
             errors.append("invalid resource change")
@@ -94,9 +143,11 @@ def check(plan, *, database_provision=None, database_ready=False, try_public_acc
             errors.append("invalid resource change")
             continue
         actions = change.get("actions")
+        if is_tainted_runner_replacement(resource) and not recovery_image_changed(resource, recovery_allow_tag):
+            errors.append("runner recovery requires a different resolved image digest")
         if change.get("importing") is not None:
             errors.append("import is forbidden")
-        if actions not in (["create"], ["no-op"], ["update"]):
+        if actions not in (["create"], ["no-op"], ["update"]) and not is_tainted_runner_replacement(resource):
             errors.append("deletion, replacement or unsupported action")
         elif creation_only and actions == ["update"]:
             errors.append("initial plan contains an update")
@@ -126,6 +177,8 @@ def check(plan, *, database_provision=None, database_ready=False, try_public_acc
                         not isinstance(template[0], dict) or template[0].get("max_instance_request_concurrency") != 1):
                     errors.append("runner must have concurrency one")
         if kind == "google_cloud_run_v2_service_iam_member":
+            if recoveries and actions == ["update"]:
+                errors.append("IAM updates are forbidden during runner recovery")
             allowed_invoker = (
                 (after.get("name") == "iyi-try-runner" and
                  after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
@@ -217,9 +270,8 @@ def image_change_kind(kind, change):
 
 
 def summary(plan, errors):
-    mode = "initial creation-only" if first_plan(plan) else "subsequent non-destructive"
     counts = Counter()
-    targets = {"create": [], "update": []}
+    targets = {"create": [], "update": [], "recovery": []}
     changes = plan.get("resource_changes", [])
     if isinstance(changes, list):
         for resource in changes:
@@ -234,16 +286,22 @@ def summary(plan, errors):
                     targets["update"].append(resource)
                 elif actions == ["no-op"]:
                     counts["no-op"] += 1
+                elif is_tainted_runner_replacement(resource):
+                    counts["recovery"] += 1
+                    targets["recovery"].append(resource)
                 else:
                     counts["other"] += 1
     verdict = "rejected" if errors else "accepted"
+    mode = ("initial creation-only" if first_plan(plan) else
+            "subsequent with runner recovery" if counts["recovery"] else "subsequent non-destructive")
     message = (
         f"Terraform plan {verdict} ({mode}): {counts['create']} create, "
-        f"{counts['update']} update, {counts['no-op']} no-op, {counts['other']} other."
+        f"{counts['update']} update, {counts['no-op']} no-op, "
+        f"{counts['recovery']} runner recovery replacement, {counts['other']} other."
     )
     # Emit only known resource types and validated resource names, never plan
     # values. This makes advisory updates reviewable without exposing state.
-    for action in ("create", "update"):
+    for action in ("create", "update", "recovery"):
         labels = []
         for resource in targets[action]:
             kind = resource.get("type")
@@ -269,7 +327,8 @@ def main():
     try:
         with open(sys.argv[1], encoding="utf-8") as source:
             plan = json.load(source)
-        errors = check(plan, try_public_access=os.environ.get("TF_VAR_try_public_access", "false") == "true")
+        errors = check(plan, try_public_access=os.environ.get("TF_VAR_try_public_access", "false") == "true",
+                       recovery_allow_tag=os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):
         print("Terraform plan rejected: invalid or unavailable plan data.")

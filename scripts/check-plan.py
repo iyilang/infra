@@ -179,10 +179,13 @@ def check(plan, *, database_provision=None, database_ready=False, try_public_acc
         if kind == "google_cloud_run_v2_service_iam_member":
             if recoveries and actions == ["update"]:
                 errors.append("IAM updates are forbidden during runner recovery")
+            name = after.get("name")
+            if isinstance(name, str):
+                name = name.removeprefix("projects/iyi-lang/locations/us-central1/services/")
             allowed_invoker = (
-                (after.get("name") == "iyi-try-runner" and
+                (name == "iyi-try-runner" and
                  after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
-                (after.get("name") in {"iyi-try", "iyi-guides"} and
+                (name in ("iyi-try", "iyi-guides") and
                  after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
             )
             if (after.get("project") != "iyi-lang" or after.get("role") != "roles/run.invoker" or

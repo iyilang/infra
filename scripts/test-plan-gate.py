@@ -137,6 +137,26 @@ invoker = {
     "member": "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com",
 }
 assert not module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], invoker))
+canonical_grants = (
+    ("iyi-try-runner", "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"),
+    ("iyi-try", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+    ("iyi-guides", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+)
+with_canonical_grants = copy.deepcopy(replacement)
+for service, member in canonical_grants:
+    grant = {**invoker, "name": f"projects/iyi-lang/locations/us-central1/services/{service}", "member": member}
+    for actions in (["create"], ["no-op"]):
+        assert not module.check(plan("google_cloud_run_v2_service_iam_member", actions, grant, existing=True)), (
+            "the provider's canonical form must be accepted for an allowlisted grant", service, actions)
+    with_canonical_grants["resource_changes"].extend(
+        plan("google_cloud_run_v2_service_iam_member", ["no-op"], grant)["resource_changes"])
+assert not module.check(with_canonical_grants), "canonical no-op grants must remain valid during runner recovery"
+for name in ("projects/other/locations/us-central1/services/iyi-try-runner",
+             "projects/iyi-lang/locations/europe-west1/services/iyi-try-runner",
+             "projects/iyi-lang/locations/us-central1/services/iyi-other",
+             "projects/iyi-lang/locations/us-central1/services/iyi-try-runner/extra", None, [], {}):
+    assert module.check(plan("google_cloud_run_v2_service_iam_member", ["no-op"], {**invoker, "name": name}, existing=True)), (
+        "canonical names outside the exact allowlist must be rejected", name)
 with_invoker_create = copy.deepcopy(replacement)
 with_invoker_create["resource_changes"].extend(plan("google_cloud_run_v2_service_iam_member", ["create"], invoker)["resource_changes"])
 assert not module.check(with_invoker_create), "an existing allowlisted invoker create remains permitted"

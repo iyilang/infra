@@ -29,6 +29,13 @@ The deployer receives no Owner, Editor, project IAM administration, or service-a
 
 Google provider v8.11.0 supports `invoker_iam_disabled` for Cloud Run. [Google's public-access documentation](https://cloud.google.com/run/docs/authenticating/public) says changing that setting also requires `run.services.setIamPolicy`. The approved custom role grants that one permission project-wide. It can change invoker IAM on any Cloud Run service in this project.
 
+For the tainted-runner recovery only, the human bootstrap can grant the deployer
+one custom role containing only `run.services.delete` on the existing
+`iyi-try-runner` service. The preflight requires exactly that service policy
+and refuses effective project-level delete. The deployer's existing project-wide
+`run.services.setIamPolicy` permission can alter service IAM beyond invoker
+bindings; the temporary role does not constrain that existing privilege.
+
 [Firebase's permissions documentation](https://firebase.google.com/docs/projects/iam/permissions#firebase-hosting-permissions) says custom roles cannot control Hosting. The deployer therefore receives `roles/firebasehosting.admin` on the project. It can update or delete any Hosting site there, including the default site. A deleted Hosting site's ID cannot be reactivated. Terraform's `prevent_destroy` and plan gate stop Terraform deletion, not a direct API call by the deployer. The plan identity does not receive this role.
 
 The deployer can create project log exclusions and enable project APIs. Those permissions have project-wide effect. Artifact Registry writer access is scoped to the one bootstrapped repository; state-object access is scoped to the state bucket. CI has no budget permissions. The deployment jobs and the plan gate are not substitutes for those IAM boundaries.

@@ -42,6 +42,53 @@ for key, value in (
     bad_runner[key] = value
     assert module.check(plan("google_cloud_run_v2_service", ["create"], bad_runner)), (
         "unsafe runner must be rejected", key, value)
+
+# A first-start failure leaves only the runner tainted. Its replacement must
+# remain narrower than the general no-delete rule.
+old_image = "us-central1-docker.pkg.dev/iyi-lang/iyi/try-runner@sha256:" + "a" * 64
+new_image = "us-central1-docker.pkg.dev/iyi-lang/iyi/try-runner@sha256:" + "b" * 64
+replacement = plan("google_cloud_run_v2_service", ["delete", "create"], copy.deepcopy(runner), existing=True)
+replacement_resource = replacement["resource_changes"][0]
+replacement_resource["address"] = 'google_cloud_run_v2_service.try_runner["iyi-try-runner"]'
+replacement_resource["action_reason"] = "replace_because_tainted"
+replacement_resource["change"]["after"].update({"project": "iyi-lang", "location": "us-central1"})
+replacement_resource["change"]["before"] = {
+    "id": "projects/iyi-lang/locations/us-central1/services/iyi-try-runner",
+    "name": "iyi-try-runner", "project": "iyi-lang", "location": "us-central1",
+    "deletion_protection": False, "invoker_iam_disabled": False,
+    "latest_ready_revision": None, "uri": None,
+    "template": [{"containers": [{"image": old_image}]}],
+}
+replacement_resource["change"]["after"]["template"][0]["containers"] = [{"image": new_image}]
+assert not module.check(replacement), "the tainted, never-ready runner should be replaceable"
+for field, value in (("address", 'google_cloud_run_v2_service.services["iyi-try"]'),
+                     ("action_reason", "replace_by_request"),
+                     ("action_reason", None)):
+    candidate = copy.deepcopy(replacement)
+    candidate["resource_changes"][0][field] = value
+    assert module.check(candidate), ("other or untainted resources must not be replaceable", field, value)
+for field, value in (("latest_ready_revision", "iyi-try-runner-00001"),
+                     ("uri", "https://ready.run.app"),
+                     ("deletion_protection", True),
+                     ("invoker_iam_disabled", True)):
+    candidate = copy.deepcopy(replacement)
+    candidate["resource_changes"][0]["change"]["before"][field] = value
+    assert module.check(candidate), ("ready or unprotected state is required", field, value)
+same_image = copy.deepcopy(replacement)
+same_image["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["image"] = old_image
+assert module.check(same_image), "the failed runner image digest must not be redeployed"
+tagged_image = copy.deepcopy(replacement)
+tagged_image["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["image"] = (
+    "us-central1-docker.pkg.dev/iyi-lang/iyi/try-runner:" + "c" * 12 + "-" + "d" * 12)
+assert module.check(tagged_image), "an apply plan must resolve the new image digest"
+assert not module.check(tagged_image, recovery_allow_tag=True), "an advisory PR plan may contain the pinned tag"
+assert module.check(same_image, recovery_allow_tag=True), "a resolved old digest must fail even in an advisory plan"
+two_replacements = copy.deepcopy(replacement)
+two_replacements["resource_changes"].append(copy.deepcopy(replacement_resource))
+assert module.check(two_replacements), "duplicate recoveries must fail"
+other_delete = copy.deepcopy(replacement)
+other_delete["resource_changes"].extend(plan("google_firebase_hosting_site", ["delete"], {"site_id": "iyi-guides"})["resource_changes"])
+assert module.check(other_delete), "the exception must not permit another deletion"
 assert not module.check(plan("google_cloud_run_v2_service", ["create"], runner))
 
 # Only the front account can receive invoker on this exact runner.
@@ -52,6 +99,13 @@ invoker = {
     "member": "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com",
 }
 assert not module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], invoker))
+with_invoker_create = copy.deepcopy(replacement)
+with_invoker_create["resource_changes"].extend(plan("google_cloud_run_v2_service_iam_member", ["create"], invoker)["resource_changes"])
+assert not module.check(with_invoker_create), "an existing allowlisted invoker create remains permitted"
+for actions in (["update"], ["delete"], ["delete", "create"], ["create", "delete"]):
+    with_invoker_change = copy.deepcopy(replacement)
+    with_invoker_change["resource_changes"].extend(plan("google_cloud_run_v2_service_iam_member", actions, invoker)["resource_changes"])
+    assert module.check(with_invoker_change), ("runner recovery must not permit IAM changes", actions)
 for key, value in (
     ("name", "iyi-guides"),
     ("project", "another-project"),

@@ -183,6 +183,8 @@ for body in (plan, apply):
 require("gh api --method POST" in plan and 'body=\"$message\"' in plan,
         "plan must post a quoted verdict comment")
 require("gcloud " not in plan, "PR plan must not run gcloud commands")
+require('python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json" --advisory' in plan,
+        "PR plan must report a missing recovery grant without blocking review")
 require('IYI_BILLING_ACCOUNT' not in workflow and 'TF_VAR_billing_account' not in workflow,
         "CI must not receive the billing account identifier")
 
@@ -266,6 +268,10 @@ require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
         "private preview proof must use scoped service identities")
 require("TF_VAR_try_public_access: ${{ steps.try_release.outputs.public || 'false' }}" in apply,
         "Hosting must use the checked public-release step output")
+recovery_preflight = apply.find('python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"')
+require(apply.find('python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json"') < recovery_preflight <
+        apply.find("terraform -chdir=terraform apply"),
+        "live runner recovery preflight must follow the policy and precede apply")
 containment = re.search(r"(?ms)^      - name: Close Try after failed or cancelled release\n(.*?)(?=^      - |\Z)", apply)
 require(containment is not None and
         "if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}" in containment.group(1),

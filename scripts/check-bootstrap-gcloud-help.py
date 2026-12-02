@@ -41,6 +41,10 @@ COMMANDS = {
     "projects add-iam-policy-binding": (1, 1),
     "projects describe": (1, 1),
     "projects get-iam-policy": (1, 1),
+    "run services add-iam-policy-binding": (1, 1),
+    "run services describe": (1, 1),
+    "run services get-iam-policy": (1, 1),
+    "run services remove-iam-policy-binding": (1, 1),
     "secrets add-iam-policy-binding": (1, 1),
     "secrets create": (1, 1),
     "secrets describe": (1, 1),
@@ -59,23 +63,23 @@ def preview_commands():
     # The preview prints shell-escaped arguments but never invokes gcloud.
     sentinel = "A1B2C3-D4E5F6-012345"
     env = dict(os.environ, PATH="/usr/bin:/bin", IYI_BILLING_ACCOUNT=sentinel)
-    result = subprocess.run(
-        ["/bin/bash", "bootstrap/bootstrap.sh", "--dry-run"],
+    results = [subprocess.run(
+        ["/bin/bash", "bootstrap/bootstrap.sh", "--dry-run", *flags],
         cwd=ROOT, env=env, text=True, capture_output=True, check=True,
-    )
-    if sentinel in result.stdout or sentinel in result.stderr:
-        raise RuntimeError("bootstrap preview exposed the billing account")
+    ) for flags in ((), ("--grant-runner-recovery-delete",), ("--revoke-runner-recovery-delete",))]
     commands = []
-    for line in result.stdout.splitlines():
-        if not (line.startswith("  + gcloud ") or line.startswith("  ? gcloud ")
-                or line.startswith("  gcloud ")
-                or line.startswith("CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true gcloud ")):
-            continue
-        words = shlex.split(line)
-        words = words[words.index("gcloud") + 1:]
-        # Budget templates document shell redirections. They are not arguments.
-        words = [word for word in words if word not in (">/dev/null", "2>&1")]
-        commands.append(words)
+    for result in results:
+        if sentinel in result.stdout or sentinel in result.stderr:
+            raise RuntimeError("bootstrap preview exposed the billing account")
+        for line in result.stdout.splitlines():
+            if not (line.startswith("  + gcloud ") or line.startswith("  ? gcloud ")
+                    or line.startswith("  gcloud ")
+                    or line.startswith("CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true gcloud ")):
+                continue
+            words = shlex.split(line)
+            words = words[words.index("gcloud") + 1:]
+            words = [word for word in words if word not in (">/dev/null", "2>&1")]
+            commands.append(words)
     if not commands:
         raise RuntimeError("bootstrap preview returned no gcloud commands")
     return commands

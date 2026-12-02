@@ -127,7 +127,11 @@ def main():
         disabled = json.loads(json.dumps(state))
         disabled["role"]["stage"] = "DISABLED"
         code, text, enabled, calls = run(directory, disabled, "--apply", "--grant-runner-recovery-delete")
-        assert code == 0 and enabled["role"]["stage"] == "GA" and len(mutations(calls)) == 1, (code, text, calls)
+        assert code != 0 and "disabled" in text.lower() and not mutations(calls) and enabled == disabled, (
+            "grant must not reactivate a disabled role", code, text, calls)
+        code, text, disabled_removed, calls = run(directory, disabled, "--apply", "--revoke-runner-recovery-delete")
+        assert code == 0 and disabled_removed["runner_policy"]["bindings"] == [] and disabled_removed["role"]["stage"] == "DISABLED", (
+            "revoke must remain available for a disabled role", code, text, calls)
         code, text, removed, calls = run(directory, state, "--apply", "--revoke-runner-recovery-delete")
         assert code == 0 and removed["runner_policy"]["bindings"] == [] and len(mutations(calls)) == 1, (code, text, calls)
         code, text, _, calls = run(directory, removed, "--apply", "--revoke-runner-recovery-delete")

@@ -165,8 +165,6 @@ runner_recovery() {
     if [[ "$RECOVERY_ACTION" == grant-runner-recovery-delete ]]; then
       echo 'If the role is absent:'
       mutate gcloud iam roles create "$RECOVERY_ROLE" --project="$PROJECT" --title="$RECOVERY_ROLE" --stage=GA --permissions=run.services.delete --description="$OWNER_MARKER"
-      echo 'If the owned role is disabled:'
-      mutate gcloud iam roles update "$RECOVERY_ROLE" --project="$PROJECT" --stage=GA
       echo 'If the exact service binding is absent:'
       mutate gcloud run services add-iam-policy-binding "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --member="$DEPLOYER_MEMBER" --role="$RECOVERY_ROLE_NAME" --condition=None
     else
@@ -252,13 +250,15 @@ runner_recovery() {
     ((rc == 1)) || return "$rc"
   fi
   if [[ "$RECOVERY_ACTION" == grant-runner-recovery-delete ]]; then
+    if [[ "$role_state" == DISABLED ]]; then
+      echo 'Runner recovery role is disabled; refusing to reactivate it.' >&2
+      return 1
+    fi
     if [[ "$MODE" == check ]]; then
       [[ "$role_state" == GA && "$policy_state" == exact ]] || { echo 'Runner recovery delete grant: NOT READY'; return 1; }
     else
       if [[ "$role_state" == absent ]]; then
         mutate gcloud iam roles create "$RECOVERY_ROLE" --project="$PROJECT" --title="$RECOVERY_ROLE" --stage=GA --permissions=run.services.delete --description="$OWNER_MARKER"
-      elif [[ "$role_state" == DISABLED ]]; then
-        mutate gcloud iam roles update "$RECOVERY_ROLE" --project="$PROJECT" --stage=GA
       fi
       if [[ "$policy_state" == empty ]]; then
         mutate gcloud run services add-iam-policy-binding "$RECOVERY_SERVICE" --project="$PROJECT" --region="$REGION" --member="$DEPLOYER_MEMBER" --role="$RECOVERY_ROLE_NAME" --condition=None

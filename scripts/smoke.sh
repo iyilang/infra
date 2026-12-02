@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 curl() {
-  local arg url=
+  local arg url='' remaining max_time
   for arg in "$@"; do
     [[ "$arg" == https://* ]] && url=$arg
   done
-  command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
+  if [[ -n "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
+    remaining=$((IYI_TRY_PROOF_DEADLINE - $(date +%s)))
+    if (( remaining <= 0 )); then
+      echo "Proof deadline expired before $url." >&2
+      return 1
+    fi
+    max_time=30
+    if (( remaining < max_time )); then max_time=$remaining; fi
+    command curl --connect-timeout 5 --max-time "$max_time" "$@" || { echo "curl failed: $url" >&2; return 1; }
+  else
+    command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
+  fi
 }
 proof_curl() {
-  local token=$1 arg url='' meta attempt=1 result status now remaining max_time rc
+  local token=$1 arg url='' meta attempt=1 result status now remaining max_time rc retryable=true
   shift
   if [[ -z "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
     printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - "$@"
@@ -16,14 +27,22 @@ proof_curl() {
   fi
   for arg in "$@"; do
     [[ "$arg" == https://* ]] && url=$arg
+    case "$arg" in
+      --data*|-d*|--json|-F*|--form*|-T*|--upload-file*|-X*|--request*) retryable=false ;;
+    esac
   done
   meta=$(mktemp)
   while :; do
     : >"$meta"
     now=$(date +%s)
     remaining=$((IYI_TRY_PROOF_DEADLINE - now))
-    max_time=15
-    if (( remaining > 0 && remaining < max_time )); then max_time=$remaining; fi
+    if (( remaining <= 0 )); then
+      rm -f "$meta"
+      echo "Proof deadline expired before $url." >&2
+      return 1
+    fi
+    if [[ "$retryable" == true ]]; then max_time=15; else max_time=30; fi
+    if (( remaining < max_time )); then max_time=$remaining; fi
     rc=0
     printf 'header = "Authorization: Bearer %s"\n' "$token" |
       command curl --config - "$@" --connect-timeout 5 --max-time "$max_time" \
@@ -36,7 +55,7 @@ proof_curl() {
       rm -f "$meta"
       return 0
     fi
-    if [[ "$status" == 404 || "$status" == 502 || "$status" == 503 ]]; then
+    if [[ "$retryable" == true && ( "$status" == 404 || "$status" == 502 || "$status" == 503 ) ]]; then
       now=$(date +%s)
       if (( now + IYI_TRY_PROOF_INTERVAL < IYI_TRY_PROOF_DEADLINE )); then
         sleep "$IYI_TRY_PROOF_INTERVAL"

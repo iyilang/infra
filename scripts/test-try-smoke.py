@@ -56,6 +56,8 @@ counts = json.loads(counts_path.read_text())
 index = counts.get(key, 0)
 counts[key] = index + 1
 counts_path.write_text(json.dumps(counts))
+if os.environ.get('EXPIRE_AFTER') == key:
+    pathlib.Path(os.environ['TEST_CLOCK']).write_text('1000120')
 plan = json.loads(os.environ.get('TEST_RESPONSE_PLAN', '{}'))
 if key in plan:
     statuses = plan[key]
@@ -125,7 +127,16 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
     assert result.returncode != 0 and seen[health] == 1 and elapsed == 0, "403 must not be retried"
     result, seen, elapsed = retry_probe({health: [404]})
     assert result.returncode != 0 and 1 < seen[health] <= 25 and elapsed <= 120, "retry budget must be bounded"
+    result, seen, elapsed = retry_probe({}, IYI_TRY_PROOF_DEADLINE="1000000")
+    assert result.returncode != 0 and health not in seen and elapsed == 0, (
+        "an expired proof deadline must fail before sending a request", seen, elapsed)
+    versions = "GET https://iyi-try--preview.web.app/api/v1/versions"
+    result, seen, _ = retry_probe({}, EXPIRE_AFTER=versions)
+    assert result.returncode != 0 and "POST https://runner-test.run.app/execute" not in seen, (
+        "an expired deadline must block ancillary curl requests", seen)
     run = "POST https://iyi-try--preview.web.app/api/v1/run"
-    result, seen, elapsed = retry_probe({run: [502, 200]})
-    assert result.returncode == 0 and seen[run] == 3 and elapsed == 5, "authenticated POSTs use the same status retry"
+    for status in (404, 502, 503):
+        result, seen, elapsed = retry_probe({run: [status, 200]})
+        assert result.returncode != 0 and seen[run] == 1 and elapsed == 0, (
+            "proof POSTs must not retry an ambiguous response", status, seen, elapsed)
 print("Try smoke rejects spoofed client headers and hostile runner leaks.")

@@ -112,6 +112,8 @@ else:
     statuses = os.environ[site.upper() + "_STATUSES"].split(",")
     status = statuses[min(index, len(statuses) - 1)]
     print(status + " server=stub cache-control= age= x-cache= x-served-by=", end="")
+    if os.environ.get("CURL_FAIL_WITH_STATUS") == "true":
+        sys.exit(7)
 ''', encoding="utf-8")
     for command in bin_dir.iterdir():
         command.chmod(0o755)
@@ -159,6 +161,9 @@ else:
     assert result.returncode != 0 and "HTTP 200" in result.stderr and counts_seen["try"] == 2 and elapsed == 5
     result, counts_seen, _, elapsed = probe("200")
     assert result.returncode != 0 and counts_seen["try"] == 1 and elapsed == 0
+    result, counts_seen, log, _ = probe("403", CURL_FAIL_WITH_STATUS="true")
+    assert result.returncode != 0 and counts_seen["try"] == 1 and "release" not in log, (
+        "a transport error must not turn a 403 into proof", result.stdout, result.stderr)
     result, _, _, _ = probe("403", DELETE_STATUS="403")
     assert result.returncode == 0 and "::warning::" in result.stdout + result.stderr, (
         "cleanup failures must warn without failing the proof", result.stdout, result.stderr)

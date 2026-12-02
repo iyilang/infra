@@ -14,6 +14,8 @@ jq -e 'all(["iyi-try", "iyi-try-runner", "iyi-guides"][]; . as $key | $ARGS.name
 channel="proof-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 tmp=$(mktemp -d)
 firebase=(npx --yes firebase-tools@15.36.0)
+# The shared deadline covers HTTP proof requests, including ancillary curl calls.
+# Channel deploys, gcloud reads, and best-effort cleanup run outside it.
 proof_headers='server=%header{server} cache-control=%header{cache-control} age=%header{age} x-cache=%header{x-cache} x-served-by=%header{x-served-by}'
 IYI_TRY_PROOF_INTERVAL=5
 IYI_TRY_PROOF_DEADLINE=
@@ -43,17 +45,19 @@ cleanup() {
 trap cleanup EXIT
 
 refuse_anonymous() {
-  local site=$1 url=$2 attempt=1 result status=000 now remaining
+  local site=$1 url=$2 attempt=1 result status=000 now remaining rc
   while :; do
     now=$(date +%s)
     remaining=$((IYI_TRY_PROOF_DEADLINE - now))
     (( remaining > 0 )) || break
     (( remaining > 10 )) && remaining=10
+    rc=0
     result=$(curl --silent --show-error --connect-timeout 5 --max-time "$remaining" --output /dev/null \
-      --write-out "%{http_code} $proof_headers" "$url/health") || true
+      --write-out "%{http_code} $proof_headers" "$url/health") || rc=$?
     status=${result%% *}
     [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
     echo "$site preview anonymous attempt $attempt: HTTP ${result:-000}"
+    (( rc == 0 )) || break
     case "$status" in
       401|403) return 0 ;;
       404|5[0-9][0-9])

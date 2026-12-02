@@ -86,6 +86,17 @@ proof. Firebase's documentation calls for a public Cloud Run backend; whether
 Hosting forwards the proof identity to a private backend has not been tested.
 If it does not, the preview check fails closed and no public release follows.
 
+The failed first runner start left `iyi-try-runner` tainted in Terraform state.
+The plan gate permits a delete-then-create only for that exact resource when
+Terraform's `action_reason` is `replace_because_tainted`, its before-state has
+deletion protection off and no ready revision or URI, and its invoker check is
+enabled. The checked main apply also requires a different resolved image digest
+and verifies the live runner has no ready revision, traffic, or service IAM
+bindings. Advisory PR plans contain image tags, so they cannot prove the digest
+changed. The existing allowlisted invoker creates remain permitted; IAM updates
+and all other deletions and replacements remain forbidden. Remove this recovery
+exception after the runner becomes healthy once.
+
 The final apply step attempts to close and verify both services after a failed
 or cancelled run. GitHub cannot guarantee that step after force cancellation,
 runner loss, or an authentication failure. In those cases an authorized

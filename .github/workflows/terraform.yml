@@ -45,6 +45,7 @@ jobs:
           python3 scripts/test-try-public-plan.py
           python3 scripts/test-try-smoke.py
           python3 scripts/test-try-probes.py
+          python3 scripts/test-try-recovery-live.py
           python3 scripts/test-terraform-state.py
           python3 scripts/test-newsletter-credential.py
           shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh
@@ -371,6 +372,8 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - name: Verify live runner recovery
+        run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
       - name: Apply checked plan
         run: |
           if ! terraform -chdir=terraform apply -input=false -no-color "$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-apply.log" 2>&1; then

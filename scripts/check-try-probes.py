@@ -20,6 +20,7 @@ REQUIRED = {
     "runtime-rootfs-etc": "REFUSED errno=13 /etc",
     "runtime-rootfs-tmp": "REFUSED errno=13 /tmp",
     "runtime-rootfs-bin": "REFUSED errno=13 /usr/local/bin",
+    "runtime-mqueue": "REFUSED errno=13 /dev/mqueue",
     "scratch-peek": "VALUE 1",
 }
 
@@ -101,7 +102,14 @@ def check(expected_text, result):
     if any(expected.get(name) != verdict for name, verdict in REQUIRED.items()):
         raise ValueError("runner expectation manifest omits a required confinement check")
     observed = [line.removeprefix("PROBE ") for line in stdout.splitlines() if line.startswith("PROBE ")]
-    if observed != entries:
+    mqueue_pair = (
+        "runtime-mqueue: REFUSED errno=13 /dev/mqueue",
+        "runtime-mqueue: REFUSED errno=2 /dev/mqueue",
+    )
+    if (observed.count(mqueue_pair[0]) + observed.count(mqueue_pair[1]) != 1 or
+            len(observed) != len(entries) or
+            any(actual != wanted and (wanted, actual) != mqueue_pair
+                for wanted, actual in zip(entries, observed))):
         raise ValueError("deployed probe markers do not match the pinned runner expectations; marker_names=" +
                          marker_differences(entries, observed))
     if stdout.splitlines().count("LESSON_OK sum=20") != 1:

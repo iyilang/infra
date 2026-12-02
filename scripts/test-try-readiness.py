@@ -48,11 +48,14 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
         "TF_VAR_service_images": IMAGES,
     }
 
-    def run(script, ready, *, fail_curl=False, public="false"):
+    def run(script, ready, *, fail_curl=False, public="false", proof=False):
         calls.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", str(ROOT / "scripts" / script)], cwd=ROOT,
             env=env | {"TF_VAR_try_accounts_ready": ready, "TF_VAR_try_public_access": public,
+                       "IYI_TRY_PROOF_MODE": str(proof).lower(),
+                       "IYI_TRY_PROOF_URL": "https://iyi-try--preview.web.app",
+                       "IYI_GUIDES_PROOF_URL": "https://iyi-guides--preview.web.app",
                        "MOCK_FAIL_CURL": str(fail_curl).lower()},
             capture_output=True, text=True,
         )
@@ -75,11 +78,14 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
 
     result, log = run("deploy.sh", "true", public="true")
     assert result.returncode == 0, result.stderr
-    assert "gcloud run services describe iyi-try " in log
-    assert "gcloud run services describe iyi-guides " in log
-    assert "hosting/try.firebase.json" in log and "hosting/guides.firebase.json" in log
+    assert "gcloud run services describe iyi-try " not in log
+    assert "gcloud run services describe iyi-guides " not in log
+    assert "hosting/try.firebase.json" not in log and "hosting/guides.firebase.json" not in log, (
+        "public environment flags must not publish the private sites", log)
     result, log = run("smoke.sh", "true", fail_curl=True)
-    assert result.returncode != 0 and "curl " in log, "enabled Try/Guides must exercise smoke"
+    assert result.returncode == 0 and "curl " not in log, "non-proof smoke must not call private Try or Guides"
+    result, log = run("smoke.sh", "true", fail_curl=True, proof=True)
+    assert result.returncode != 0 and "curl " in log, "private proof mode must exercise Try"
     result, log = run("set-hosting-retention.sh", "true")
     assert result.returncode == 0 and "/sites/iyi-try/" in log and "/sites/iyi-guides/" in log, (
         "enabled Try/Guides must set retention", log)

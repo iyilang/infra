@@ -77,14 +77,16 @@ preflight and `--apply`, set the repository variable
 the variable alone does not trigger CI. Each main-branch deployment first closes
 existing Try and Guides services to anonymous callers and applies new images
 with invoker IAM enforced. CI then tests authenticated Hosting previews,
-including the runner, hello, and the client-IP header control. Only a passing
-proof permits a second checked Terraform apply to allow anonymous invocation
-and a live Hosting release. A failed proof leaves those services closed.
+including the runner, hello, and the client-IP header control. A passing proof
+does not enable anonymous invocation or deploy live Try or Guides Hosting.
+Enabling either requires a separate reviewed change after the private proofs.
 
 The deployer receives invoker access to the two private services for this
 proof. Firebase's documentation calls for a public Cloud Run backend; whether
 Hosting forwards the proof identity to a private backend has not been tested.
-If it does not, the preview check fails closed and no public release follows.
+If it does not, the preview check fails closed. The preview smoke alone does
+not prove platform scratch enforcement, OOM replacement, PID identity, or
+cleanup between submissions.
 
 The failed first runner start left `iyi-try-runner` tainted in Terraform state.
 The plan gate permits a delete-then-create only for that exact resource when

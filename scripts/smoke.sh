@@ -1,22 +1,83 @@
 #!/usr/bin/env bash
 set -euo pipefail
 curl() {
-  local arg url=
+  local arg url='' remaining max_time
   for arg in "$@"; do
     [[ "$arg" == https://* ]] && url=$arg
   done
-  command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
+  if [[ -n "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
+    remaining=$((IYI_TRY_PROOF_DEADLINE - $(date +%s)))
+    if (( remaining <= 0 )); then
+      echo "Proof deadline expired before $url." >&2
+      return 1
+    fi
+    max_time=30
+    if (( remaining < max_time )); then max_time=$remaining; fi
+    command curl --connect-timeout 5 --max-time "$max_time" "$@" || { echo "curl failed: $url" >&2; return 1; }
+  else
+    command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
+  fi
+}
+proof_curl() {
+  local token=$1 arg url='' meta attempt=1 result status now remaining max_time rc retryable=true
+  shift
+  if [[ -z "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - "$@"
+    return
+  fi
+  for arg in "$@"; do
+    [[ "$arg" == https://* ]] && url=$arg
+    case "$arg" in
+      --data*|-d*|--json|-F*|--form*|-T*|--upload-file*|-X*|--request*) retryable=false ;;
+    esac
+  done
+  meta=$(mktemp)
+  while :; do
+    : >"$meta"
+    now=$(date +%s)
+    remaining=$((IYI_TRY_PROOF_DEADLINE - now))
+    if (( remaining <= 0 )); then
+      rm -f "$meta"
+      echo "Proof deadline expired before $url." >&2
+      return 1
+    fi
+    if [[ "$retryable" == true ]]; then max_time=15; else max_time=30; fi
+    if (( remaining < max_time )); then max_time=$remaining; fi
+    rc=0
+    printf 'header = "Authorization: Bearer %s"\n' "$token" |
+      command curl --config - "$@" --connect-timeout 5 --max-time "$max_time" \
+        --write-out "%output{$meta}%{http_code} server=%header{server} cache-control=%header{cache-control} age=%header{age} x-cache=%header{x-cache} x-served-by=%header{x-served-by}" || rc=$?
+    result=$(<"$meta")
+    status=${result%% *}
+    [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
+    echo "Proof $url attempt $attempt: HTTP ${result:-000}" >&2
+    if (( rc == 0 )); then
+      rm -f "$meta"
+      return 0
+    fi
+    if [[ "$retryable" == true && ( "$status" == 404 || "$status" == 502 || "$status" == 503 ) ]]; then
+      now=$(date +%s)
+      if (( now + IYI_TRY_PROOF_INTERVAL < IYI_TRY_PROOF_DEADLINE )); then
+        sleep "$IYI_TRY_PROOF_INTERVAL"
+        attempt=$((attempt + 1))
+        continue
+      fi
+    fi
+    rm -f "$meta"
+    echo "curl failed: $url" >&2
+    return 1
+  done
 }
 try_curl() {
   if [[ -n "${IYI_TRY_PROOF_TOKEN:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$IYI_TRY_PROOF_TOKEN" | curl --config - "$@"
+    proof_curl "$IYI_TRY_PROOF_TOKEN" "$@"
   else
     curl "$@"
   fi
 }
 guides_curl() {
   if [[ -n "${IYI_GUIDES_PROOF_TOKEN:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$IYI_GUIDES_PROOF_TOKEN" | curl --config - "$@"
+    proof_curl "$IYI_GUIDES_PROOF_TOKEN" "$@"
   else
     curl "$@"
   fi
@@ -115,11 +176,11 @@ if jq -e 'has("iyi-newsletter")' <<<"$images" >/dev/null; then
   )
 fi
 
-if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-try")' <<<"$images" >/dev/null; then
+if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-false}" == true ]] && jq -e 'has("iyi-try")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    base=${IYI_TRY_PROOF_URL:-https://iyi-try.web.app}
+    base=${IYI_TRY_PROOF_URL:?missing Try preview URL}
     try_curl --fail --silent --show-error "$base/health" | jq -e '.status == "ok"' >/dev/null
     try_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/" -o "$tmp/home"
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
@@ -177,11 +238,11 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-try")'
   )
 fi
 
-if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-guides")' <<<"$images" >/dev/null; then
+if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-false}" == true ]] && jq -e 'has("iyi-guides")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    base=${IYI_GUIDES_PROOF_URL:-https://iyi-guides.web.app}
+    base=${IYI_GUIDES_PROOF_URL:?missing Guides preview URL}
     health=$(guides_curl --fail --silent --show-error "$base/health")
     [[ "$health" == ok ]] || { echo 'Guides health did not return ok.' >&2; exit 1; }
     guides_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/installing" -o "$tmp/installing"

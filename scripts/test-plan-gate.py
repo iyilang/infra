@@ -2,6 +2,10 @@
 """Exercise the first-plan and non-destructive plan policies."""
 import copy
 import importlib.util
+import json
+import os
+import subprocess
+import tempfile
 from pathlib import Path
 
 path = Path(__file__).with_name("check-plan.py")
@@ -133,10 +137,44 @@ assert not module.check(plan("google_cloud_run_v2_service", ["create"], runner))
 invoker = {
     "name": "iyi-try-runner",
     "project": "iyi-lang",
+    "location": "us-central1",
     "role": "roles/run.invoker",
     "member": "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com",
 }
 assert not module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], invoker))
+canonical_grants = (
+    ("iyi-try-runner", "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"),
+    ("iyi-try", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+    ("iyi-guides", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+)
+with_canonical_grants = copy.deepcopy(replacement)
+for service, member in canonical_grants:
+    grant = {**invoker, "name": f"projects/iyi-lang/locations/us-central1/services/{service}", "member": member}
+    for actions in (["create"], ["no-op"]):
+        assert not module.check(plan("google_cloud_run_v2_service_iam_member", actions, grant, existing=True)), (
+            "the provider's canonical form must be accepted for an allowlisted grant", service, actions)
+    with_canonical_grants["resource_changes"].extend(
+        plan("google_cloud_run_v2_service_iam_member", ["no-op"], grant)["resource_changes"])
+for service, member in canonical_grants:
+    for name in (service, f"projects/iyi-lang/locations/us-central1/services/{service}"):
+        for location in ("europe-west1", None):
+            grant = {**invoker, "name": name, "member": member, "location": location}
+            assert module.check(plan("google_cloud_run_v2_service_iam_member", ["no-op"], grant, existing=True)), (
+                "wrong or null invoker location must be rejected", name, location)
+        grant = {**invoker, "name": name, "member": member}
+        del grant["location"]
+        assert module.check(plan("google_cloud_run_v2_service_iam_member", ["no-op"], grant, existing=True)), (
+            "missing invoker location must be rejected", name)
+        unknown = plan("google_cloud_run_v2_service_iam_member", ["no-op"], {**invoker, "name": name, "member": member}, existing=True)
+        unknown["resource_changes"][0]["change"]["after_unknown"] = {"location": True}
+        assert module.check(unknown), ("unknown invoker location must be rejected", name)
+assert not module.check(with_canonical_grants), "canonical no-op grants must remain valid during runner recovery"
+for name in ("projects/other/locations/us-central1/services/iyi-try-runner",
+             "projects/iyi-lang/locations/europe-west1/services/iyi-try-runner",
+             "projects/iyi-lang/locations/us-central1/services/iyi-other",
+             "projects/iyi-lang/locations/us-central1/services/iyi-try-runner/extra", None, [], {}):
+    assert module.check(plan("google_cloud_run_v2_service_iam_member", ["no-op"], {**invoker, "name": name}, existing=True)), (
+        "canonical names outside the exact allowlist must be rejected", name)
 with_invoker_create = copy.deepcopy(replacement)
 with_invoker_create["resource_changes"].extend(plan("google_cloud_run_v2_service_iam_member", ["create"], invoker)["resource_changes"])
 assert not module.check(with_invoker_create), "an existing allowlisted invoker create remains permitted"
@@ -158,6 +196,8 @@ for actions in (["update"], ["delete"], ["delete", "create"], ["create", "delete
 for key, value in (
     ("name", "iyi-guides"),
     ("project", "another-project"),
+    ("location", "europe-west1"),
+    ("location", None),
     ("role", "roles/run.admin"),
     ("member", "allUsers"),
     ("member", "allAuthenticatedUsers"),
@@ -179,8 +219,26 @@ for service in ("iyi-try", "iyi-guides"):
                            {"name": service, "invoker_iam_disabled": False})
     assert module.check(public_service), "private proof plan must reject a public service"
     assert not module.check(private_service), "private proof plan must accept authenticated-only access"
-    assert module.check(private_service, try_public_access=True), "release plan must request the public phase"
-    assert not module.check(public_service, try_public_access=True)
+    with tempfile.TemporaryDirectory() as directory:
+        plan_path = Path(directory) / "plan.json"
+        plan_path.write_text(json.dumps(public_service), encoding="utf-8")
+        result = subprocess.run(["python3", str(path), str(plan_path)], capture_output=True, text=True,
+                                env=os.environ | {"TF_VAR_try_public_access": "true"})
+        assert result.returncode != 0, "environment flags must not make a public plan acceptable"
+    for value in (True, None, "false"):
+        candidate = plan("google_cloud_run_v2_service", ["create"],
+                         {"name": service, "invoker_iam_disabled": value})
+        assert module.check(candidate), ("public or unknown invocation must be rejected", service, value)
+    unknown = copy.deepcopy(private_service)
+    unknown["resource_changes"][0]["change"]["after_unknown"] = {"invoker_iam_disabled": True}
+    assert module.check(unknown), ("unknown invoker setting must be rejected", service)
+    wrong_name = copy.deepcopy(private_service)
+    wrong_name["resource_changes"][0]["address"] = f'google_cloud_run_v2_service.services["{service}"]'
+    wrong_name["resource_changes"][0]["change"]["after"]["name"] = "iyi-other"
+    assert module.check(wrong_name), ("a private service address must not evade the guard", service)
+    public_binding = {**invoker, "name": service, "member": "allUsers"}
+    assert module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], public_binding)), (
+        "public IAM invoker grants must be rejected", service)
 
 for site_id in ("iyi-try", "iyi-guides"):
     assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": site_id}))

@@ -39,10 +39,9 @@ jobs:
           python3 scripts/test-bootstrap-check.py
           python3 scripts/test-sanitized-log.py
           python3 scripts/test-try-readiness.py
-          python3 scripts/test-try-proof-release.py
+          python3 scripts/test-try-private-proof.py
           python3 scripts/test-try-quarantine.py
           python3 scripts/test-try-preview.py
-          python3 scripts/test-try-public-plan.py
           python3 scripts/test-try-smoke.py
           python3 scripts/test-try-probes.py
           python3 scripts/test-try-recovery-live.py
@@ -235,7 +234,6 @@ jobs:
       TF_VAR_custom_domains_enabled: ${{ vars.IYI_CUSTOM_DOMAINS_ENABLED || 'false' }}
       TF_VAR_production_namespace_ready: ${{ vars.IYI_PRODUCTION_NAMESPACE_READY || 'false' }}
       TF_VAR_production_sumdb_key_name: ${{ vars.IYI_PRODUCTION_SUMDB_KEY_NAME || '' }}
-      TF_VAR_try_public_access: 'false'
       TF_VAR_try_accounts_ready: ${{ vars.IYI_TRY_ACCOUNTS_READY || 'false' }}
       TF_VAR_try_daily_runner_seconds: ${{ vars.IYI_TRY_DAILY_RUNNER_SECONDS || '36000' }}
     steps:
@@ -428,16 +426,13 @@ jobs:
           token_format: id_token
           id_token_audience: ${{ steps.try_audiences.outputs.guides }}
           id_token_include_email: true
-      - name: Prove and release Try services
-        id: try_release
+      - name: Prove private Try previews
         if: ${{ env.TF_VAR_try_accounts_ready == 'true' }}
         env:
           IYI_TRY_PROOF_TOKEN: ${{ steps.try_proof_auth.outputs.id_token }}
           IYI_GUIDES_PROOF_TOKEN: ${{ steps.guides_proof_auth.outputs.id_token }}
-        run: bash scripts/try-proof-release.sh
+        run: bash scripts/try-private-proof.sh
       - name: Deploy Hosting
-        env:
-          TF_VAR_try_public_access: ${{ steps.try_release.outputs.public || 'false' }}
         run: bash scripts/deploy.sh
       - name: Run configured ingestion jobs
         run: |

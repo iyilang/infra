@@ -25,9 +25,10 @@ with tempfile.TemporaryDirectory() as directory:
 if [[ "$*" == *iyi-try-runner* ]]; then echo https://runner-test.run.app; else echo https://front-test.run.app; fi
 ''')
     (bin_dir / "curl").write_text('''#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, re, sys
 args = sys.argv[1:]
-if '--config' in args: sys.stdin.read()
+if '--config' in args:
+    assert 'local-fake-token' in sys.stdin.read()
 url = next((x for x in args if x.startswith('https://')), '')
 def arg(name): return args[args.index(name) + 1] if name in args else None
 status = '200'
@@ -48,15 +49,55 @@ elif url.endswith('/api/v1/limits'):
     ip = '192.0.2.1' if 'front-test.run.app' in url or (forged and os.environ.get('SPOOF') == 'true') else '203.0.113.10'
     body = json.dumps({'client': {'ip': ip, 'source': 'fastly-client-ip'}, 'global': {'daily_runner_seconds': 36000, 'runner_slots': 1}})
 else: body = '<html></html>'
+method = 'POST' if '--data-binary' in args or ('-X' in args and arg('-X') == 'POST') else 'GET'
+key = method + ' ' + url
+counts_path = pathlib.Path(os.environ['TEST_COUNTS'])
+counts = json.loads(counts_path.read_text())
+index = counts.get(key, 0)
+counts[key] = index + 1
+counts_path.write_text(json.dumps(counts))
+if os.environ.get('EXPIRE_AFTER') == key:
+    pathlib.Path(os.environ['TEST_CLOCK']).write_text('1000120')
+plan = json.loads(os.environ.get('TEST_RESPONSE_PLAN', '{}'))
+if key in plan:
+    statuses = plan[key]
+    status = str(statuses[min(index, len(statuses) - 1)])
+if url.endswith('/health') and os.environ.get('BAD_HEALTH') == 'true':
+    body = '{"status":"wrong"}'
+writeout = arg('--write-out') or arg('-w')
+if writeout:
+    match = re.search(r'%output\\{([^}]+)\\}', writeout)
+    if match:
+        pathlib.Path(match.group(1)).write_text(status + ' server=stub cache-control= age= x-cache= x-served-by=')
+    else:
+        sys.stdout.write(status)
+if '--fail' in args and int(status) >= 400:
+    sys.stderr.write('curl: HTTP error ' + status + '\\n')
+    sys.exit(22)
 if arg('--dump-header'): pathlib.Path(arg('--dump-header')).write_text(headers)
 if arg('-o'): pathlib.Path(arg('-o')).write_text(body)
 else: sys.stdout.write(body)
-if arg('-w'): sys.stdout.write(status)
+''')
+    (bin_dir / "date").write_text('''#!/usr/bin/env python3
+import os
+from pathlib import Path
+print(Path(os.environ["TEST_CLOCK"]).read_text())
+''')
+    (bin_dir / "sleep").write_text('''#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+p = Path(os.environ["TEST_CLOCK"])
+p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
 ''')
     for command in bin_dir.iterdir():
         command.chmod(0o755)
+    counts = tmp / "counts"
+    counts.write_text("{}")
+    clock = tmp / "clock"
+    clock.write_text("1000000")
     env = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "TEST_MANIFEST": str(tmp / "manifest"),
+        "TEST_COUNTS": str(counts), "TEST_CLOCK": str(clock),
         "TEST_HOSTILE": str(tmp / "hostile"), "TF_VAR_try_accounts_ready": "true",
         "TF_VAR_service_images": json.dumps({"iyi-try": "front"}), "IYI_TRY_PROOF_MODE": "true",
         "IYI_TRY_PROOF_URL": "https://iyi-try--preview.web.app", "IYI_TRY_PROOF_TOKEN": "local-fake-token",
@@ -66,4 +107,36 @@ if arg('-w'): sys.stdout.write(status)
                                     ({"LEAK": "true"}, False, "Deployed confinement check failed")):
         result = subprocess.run(["bash", str(script)], cwd=root, env=env | extra, capture_output=True, text=True)
         assert (result.returncode == 0) == success and message in result.stderr, (extra, result.stdout, result.stderr)
+    def retry_probe(plan, **extra):
+        counts.write_text("{}")
+        clock.write_text("1000000")
+        result = subprocess.run(["bash", str(script)], cwd=root, env=env | {
+            "IYI_TRY_PROOF_DEADLINE": "1000120", "IYI_TRY_PROOF_INTERVAL": "5",
+            "TEST_RESPONSE_PLAN": json.dumps(plan),
+        } | extra, capture_output=True, text=True)
+        assert "local-fake-token" not in result.stdout + result.stderr
+        return result, json.loads(counts.read_text()), int(clock.read_text()) - 1000000
+
+    health = "GET https://iyi-try--preview.web.app/health"
+    result, seen, elapsed = retry_probe({health: [404, 503, 200]})
+    assert result.returncode == 0 and seen[health] == 3 and elapsed == 10, (
+        "authenticated transient responses must be retried", result.stdout, result.stderr, seen, elapsed)
+    result, seen, elapsed = retry_probe({}, BAD_HEALTH="true")
+    assert result.returncode != 0 and seen[health] == 1 and elapsed == 0, "wrong 200 bodies must not be retried"
+    result, seen, elapsed = retry_probe({health: [403]})
+    assert result.returncode != 0 and seen[health] == 1 and elapsed == 0, "403 must not be retried"
+    result, seen, elapsed = retry_probe({health: [404]})
+    assert result.returncode != 0 and 1 < seen[health] <= 25 and elapsed <= 120, "retry budget must be bounded"
+    result, seen, elapsed = retry_probe({}, IYI_TRY_PROOF_DEADLINE="1000000")
+    assert result.returncode != 0 and health not in seen and elapsed == 0, (
+        "an expired proof deadline must fail before sending a request", seen, elapsed)
+    versions = "GET https://iyi-try--preview.web.app/api/v1/versions"
+    result, seen, _ = retry_probe({}, EXPIRE_AFTER=versions)
+    assert result.returncode != 0 and "POST https://runner-test.run.app/execute" not in seen, (
+        "an expired deadline must block ancillary curl requests", seen)
+    run = "POST https://iyi-try--preview.web.app/api/v1/run"
+    for status in (404, 502, 503):
+        result, seen, elapsed = retry_probe({run: [status, 200]})
+        assert result.returncode != 0 and seen[run] == 1 and elapsed == 0, (
+            "proof POSTs must not retry an ambiguous response", status, seen, elapsed)
 print("Try smoke rejects spoofed client headers and hostile runner leaks.")

@@ -249,25 +249,24 @@ require("GITHUB_REPOSITORY" in deploy and "iyilang/infra" in deploy and
         "GITHUB_EVENT_NAME" in deploy and "refs/heads/main" in deploy,
         "Hosting script must refuse forks and non-main or non-push execution")
 for required in ("iyi-probe-public", "probe/firebase.json", "hosting/packs.firebase.json",
-                 "hosting/newsletter.firebase.json", "hosting/proxy.firebase.json", "hosting/sum.firebase.json",
-                 "hosting/try.firebase.json", "hosting/guides.firebase.json", "noindex"):
+                 "hosting/newsletter.firebase.json", "hosting/proxy.firebase.json", "hosting/sum.firebase.json", "noindex"):
     require(required in deploy, f"Hosting deployment is missing {required}")
 proof_order = (
     "bash scripts/try-quarantine.sh",
     "terraform -chdir=terraform plan",
     "terraform -chdir=terraform apply",
-    "bash scripts/try-proof-release.sh",
+    "bash scripts/try-private-proof.sh",
     "bash scripts/deploy.sh",
 )
 proof_positions = [apply.find(phrase) for phrase in proof_order]
 require(all(position >= 0 for position in proof_positions) and proof_positions == sorted(proof_positions),
-        "Try must be quarantined, privately deployed and proven before public Hosting")
-require("TF_VAR_try_public_access: 'false'" in apply,
-        "each apply must begin with Try public access disabled")
+        "Try must be quarantined, privately deployed and proven before other Hosting deploys")
+require("try_public_access" not in apply and "try-release.sh" not in apply and "outputs.public" not in apply,
+        "main apply must not contain an automatic public release path")
 require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
         "private preview proof must use scoped service identities")
-require("TF_VAR_try_public_access: ${{ steps.try_release.outputs.public || 'false' }}" in apply,
-        "Hosting must use the checked public-release step output")
+require("hosting/try.firebase.json" not in deploy and "hosting/guides.firebase.json" not in deploy,
+        "the live Hosting deployment must exclude private Try and Guides")
 recovery_preflight = apply.find('python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"')
 require(apply.find('python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json"') < recovery_preflight <
         apply.find("terraform -chdir=terraform apply"),

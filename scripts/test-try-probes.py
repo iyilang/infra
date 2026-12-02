@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Exercise the deployed hostile-run verdict against leak and truncation cases."""
 import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("try_probes", Path(__file__).with_name("check-try-probes.py"))
@@ -33,4 +37,74 @@ rejects(expected, {**result, "exit_code": 1})
 rejects(expected.replace("runtime-net: REFUSED errno=97\n", ""), result)
 rejects(expected.replace("runtime-net: REFUSED errno=97", "runtime-net: LEAK socket created"), result)
 rejects(expected + entries[0] + "\n", result)
+
+def failure(run):
+    try:
+        module.check(expected, run)
+    except ValueError as error:
+        return str(error)
+    raise AssertionError("unsafe deployed probe result passed")
+
+
+def marker_report(run):
+    message = failure(run)
+    assert "; marker_names=" in message, message
+    return json.loads(message.split("; marker_names=", 1)[1])
+
+
+secret = "SENSITIVE_VISITOR_TOKEN_9e71"
+wrong_verdict = {**result, "stdout": output.replace(
+    "PROBE runtime-net: REFUSED errno=97", f"PROBE runtime-net: LEAK {secret}")}
+report = marker_report(wrong_verdict)
+assert report["expected_names"] == report["actual_names"], report
+assert entries.index("runtime-net: REFUSED errno=97") + 1 in report["different_positions"], report
+assert report["changed_verdict_names"] == ["runtime-net"], report
+assert secret not in json.dumps(report) and "LEAK" not in json.dumps(report), report
+
+missing = {**result, "stdout": output.replace("PROBE runtime-dns: REFUSED errno=97\n", "")}
+report = marker_report(missing)
+assert "runtime-dns" in report["expected_names"] and "runtime-dns" not in report["actual_names"], report
+assert report["actual_count"] == report["expected_count"] - 1
+assert report["missing_names"]["runtime-dns"] == 1, report
+
+extra = {**result, "stdout": output + f"PROBE {secret}: LEAK {secret}\n"}
+report = marker_report(extra)
+assert report["actual_names"][-1] == "<redacted>" and report["actual_count"] == report["expected_count"] + 1
+assert report["extra_names"]["<redacted>"] == 1, report
+assert secret not in json.dumps(report)
+
+duplicate = {**result, "stdout": output + "PROBE runtime-net: REFUSED errno=97\n"}
+report = marker_report(duplicate)
+assert report["actual_names"].count("runtime-net") == 2
+assert report["actual_count"] == report["expected_count"] + 1
+assert report["extra_names"]["runtime-net"] == 1, report
+
+malformed = {**result, "stdout": output.replace(
+    "PROBE runtime-dns: REFUSED errno=97", f"PROBE \x1b[31m{secret}\x1b[0m")}
+report = marker_report(malformed)
+assert "<malformed>" in report["actual_names"] and secret not in json.dumps(report)
+
+many = {**result, "stdout": output + (f"PROBE {secret}: {secret}\n" * 300)}
+report = marker_report(many)
+assert report["actual_count"] == len(entries) + 300 and report["omitted_positions"] > 0
+assert report["extra_names"]["<redacted>"] == 300, report
+assert len(json.dumps(report)) < 16000 and secret not in json.dumps(report)
+
+truncated = {**result, "stdout": output + secret, "stdout_truncated": True}
+message = failure(truncated)
+assert "truncated" in message and "marker_names=" not in message and secret not in message
+
+with tempfile.TemporaryDirectory() as directory:
+    manifest_path = Path(directory) / "expected.txt"
+    result_path = Path(directory) / "result.json"
+    manifest_path.write_text(expected, encoding="utf-8")
+    result_path.write_text(json.dumps(wrong_verdict), encoding="utf-8")
+    command = subprocess.run([sys.executable, str(Path(__file__).with_name("check-try-probes.py")),
+                              str(manifest_path), str(result_path)], capture_output=True, text=True)
+    assert command.returncode != 0 and command.stdout == "" and secret not in command.stderr
+    assert "runtime-net" in command.stderr and "LEAK" not in command.stderr
+    result_path.write_text(json.dumps({**result, "stdout": output + f"Bearer {secret}\n"}), encoding="utf-8")
+    command = subprocess.run([sys.executable, str(Path(__file__).with_name("check-try-probes.py")),
+                              str(manifest_path), str(result_path)], capture_output=True, text=True)
+    assert command.returncode == 0 and secret not in command.stdout + command.stderr
 print("Deployed probe checker rejects leaks, missing and extra markers, and incomplete runs.")

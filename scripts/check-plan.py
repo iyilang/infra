@@ -103,8 +103,7 @@ def recovery_image_changed(resource, allow_unresolved_tag=False):
     return allow_unresolved_tag and re.fullmatch(tag, after) is not None
 
 
-def check(plan, *, database_provision=None, database_ready=False, try_public_access=False,
-          recovery_allow_tag=False):
+def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False):
     if database_provision is None:
         with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
             rollout = json.load(source)
@@ -162,9 +161,18 @@ def check(plan, *, database_provision=None, database_ready=False, try_public_acc
         if kind in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
-            if kind == "google_cloud_run_v2_service" and after.get("name") in {"iyi-try", "iyi-guides"}:
-                if after.get("invoker_iam_disabled") is not try_public_access:
-                    errors.append("Try and Guides invocation does not match the release phase")
+            address = resource.get("address")
+            expected_private = (
+                "iyi-try" if address == 'google_cloud_run_v2_service.services["iyi-try"]' else
+                "iyi-guides" if address == 'google_cloud_run_v2_service.services["iyi-guides"]' else None
+            )
+            if kind == "google_cloud_run_v2_service" and (
+                    expected_private is not None or after.get("name") in ("iyi-try", "iyi-guides")):
+                unknown = change.get("after_unknown", {})
+                if ((expected_private is not None and after.get("name") != expected_private) or
+                        after.get("invoker_iam_disabled") is not False or
+                        not isinstance(unknown, dict) or unknown.get("invoker_iam_disabled", False) is not False):
+                    errors.append("Try and Guides must require invoker IAM")
             if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-try-runner":
                 scaling = after.get("scaling")
                 template = after.get("template")
@@ -332,8 +340,7 @@ def main():
     try:
         with open(sys.argv[1], encoding="utf-8") as source:
             plan = json.load(source)
-        errors = check(plan, try_public_access=os.environ.get("TF_VAR_try_public_access", "false") == "true",
-                       recovery_allow_tag=os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
+        errors = check(plan, recovery_allow_tag=os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):
         print("Terraform plan rejected: invalid or unavailable plan data.")

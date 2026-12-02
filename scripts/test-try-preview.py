@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise preview admission and proof-to-release ordering with local stubs."""
+"""Exercise private preview admission and cleanup with local stubs."""
 import json
 import os
 from pathlib import Path
@@ -44,7 +44,7 @@ if [[ "$*" == *'--request DELETE'* ]]; then cat >/dev/null; printf 404; else pri
         "IYI_GUIDES_PROOF_TOKEN": "guides-secret", "HTTP_STATUS": "403",
         "TF_VAR_service_images": json.dumps({"iyi-try": "front", "iyi-try-runner": "runner", "iyi-guides": "guides"}),
     }
-    entry = root / "scripts/try-proof-release.sh"
+    entry = root / "scripts/try-private-proof.sh"
     failed = subprocess.run(["bash", str(entry)], cwd=tmp, env=env | {"SMOKE_EXIT": "1"}, capture_output=True, text=True)
     calls = log.read_text()
     assert failed.returncode != 0 and "smoke https://iyi-try--" in calls and "release " not in calls, (calls, failed.stderr)
@@ -52,12 +52,12 @@ if [[ "$*" == *'--request DELETE'* ]]; then cat >/dev/null; printf 404; else pri
     log.write_text("")
     passed = subprocess.run(["bash", str(entry)], cwd=tmp, env=env | {"SMOKE_EXIT": "0"}, capture_output=True, text=True)
     calls = log.read_text()
-    assert passed.returncode == 0 and "release true" in calls, (calls, passed.stderr)
+    assert passed.returncode == 0 and "smoke https://iyi-try--" in calls and "release " not in calls, (calls, passed.stderr)
     log.write_text("")
     public = subprocess.run(["bash", str(entry)], cwd=tmp, env=env | {"SMOKE_EXIT": "0", "HTTP_STATUS": "200"}, capture_output=True, text=True)
     calls = log.read_text()
     assert public.returncode != 0 and "smoke " not in calls and "release " not in calls, (calls, public.stderr)
-print("Try previews reject anonymous access and failed smoke cannot reach public release.")
+print("Private Try previews reject anonymous access and never invoke public release.")
 
 # Exercise propagation and cleanup using a fake clock, never live Hosting.
 with tempfile.TemporaryDirectory() as directory:
@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as directory:
     scripts = tmp / "scripts"
     scripts.mkdir()
     (scripts / "try-preview-smoke.sh").symlink_to(root / "scripts/try-preview-smoke.sh")
-    (scripts / "smoke.sh").write_text('#!/bin/bash\nexit "${SMOKE_EXIT:-0}"\n', encoding="utf-8")
+    (scripts / "smoke.sh").write_text('#!/bin/bash\necho smoke >> "$CALLS"\nexit "${SMOKE_EXIT:-0}"\n', encoding="utf-8")
     (scripts / "try-release.sh").write_text('#!/bin/bash\necho release >> "$CALLS"\n', encoding="utf-8")
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
@@ -135,7 +135,7 @@ else:
         calls.write_text("")
         counts.write_text("{}")
         clock.write_text("1000000")
-        result = subprocess.run(["bash", str(root / "scripts/try-proof-release.sh")], cwd=tmp,
+        result = subprocess.run(["bash", str(root / "scripts/try-private-proof.sh")], cwd=tmp,
                                 env=env | {"TRY_STATUSES": try_statuses, "GUIDES_STATUSES": guides_statuses} | extra,
                                 capture_output=True, text=True)
         return result, json.loads(counts.read_text()), calls.read_text(), int(clock.read_text()) - 1000000
@@ -143,7 +143,7 @@ else:
     result, counts_seen, log, elapsed = probe("404,403")
     assert result.returncode == 0 and counts_seen == {"try": 2, "guides": 1} and elapsed == 5, (
         "a propagated preview must reach the proof", result.stdout, result.stderr, counts_seen, elapsed)
-    assert "release" in log
+    assert "smoke" in log and "release" not in log
     for site, channel in (("iyi-try", "proof-42-1"), ("iyi-guides", "proof-42-1"),
                           ("iyi-try", "proof-46963280770-1")):
         assert f"/sites/{site}/channels/{channel}" in log, ("cleanup target missing", site, channel)

@@ -176,11 +176,11 @@ if jq -e 'has("iyi-newsletter")' <<<"$images" >/dev/null; then
   )
 fi
 
-if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-try")' <<<"$images" >/dev/null; then
+if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-false}" == true ]] && jq -e 'has("iyi-try")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    base=${IYI_TRY_PROOF_URL:-https://iyi-try.web.app}
+    base=${IYI_TRY_PROOF_URL:?missing Try preview URL}
     try_curl --fail --silent --show-error "$base/health" | jq -e '.status == "ok"' >/dev/null
     try_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/" -o "$tmp/home"
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
@@ -238,11 +238,11 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-try")'
   )
 fi
 
-if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] && jq -e 'has("iyi-guides")' <<<"$images" >/dev/null; then
+if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-false}" == true ]] && jq -e 'has("iyi-guides")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    base=${IYI_GUIDES_PROOF_URL:-https://iyi-guides.web.app}
+    base=${IYI_GUIDES_PROOF_URL:?missing Guides preview URL}
     health=$(guides_curl --fail --silent --show-error "$base/health")
     [[ "$health" == ok ]] || { echo 'Guides health did not return ok.' >&2; exit 1; }
     guides_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/installing" -o "$tmp/installing"

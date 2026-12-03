@@ -46,8 +46,13 @@ elif url.startswith('https://iyi-guides--preview.web.app/'):
         status = os.environ.get('GUIDES_SEARCH_STATUS', '200')
         content_type = os.environ.get('GUIDES_SEARCH_TYPE', 'text/html; charset=utf-8')
         headers = f'HTTP/2 {status}\\r\\nContent-Type: {content_type}\\r\\n\\r\\n'
+        if os.environ.get('GUIDES_SEARCH_INTERIM') == 'true':
+            headers = 'HTTP/1.1 100 Continue\\r\\nContent-Type: text/html\\r\\n\\r\\n' + headers
+        if os.environ.get('GUIDES_SEARCH_DUPLICATE') == 'true':
+            headers = f'HTTP/2 {status}\\r\\nContent-Type: text/html\\r\\nContent-Type: application/json\\r\\n\\r\\n'
         body = ('<!doctype html>\\n<title>Search: install · iyi guides</title>'
-                if os.environ.get('GUIDES_SEARCH_BODY', 'html') == 'html' else '{"query":"install"}')
+                if os.environ.get('GUIDES_SEARCH_BODY', 'html') == 'html'
+                else json.dumps({'query': 'install', 'title': '<title>Search: install · iyi guides</title>'}))
     else: raise AssertionError(f'unexpected Guides URL: {url}')
 elif url.endswith('/health'): body = json.dumps({'status': 'ok'})
 elif url.endswith('/api/v1/versions'): body = json.dumps({'versions': [{'version': '0.22.0'}]})
@@ -180,7 +185,8 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
     assert result.returncode != 0 and seen.get(search) == 1 and "Guides search q=0 failed" in result.stderr, (
         "a refused JSON response must fail the private proof", result.stdout, result.stderr, seen)
     for extra in ({"GUIDES_SEARCH_STATUS": "302"}, {"GUIDES_SEARCH_TYPE": "text/plain"},
-                  {"GUIDES_SEARCH_BODY": "json"}):
+                  {"GUIDES_SEARCH_INTERIM": "true", "GUIDES_SEARCH_TYPE": "application/json"},
+                  {"GUIDES_SEARCH_DUPLICATE": "true"}, {"GUIDES_SEARCH_BODY": "json"}):
         result, seen = guides_probe(**extra)
         assert result.returncode != 0 and seen.get(search) == 1 and "Guides search q=0 failed" in result.stderr, (
             "non-200 or non-search HTML must fail the private proof", extra, result.stdout, result.stderr, seen)

@@ -36,6 +36,24 @@ headers = 'HTTP/2 200\\r\\nX-Robots-Tag: noindex, nofollow\\r\\n\\r\\n'
 if 'runner-test.run.app' in url: status, body = '403', ''
 elif url.endswith('/hostile.iyi'): body = 'puts 1\\n'
 elif url.endswith('/expect-confined.txt'): body = pathlib.Path(os.environ['TEST_MANIFEST']).read_text()
+elif url.startswith('https://iyi-guides--preview.web.app/'):
+    if url.endswith('/health'): body = 'ok'
+    elif url.endswith('/installing') or url.endswith('/installing.md'): body = '# Installing\\n'
+    elif url.endswith('/guides.json'): body = json.dumps({'parts': [{'chapters': [{'slug': 'installing'}]}]})
+    elif url.endswith('/api/v1/versions'): body = json.dumps({'versions': [{'version': '0.22.0'}]})
+    elif url.endswith('/search?q=install'):
+        assert '--config' in args and 'Accept: application/json;q=0' in args
+        status = os.environ.get('GUIDES_SEARCH_STATUS', '200')
+        content_type = os.environ.get('GUIDES_SEARCH_TYPE', 'text/html; charset=utf-8')
+        headers = f'HTTP/2 {status}\\r\\nContent-Type: {content_type}\\r\\n\\r\\n'
+        if os.environ.get('GUIDES_SEARCH_INTERIM') == 'true':
+            headers = 'HTTP/1.1 100 Continue\\r\\nContent-Type: text/html\\r\\n\\r\\n' + headers
+        if os.environ.get('GUIDES_SEARCH_DUPLICATE') == 'true':
+            headers = f'HTTP/2 {status}\\r\\nContent-Type: text/html\\r\\nContent-Type: application/json\\r\\n\\r\\n'
+        body = ('<!doctype html>\\n<title>Search: install · iyi guides</title>'
+                if os.environ.get('GUIDES_SEARCH_BODY', 'html') == 'html'
+                else json.dumps({'query': 'install', 'title': '<title>Search: install · iyi guides</title>'}))
+    else: raise AssertionError(f'unexpected Guides URL: {url}')
 elif url.endswith('/health'): body = json.dumps({'status': 'ok'})
 elif url.endswith('/api/v1/versions'): body = json.dumps({'versions': [{'version': '0.22.0'}]})
 elif url.endswith('/api/v1/run'):
@@ -146,4 +164,36 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
         result, seen, elapsed = retry_probe({run: [status, 200]})
         assert result.returncode != 0 and seen[run] == 1 and elapsed == 0, (
             "proof POSTs must not retry an ambiguous response", status, seen, elapsed)
-print("Try smoke rejects spoofed client headers and hostile runner leaks.")
+
+    guides_env = env | {
+        "TF_VAR_service_images": json.dumps({"iyi-guides": "guides"}),
+        "IYI_GUIDES_PROOF_URL": "https://iyi-guides--preview.web.app",
+        "IYI_GUIDES_PROOF_TOKEN": "local-fake-token",
+        "IYI_TRY_PROOF_DEADLINE": "1000120", "IYI_TRY_PROOF_INTERVAL": "5",
+    }
+    search = "GET https://iyi-guides--preview.web.app/search?q=install"
+
+    def guides_probe(**extra):
+        counts.write_text("{}")
+        clock.write_text("1000000")
+        result = subprocess.run(["bash", str(script)], cwd=root, env=guides_env | extra,
+                                capture_output=True, text=True)
+        assert "local-fake-token" not in result.stdout + result.stderr
+        return result, json.loads(counts.read_text())
+
+    result, seen = guides_probe(GUIDES_SEARCH_TYPE="application/json; charset=utf-8")
+    assert result.returncode != 0 and seen.get(search) == 1 and "Guides search q=0 failed" in result.stderr, (
+        "a refused JSON response must fail the private proof", result.stdout, result.stderr, seen)
+    for extra in ({"GUIDES_SEARCH_STATUS": "302"}, {"GUIDES_SEARCH_TYPE": "text/plain"},
+                  {"GUIDES_SEARCH_INTERIM": "true", "GUIDES_SEARCH_TYPE": "application/json"},
+                  {"GUIDES_SEARCH_DUPLICATE": "true"}, {"GUIDES_SEARCH_BODY": "json"}):
+        result, seen = guides_probe(**extra)
+        assert result.returncode != 0 and seen.get(search) == 1 and "Guides search q=0 failed" in result.stderr, (
+            "non-200 or non-search HTML must fail the private proof", extra, result.stdout, result.stderr, seen)
+    result, seen = guides_probe(TEST_RESPONSE_PLAN=json.dumps({search: [503, 200]}))
+    assert result.returncode != 0 and seen.get(search) == 1 and clock.read_text() == "1000000", (
+        "q=0 search must not retry a transient response", result.stdout, result.stderr, seen)
+    result, seen = guides_probe()
+    assert result.returncode == 0 and seen.get(search) == 1 and "Guides search q=0: HTTP 200 text/html" in result.stdout, (
+        "an authenticated q=0 search must return HTML exactly once", result.stdout, result.stderr, seen)
+print("Try and Guides smoke reject spoofed headers, runner leaks, and q=0 JSON.")

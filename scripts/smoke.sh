@@ -244,6 +244,36 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     cmp -s "$tmp/negotiated" "$tmp/twin" || { echo 'Guides Markdown negotiation differs from its twin.' >&2; exit 1; }
     guides_curl --fail --silent --show-error "$base/guides.json" |
       jq -e '[.parts[].chapters[].slug] | index("installing") != null' >/dev/null
+    # An explicit method keeps this check to one request in proof_curl.
+    guides_curl --request GET --fail --silent --show-error -H 'Accept: application/json;q=0' \
+      --dump-header "$tmp/search-headers" -o "$tmp/search-body" "$base/search?q=install"
+    IFS= read -r doctype < "$tmp/search-body" || doctype=
+    if ! awk '
+      /^HTTP\/[0-9.]+[[:space:]]/ {
+        code = $2
+        sub(/\r$/, "", code)
+        content_type = ""
+        count = 0
+        next
+      }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        if (tolower(line) ~ /^content-type:[[:space:]]*/) {
+          sub(/^[^:]*:[[:space:]]*/, "", line)
+          content_type = tolower(line)
+          count++
+        }
+      }
+      END {
+        if (code != "200" || count != 1 || content_type !~ /^text\/html([;[:space:]]|$)/) exit 1
+      }
+    ' "$tmp/search-headers" ||
+       [[ "$doctype" != '<!doctype html>' ]] ||
+       ! grep -Fq '<title>Search: install ' "$tmp/search-body"; then
+      echo 'Guides search q=0 failed: expected HTTP 200 with the HTML search page.' >&2; exit 1
+    fi
+    echo 'Guides search q=0: HTTP 200 text/html.'
     try_curl --fail --silent --show-error "$base/api/v1/versions" |
       jq -e '.versions[0].version == "0.22.0"' >/dev/null
     echo 'Guides health, noindex, Markdown, content and same-origin API: passed.'

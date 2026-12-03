@@ -208,33 +208,25 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     python3 scripts/check-try-probes.py "$tmp/expect-confined.txt" "$tmp/hostile-result.json"
     echo 'Try deployed hostile probe: passed against the pinned runner expectations.'
 
-    # Verify the Hosting result against both an unmodified request and a
-    # direct-path negative control. The API exposes only its derived address.
+    # Every path shares the same identity, even with forged address headers.
     front_url=$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')
     [[ "$front_url" == https://*.run.app ]] || { echo 'Front URL is unavailable.' >&2; exit 1; }
-    caller_ip=$(curl --ipv4 --fail --silent --show-error https://api.ipify.org)
-    [[ "$caller_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Cannot determine caller IPv4.' >&2; exit 1; }
     try_curl --ipv4 --fail --silent --show-error "$base/api/v1/limits" >"$tmp/ip-normal.json"
     try_curl --ipv4 --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
       "$base/api/v1/limits" >"$tmp/ip-hosting-forged.json"
     try_curl --ipv4 --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
       "$front_url/api/v1/limits" >"$tmp/ip-direct-forged.json"
     for ip_result in "$tmp/ip-normal.json" "$tmp/ip-hosting-forged.json" "$tmp/ip-direct-forged.json"; do
-      jq -e '.client.ip | type == "string"' "$ip_result" >/dev/null
-      jq -e '.client.source == "fastly-client-ip"' "$ip_result" >/dev/null
+      jq -e '.client.ip == "unknown" and .client.source == "shared"' "$ip_result" >/dev/null || {
+        echo 'TRY-IP-001 failed: every path must report the shared identity.' >&2; exit 1;
+      }
     done
-    normal_ip=$(jq -er '.client.ip | select(. != "unknown" and . != "")' "$tmp/ip-normal.json")
-    forged_ip=$(jq -er '.client.ip' "$tmp/ip-hosting-forged.json")
-    direct_ip=$(jq -er '.client.ip' "$tmp/ip-direct-forged.json")
-    [[ "$normal_ip" == "$caller_ip" && "$forged_ip" == "$caller_ip" && "$direct_ip" == 192.0.2.1 ]] || {
-      echo 'TRY-IP-001 failed: Hosting identity differs from the caller or direct-path control failed.' >&2; exit 1;
-    }
     jq -e --argjson budget "${TF_VAR_try_daily_runner_seconds:-36000}" \
       '.global.daily_runner_seconds == $budget and .global.runner_slots == 1' "$tmp/ip-normal.json" >/dev/null
     printf 'TRY-IP-001 Hosting normal: '; jq -c '.client | {ip, source}' "$tmp/ip-normal.json"
     printf 'TRY-IP-001 Hosting forged headers: '; jq -c '.client | {ip, source}' "$tmp/ip-hosting-forged.json"
     printf 'TRY-IP-001 direct run.app forged headers: '; jq -c '.client | {ip, source}' "$tmp/ip-direct-forged.json"
-    echo 'TRY-IP-001 checks IPv4; raw forwarded headers and IPv6 remain to be verified.'
+    echo 'TRY-IP-001 checks shared identity over IPv4; raw forwarded headers and IPv6 remain unverified.'
   )
 fi
 

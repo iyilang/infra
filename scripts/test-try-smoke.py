@@ -34,7 +34,6 @@ def arg(name): return args[args.index(name) + 1] if name in args else None
 status = '200'
 headers = 'HTTP/2 200\\r\\nX-Robots-Tag: noindex, nofollow\\r\\n\\r\\n'
 if 'runner-test.run.app' in url: status, body = '403', ''
-elif url == 'https://api.ipify.org': body = '203.0.113.10'
 elif url.endswith('/hostile.iyi'): body = 'puts 1\\n'
 elif url.endswith('/expect-confined.txt'): body = pathlib.Path(os.environ['TEST_MANIFEST']).read_text()
 elif url.endswith('/health'): body = json.dumps({'status': 'ok'})
@@ -46,8 +45,13 @@ elif url.endswith('/api/v1/run'):
     body = json.dumps({'phase': 'run', 'exit_code': 0, 'timed_out': False, 'stdout_truncated': False, 'stdout': out})
 elif url.endswith('/api/v1/limits'):
     forged = any('Fastly-Client-IP:' in x for x in args)
-    ip = '192.0.2.1' if 'front-test.run.app' in url or (forged and os.environ.get('SPOOF') == 'true') else '203.0.113.10'
-    body = json.dumps({'client': {'ip': ip, 'source': 'fastly-client-ip'}, 'global': {'daily_runner_seconds': 36000, 'runner_slots': 1}})
+    direct = 'front-test.run.app' in url
+    spoofed = ((forged and not direct and os.environ.get('SPOOF') == 'true') or
+               (direct and os.environ.get('DIRECT_SPOOF') == 'true') or
+               (not forged and not direct and os.environ.get('NORMAL_SPOOF') == 'true'))
+    ip = '192.0.2.1' if spoofed else 'unknown'
+    source = 'fastly-client-ip' if os.environ.get('BAD_SOURCE') == 'true' else 'shared'
+    body = json.dumps({'client': {'ip': ip, 'source': source}, 'global': {'daily_runner_seconds': 36000, 'runner_slots': 1}})
 else: body = '<html></html>'
 method = 'POST' if '--data-binary' in args or ('-X' in args and arg('-X') == 'POST') else 'GET'
 key = method + ' ' + url
@@ -104,6 +108,9 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
     }
     script = root / "scripts/smoke.sh"
     for extra, success, message in (({}, True, ""), ({"SPOOF": "true"}, False, "TRY-IP-001 failed"),
+                                    ({"DIRECT_SPOOF": "true"}, False, "TRY-IP-001 failed"),
+                                    ({"NORMAL_SPOOF": "true"}, False, "TRY-IP-001 failed"),
+                                    ({"BAD_SOURCE": "true"}, False, "TRY-IP-001 failed"),
                                     ({"LEAK": "true"}, False, "Deployed confinement check failed")):
         result = subprocess.run(["bash", str(script)], cwd=root, env=env | extra, capture_output=True, text=True)
         assert (result.returncode == 0) == success and message in result.stderr, (extra, result.stdout, result.stderr)

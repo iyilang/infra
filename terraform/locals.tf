@@ -14,7 +14,6 @@ locals {
       IYI_WEB_ENV          = "production"
       DAILY_RUNNER_SECONDS = tostring(var.try_daily_runner_seconds)
       RUNNER_SLOTS         = "1"
-      CLIENT_IP_SOURCE     = "fastly-client-ip"
       ROBOTS_MODE          = "noindex"
       BLOCKLIST            = ""
     } }

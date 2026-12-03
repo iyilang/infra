@@ -37,7 +37,7 @@
   },
   "guides": {
     "source": "https://github.com/iyilang/guides.git",
-    "commit": "32971b44fe4304a243fc845dd8aacc613d95fe77",
+    "commit": "0974a912fd17fd65f5c9ddd5ce272ac819772a79",
     "context": ".",
     "dockerfile": "Dockerfile"
   }

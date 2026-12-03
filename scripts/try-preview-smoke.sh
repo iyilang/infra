@@ -45,7 +45,7 @@ cleanup() {
 trap cleanup EXIT
 
 refuse_anonymous() {
-  local site=$1 url=$2 attempt=1 result status=000 now remaining rc
+  local site=$1 url=$2 attempt=1 result status=000 now remaining rc age cache
   while :; do
     now=$(date +%s)
     remaining=$((IYI_TRY_PROOF_DEADLINE - now))
@@ -53,23 +53,31 @@ refuse_anonymous() {
     (( remaining > 10 )) && remaining=10
     rc=0
     result=$(curl --silent --show-error --connect-timeout 5 --max-time "$remaining" --output /dev/null \
-      --write-out "%{http_code} $proof_headers" "$url/health") || rc=$?
+      -H 'Cache-Control: no-cache' --write-out "%{http_code} $proof_headers" \
+      "$url/health?proof-attempt=$attempt") || rc=$?
     status=${result%% *}
     [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
     echo "$site preview anonymous attempt $attempt: HTTP ${result:-000}"
     (( rc == 0 )) || break
     case "$status" in
-      401|403) return 0 ;;
-      404|5[0-9][0-9])
-        now=$(date +%s)
-        (( now + IYI_TRY_PROOF_INTERVAL < IYI_TRY_PROOF_DEADLINE )) || break
-        sleep "$IYI_TRY_PROOF_INTERVAL"
+      401|403)
+        age=${result#* age=}
+        age=${age%% x-cache=*}
+        cache=${result#* x-cache=}
+        cache=${cache%% x-served-by=*}
+        if [[ "$age" =~ ^[[:space:]]*0*[[:space:]]*$ ]] && [[ ! "$cache" =~ [Hh][Ii][Tt] ]]; then
+          return 0
+        fi
         ;;
+      404|5[0-9][0-9]) ;;
       *) break ;;
     esac
+    now=$(date +%s)
+    (( now + IYI_TRY_PROOF_INTERVAL < IYI_TRY_PROOF_DEADLINE )) || break
+    sleep "$IYI_TRY_PROOF_INTERVAL"
     attempt=$((attempt + 1))
   done
-  echo "$site preview did not refuse an anonymous request (HTTP $status)." >&2
+  echo "$site preview did not provide an uncached anonymous refusal (HTTP $status)." >&2
   return 1
 }
 

@@ -31,7 +31,7 @@ fi
     (bin_dir / "gcloud").write_text('#!/bin/bash\nprintf "%s\\n" cleanup-fake\n', encoding="utf-8")
     (bin_dir / "curl").write_text('''#!/bin/bash
 printf 'curl %s\\n' "$*" >> "$CALLS"
-if [[ "$*" == *'--request DELETE'* ]]; then cat >/dev/null; printf 404; else printf '%s' "$HTTP_STATUS"; fi
+if [[ "$*" == *'--request DELETE'* ]]; then cat >/dev/null; printf 404; else printf '%s server=stub cache-control= age= x-cache= x-served-by=' "$HTTP_STATUS"; fi
 ''', encoding="utf-8")
     for command in bin_dir.iterdir():
         command.chmod(0o755)
@@ -103,7 +103,9 @@ if "DELETE" in args:
     print(os.environ.get("DELETE_STATUS", "200"), end="")
 else:
     site = "try" if "iyi-try--" in url else "guides"
-    calls.open("a").write(f"GET {site}\\n")
+    no_cache = any(args[i] == "-H" and i + 1 < len(args) and args[i + 1].lower() == "cache-control: no-cache"
+                   for i in range(len(args)))
+    calls.open("a").write(f"GET {site} {url} no-cache={no_cache}\\n")
     counts = Path(os.environ["COUNTS"])
     data = json.loads(counts.read_text())
     index = data.get(site, 0)
@@ -111,7 +113,11 @@ else:
     counts.write_text(json.dumps(data))
     statuses = os.environ[site.upper() + "_STATUSES"].split(",")
     status = statuses[min(index, len(statuses) - 1)]
-    print(status + " server=stub cache-control= age= x-cache= x-served-by=", end="")
+    ages = os.environ.get(site.upper() + "_AGES", "").split(",")
+    caches = os.environ.get(site.upper() + "_CACHES", "").split("|")
+    age = ages[min(index, len(ages) - 1)]
+    cache = caches[min(index, len(caches) - 1)]
+    print(status + f" server=stub cache-control= age={age} x-cache={cache} x-served-by=", end="")
     if os.environ.get("CURL_FAIL_WITH_STATUS") == "true":
         sys.exit(7)
 ''', encoding="utf-8")
@@ -144,11 +150,28 @@ else:
     assert result.returncode == 0 and counts_seen == {"try": 2, "guides": 1} and elapsed == 5, (
         "a propagated preview must reach the proof", result.stdout, result.stderr, counts_seen, elapsed)
     assert "smoke" in log and "release" not in log
+    requests = [line.split() for line in log.splitlines() if line.startswith("GET ")]
+    try_urls = [parts[2] for parts in requests if parts[1] == "try"]
+    assert len(try_urls) == 2 and len(set(try_urls)) == 2, ("each retry needs a unique URL", try_urls)
+    assert all("/health?proof-attempt=" in parts[2] and parts[3] == "no-cache=True"
+               for parts in requests), ("anonymous probes must bypass cached 404s", requests)
     for site, channel in (("iyi-try", "proof-42-1"), ("iyi-guides", "proof-42-1"),
                           ("iyi-try", "proof-46963280770-1")):
         assert f"/sites/{site}/channels/{channel}" in log, ("cleanup target missing", site, channel)
     assert all(secret not in result.stdout + result.stderr + log for secret in (
         "front-secret", "guides-secret", "cleanup-secret"))
+
+    result, counts_seen, log, elapsed = probe("403", TRY_AGES="12", TRY_CACHES="HIT")
+    assert result.returncode != 0 and 1 < counts_seen["try"] <= 25 and elapsed <= 120, (
+        "a cached 403 must fail within the shared deadline", result.stdout, counts_seen, elapsed)
+    assert "smoke" not in log and "release" not in log, "a cached 403 must never reach smoke"
+    for age, cache in (("0", "hit"), ("12", "MISS"), ("0", "MISS, HIT")):
+        result, counts_seen, log, elapsed = probe("403,200", TRY_AGES=age, TRY_CACHES=cache)
+        assert result.returncode != 0 and counts_seen["try"] == 2 and elapsed == 5 and "smoke" not in log, (
+            "each stale cache signal must reject a 403", age, cache, result.stdout, counts_seen)
+    result, counts_seen, log, elapsed = probe("401,403", TRY_AGES="12,0", TRY_CACHES="HIT|MISS")
+    assert result.returncode == 0 and counts_seen == {"try": 2, "guides": 1} and elapsed == 5 and "smoke" in log, (
+        "a fresh denial after a cached denial must reach smoke", result.stdout, counts_seen, elapsed)
 
     result, counts_seen, log, elapsed = probe("404")
     assert result.returncode != 0 and "HTTP 404" in result.stderr and 1 < counts_seen["try"] <= 25, (

@@ -13,7 +13,7 @@
   },
   "probe": {
     "source": "https://github.com/iyilang/infra.git",
-    "commit": "38da5be2232b439aa3fe54fb7d7a6878c353eded",
+    "commit": "554ff87bf04ccbb8e7a52161011eaaecfcfd1371",
     "context": "probe",
     "dockerfile": "probe/Dockerfile"
   },

@@ -103,7 +103,9 @@ if "DELETE" in args:
     print(os.environ.get("DELETE_STATUS", "200"), end="")
 else:
     site = "try" if "iyi-try--" in url else "guides"
-    calls.open("a").write(f"GET {site}\\n")
+    no_cache = any(args[i] == "-H" and i + 1 < len(args) and args[i + 1].lower() == "cache-control: no-cache"
+                   for i in range(len(args)))
+    calls.open("a").write(f"GET {site} {url} no-cache={no_cache}\\n")
     counts = Path(os.environ["COUNTS"])
     data = json.loads(counts.read_text())
     index = data.get(site, 0)
@@ -144,6 +146,11 @@ else:
     assert result.returncode == 0 and counts_seen == {"try": 2, "guides": 1} and elapsed == 5, (
         "a propagated preview must reach the proof", result.stdout, result.stderr, counts_seen, elapsed)
     assert "smoke" in log and "release" not in log
+    requests = [line.split() for line in log.splitlines() if line.startswith("GET ")]
+    try_urls = [parts[2] for parts in requests if parts[1] == "try"]
+    assert len(try_urls) == 2 and len(set(try_urls)) == 2, ("each retry needs a unique URL", try_urls)
+    assert all("/health?proof-attempt=" in parts[2] and parts[3] == "no-cache=True"
+               for parts in requests), ("anonymous probes must bypass cached 404s", requests)
     for site, channel in (("iyi-try", "proof-42-1"), ("iyi-guides", "proof-42-1"),
                           ("iyi-try", "proof-46963280770-1")):
         assert f"/sites/{site}/channels/{channel}" in log, ("cleanup target missing", site, channel)

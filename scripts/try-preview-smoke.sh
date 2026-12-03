@@ -53,7 +53,8 @@ refuse_anonymous() {
     (( remaining > 10 )) && remaining=10
     rc=0
     result=$(curl --silent --show-error --connect-timeout 5 --max-time "$remaining" --output /dev/null \
-      --write-out "%{http_code} $proof_headers" "$url/health") || rc=$?
+      -H 'Cache-Control: no-cache' --write-out "%{http_code} $proof_headers" \
+      "$url/health?proof-attempt=$attempt") || rc=$?
     status=${result%% *}
     [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
     echo "$site preview anonymous attempt $attempt: HTTP ${result:-000}"

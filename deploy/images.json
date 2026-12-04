@@ -25,13 +25,13 @@
   },
   "try": {
     "source": "https://github.com/iyilang/try.git",
-    "commit": "0e2e22d54ddd51f7a4cc4426606e07788f5b11de",
+    "commit": "6fc3d4eb9a7ef32f2a3e05976e9a1d01ed89030e",
     "context": ".",
     "dockerfile": "Dockerfile"
   },
   "try-runner": {
     "source": "https://github.com/iyilang/try.git",
-    "commit": "0e2e22d54ddd51f7a4cc4426606e07788f5b11de",
+    "commit": "6fc3d4eb9a7ef32f2a3e05976e9a1d01ed89030e",
     "context": ".",
     "dockerfile": "runner/Dockerfile"
   },

@@ -172,7 +172,10 @@ if command == "curl":
             code = state.get("http_codes", {}).get(key, "403")
         cache = state.get("cache_headers", {}).get(key, "MISS")
     header_file = Path(args[args.index("--dump-header") + 1])
-    header_file.write_text("HTTP/2 " + code + "\r\nX-Cache: " + cache + "\r\n\r\n", encoding="utf-8")
+    extra_headers = state.get("extra_headers", {}).get(key, {})
+    headers = "HTTP/2 " + code + "\r\nX-Cache: " + cache + "\r\n"
+    headers += "".join(name + ": " + value + "\r\n" for name, value in extra_headers.items())
+    header_file.write_text(headers + "\r\n", encoding="utf-8")
     done(output=code)
 
 done(2)
@@ -289,6 +292,19 @@ with tempfile.TemporaryDirectory() as directory:
         failed, calls, _ = run(state)
         assert failed.returncode != 0 and "iyi-guides.web.app/installing did not prove origin refusal" in failed.stderr, failed.stderr
         assert_both_attempted(calls)
+    for extra in ({"Age": "30"}, {"Age": "invalid"}, {"Age": "-1"},
+                  {"Via": "1.1 cache (HIT)"}, {"X-Cache-Status": "HIT"},
+                  {"X-Cache-Hits": "1"}):
+        state = initial_state()
+        state["extra_headers"] = {"iyi-guides.web.app/installing": extra}
+        failed, calls, _ = run(state)
+        assert failed.returncode != 0 and "iyi-guides.web.app/installing did not prove origin refusal" in failed.stderr, (
+            "positive or invalid cache age and hit markers must not prove closure", extra, failed.stderr)
+        assert_both_attempted(calls)
+    state = initial_state()
+    state["extra_headers"] = {"iyi-guides.web.app/installing": {"Age": "0", "Via": "1.1 cache (MISS)"}}
+    passed, _, _ = run(state)
+    assert passed.returncode == 0, ("zero age and a miss must remain acceptable", passed.stderr)
     # A warmed response stays cached, but a fresh query reaches the origin.
     # Mutating either cache-buster makes that same response fail the check.
     state = initial_state()

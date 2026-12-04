@@ -172,7 +172,32 @@ refused() {
       --header 'Cache-Control: no-cache' --get --data-urlencode "_iyi_quarantine_$nonce=1" \
       --dump-header "$headers_file" --output /dev/null --write-out '%{http_code}' "$url") || status=000
     cache_status=miss
-    if grep -Eiq '^x-cache:[[:space:]]*(.*[^[:alnum:]])?hit([^[:alnum:]]|$)' "$headers_file"; then
+    if ! awk '
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        separator = index(line, ":")
+        if (!separator) next
+        name = tolower(substr(line, 1, separator - 1))
+        value = tolower(substr(line, separator + 1))
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+        if (name == "age") {
+          if (value !~ /^[0-9]+$/) bad = 1
+          else { sub(/^0+/, "", value); if (value != "") bad = 1 }
+        } else if (name == "via" || name ~ /^x-cache/) {
+          if (value ~ /(^|[^[:alnum:]])hit([^[:alnum:]]|$)/) bad = 1
+          if (name == "x-cache-hits") {
+            count = split(value, hits, ",")
+            for (i = 1; i <= count; i++) {
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", hits[i])
+              if (hits[i] !~ /^[0-9]+$/) bad = 1
+              else { sub(/^0+/, "", hits[i]); if (hits[i] != "") bad = 1 }
+            }
+          }
+        }
+      }
+      END { exit bad }
+    ' "$headers_file"; then
       cache_status=hit
     fi
     if [[ ( "$status" == 401 || "$status" == 403 ) && "$cache_status" != hit ]]; then

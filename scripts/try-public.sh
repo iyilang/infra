@@ -45,17 +45,20 @@ service_url() {
   gcloud run services describe "$1" --project=iyi-lang --region="$region" --format='value(status.url)'
 }
 
-# A failed or malformed read cannot establish that the runner is private.
+# Require exactly the intended service-level principal and an unconditional
+# invoker binding. A failed or malformed read cannot prove runner privacy.
 runner_public() {
   local policy
   policy=$(gcloud run services get-iam-policy iyi-try-runner --project=iyi-lang --region="$region" --format=json) || return 1
-  jq -er '
+  jq -er --arg expected 'serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com' '
     if type != "object" or (has("bindings") and (.bindings | type != "array")) or
        any((.bindings // [])[]; type != "object" or (.role | type != "string") or
            (.members | type != "array") or any(.members[]; type != "string"))
     then error("invalid runner IAM policy")
-    elif any((.bindings // [])[]; any(.members[]; . == "allUsers" or . == "allAuthenticatedUsers"))
-    then "yes" else "no" end' <<<"$policy"
+    elif any((.bindings // [])[]; any(.members[]; . != $expected)) then "yes"
+    elif any((.bindings // [])[];
+      .role == "roles/run.invoker" and .condition == null and (.members | index($expected) != null))
+    then "no" else "yes" end' <<<"$policy"
 }
 
 runner_iam_check_enabled() {
@@ -98,6 +101,7 @@ open() {
   done
   runner_private || { echo 'Cannot confirm runner privacy and IAM enforcement after opening.' >&2; exit 1; }
   smoke
+  bash "$script_dir/main-tip.sh" --require "${GITHUB_SHA:-}"
   contain=false
   echo 'Try and Guides are open to anonymous callers; iyi-try-runner remains private.'
 }

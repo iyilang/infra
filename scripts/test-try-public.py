@@ -52,7 +52,7 @@ if os.environ.get("GH_INVALID_AT") == n:
 elif os.environ.get("GH_STALE_AT") == n:
     print("b" * 40)
 else:
-    print(os.environ["EXPECTED_SHA"])
+    print(state.get("main_tip", os.environ["EXPECTED_SHA"]))
 '''
 
 GCLOUD = '''#!/usr/bin/env python3
@@ -103,16 +103,20 @@ if args[:3] == ["run", "services", "get-iam-policy"] and args[3] in urls:
         print(os.environ["RUNNER_POLICY_JSON"])
         sys.exit(0)
     if service == "iyi-try-runner":
-        members = [state["runner_public"]] if state.get("runner_public") else []
+        members = ["serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"]
+        if state.get("runner_public"):
+            members.append(state["runner_public"])
     else:
         members = ["allUsers"] if service in state["public"] else []
-    members.append("serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
+        members.append("serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
     print(json.dumps({"bindings": [{"role": "roles/run.invoker", "members": members}], "etag": "stub"}))
     sys.exit(0)
 if args[:3] == ["run", "services", "add-iam-policy-binding"] and args[3] in ("iyi-try", "iyi-guides"):
     if all(flag in args for flag in ("--member=allUsers", "--role=roles/run.invoker", "--condition=None")):
         if args[3] not in state["public"]:
             state["public"].append(args[3])
+        if args[3] == "iyi-guides" and os.environ.get("DRIFT_AFTER_FINAL_GRANT") == "true":
+            state["main_tip"] = "b" * 40
         state_path.write_text(json.dumps(state), encoding="utf-8")
         if os.environ.get("KILL_GRANT_SERVICE") == args[3]:
             os.kill(os.getppid(), signal.SIGKILL)
@@ -348,6 +352,32 @@ with tempfile.TemporaryDirectory() as directory:
         result, log, state = run("open", runner_public=runner_member)
         assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
             "a public runner must refuse the open before any binding is added", log, result.stderr)
+    expected_runner = "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"
+    for principal in ("domain:example.test", "group:other@example.test", "user:other@example.test",
+                      "serviceAccount:other@example.test", "allUsers", "allAuthenticatedUsers"):
+        for conditional in (False, True):
+            extra = {"role": "roles/run.invoker", "members": [principal]}
+            if conditional:
+                extra["condition"] = {"title": "limited", "expression": "request.time < timestamp('2099-01-01T00:00:00Z')"}
+            policy = {"bindings": [{"role": "roles/run.invoker", "members": [expected_runner]}, extra]}
+            result, log, state = run("open", RUNNER_POLICY_JSON=json.dumps(policy))
+            assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
+                "an unexpected runner principal must refuse the open", principal, conditional, log, result.stderr)
+    policy = {"bindings": [{"role": "roles/run.invoker", "members": [expected_runner, "domain:example.test"]}]}
+    result, log, state = run("open", RUNNER_POLICY_JSON=json.dumps(policy))
+    assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
+        "the reviewer policy must refuse the open", log, result.stderr)
+    for policy in (
+        {"bindings": []},
+        {"bindings": [{"role": "roles/run.invoker", "members": [expected_runner],
+                        "condition": {"title": "limited", "expression": "true"}}]},
+        {"bindings": [{"role": "roles/run.invoker", "members": [expected_runner]},
+                      {"role": "roles/viewer", "members": ["user:other@example.test"]}]},
+    ):
+        result, log, state = run("open", RUNNER_POLICY_JSON=json.dumps(policy))
+        assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
+            "runner policy must contain only the expected principal with an unconditional invoker grant",
+            policy, log, result.stderr)
     result, log, state = run("open", RUNNER_POST_STATUS="200")
     assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
         "an anonymously reachable runner must refuse the open before any binding is added", log, result.stderr)
@@ -388,6 +418,17 @@ with tempfile.TemporaryDirectory() as directory:
         assert_contained(result, log, state)
         assert "add-iam-policy-binding iyi-try " in log and "add-iam-policy-binding iyi-guides " not in log, (
             "an invalid main read between grants must close the partial opening", extra, log)
+
+    result, log, state = run("open", DRIFT_AFTER_FINAL_GRANT="true")
+    assert_contained(result, log, state)
+    assert state["main_checks"] == 3 and "Public Try smoke passed" in result.stdout and \
+        "add-iam-policy-binding iyi-try " in log and "add-iam-policy-binding iyi-guides " in log, (
+            "main moving after the last grant and smoke must close both fronts", log, result.stdout, result.stderr)
+    for extra in ({"GH_FAIL_AT": "3"}, {"GH_EMPTY_AT": "3"}, {"GH_INVALID_AT": "3"}):
+        result, log, state = run("open", **extra)
+        assert_contained(result, log, state)
+        assert state["main_checks"] == 3 and "Public Try smoke passed" in result.stdout, (
+            "an unreadable main tip after smoke must close both fronts", extra, log, result.stderr)
 
     for service in ("iyi-try", "iyi-guides"):
         result, log, state = run("open", FAIL_GRANT_SERVICE=service)

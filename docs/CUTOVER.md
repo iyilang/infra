@@ -20,7 +20,7 @@ When the public gate is true, the live Hosting deploy publishes the Try root (`/
 
 ## Prepare the custom domains
 
-Custom domains are opt-in. `custom_domains_enabled` defaults to `false`. Enable it through the reviewed CI path only when the domains and ownership are ready.
+Custom domains are selected by site in `deploy/custom-domains.json`. The legacy `custom_domains_enabled` flag defaults to `false`; setting it to `true` adds every configured domain. Enable associations only through the reviewed CI path.
 
 Use the [Firebase Hosting custom domain setup](https://firebase.google.com/docs/hosting/custom-domain) for each site. Obtain the actual records and challenge from Firebase at cutover; do not invent or reuse verification values.
 

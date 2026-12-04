@@ -31,7 +31,7 @@ variable "public_base_urls" {
 }
 
 variable "custom_domains_enabled" {
-  description = "Create the custom Hosting domain associations for the namespace cutover."
+  description = "Add all custom Hosting domains to the committed per-site selection."
   type        = bool
   default     = false
 }

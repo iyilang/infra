@@ -1,0 +1,79 @@
+mock_provider "google" {}
+mock_provider "google-beta" {}
+
+variables {
+  try_accounts_ready = true
+  service_images = {
+    iyi-try-runner = "example.invalid/try-runner:test"
+  }
+}
+
+run "selected_domains_only" {
+  command = plan
+
+  variables {
+    custom_domains_enabled = false
+  }
+
+  assert {
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-guides,iyi-try"
+    error_message = "The committed selection must create only the Guides and Try domains."
+  }
+
+  assert {
+    condition = (
+      google_firebase_hosting_custom_domain.sites["iyi-guides"].custom_domain == "guides.iyi.dev" &&
+      google_firebase_hosting_custom_domain.sites["iyi-try"].custom_domain == "try.iyi.dev"
+    )
+    error_message = "Each site must keep its own custom domain."
+  }
+
+  assert {
+    condition = alltrue([
+      for domain in google_firebase_hosting_custom_domain.sites :
+      domain.deletion_policy == "PREVENT" && domain.wait_dns_verification == false
+    ])
+    error_message = "Selected domains must preserve deletion protection and defer DNS verification."
+  }
+}
+
+run "legacy_flag_adds_all" {
+  command = plan
+
+  variables {
+    custom_domains_enabled = true
+  }
+
+  assert {
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-guides,iyi-proxy,iyi-sum,iyi-try"
+    error_message = "The legacy flag must retain its all-domain behavior."
+  }
+}
+
+run "accounts_not_ready_selected_only" {
+  command = plan
+
+  variables {
+    try_accounts_ready     = false
+    custom_domains_enabled = false
+  }
+
+  assert {
+    condition     = length(google_firebase_hosting_custom_domain.sites) == 0
+    error_message = "Disabled Try accounts must defer their selected domains."
+  }
+}
+
+run "accounts_not_ready_legacy_flag" {
+  command = plan
+
+  variables {
+    try_accounts_ready     = false
+    custom_domains_enabled = true
+  }
+
+  assert {
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-proxy,iyi-sum"
+    error_message = "The legacy flag must add only sites available without Try accounts."
+  }
+}

@@ -279,6 +279,54 @@ assert not module.check(plan("google_cloud_run_v2_job", ["create"], {"name": "iy
 assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": "iyi-packs"}))
 assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": "iyi-newsletter"}))
 
+# Custom-domain plans must match the fixed site/domain pairs and preserve
+# deletion protection. Generated provider values are not authority to redirect.
+selection = json.loads(path.parent.parent.joinpath("deploy/custom-domains.json").read_text(encoding="utf-8"))
+assert set(selection) == {"sites"} and isinstance(selection["sites"], list)
+assert all(isinstance(item, str) and item in module.CUSTOM_DOMAINS for item in selection["sites"])
+assert selection["sites"] == sorted(set(selection["sites"])), "domain selection must be sorted and unique"
+
+def custom_domain_plan(site, actions=("create",)):
+    result = plan("google_firebase_hosting_custom_domain", list(actions), {
+        "project": "iyi-lang",
+        "site_id": site,
+        "custom_domain": module.CUSTOM_DOMAINS[site],
+        "deletion_policy": "PREVENT",
+        "wait_dns_verification": False,
+        "redirect_target": None,
+    }, existing=True)
+    result["resource_changes"][0]["address"] = f'google_firebase_hosting_custom_domain.sites["{site}"]'
+    return result
+
+
+for domain_site in module.CUSTOM_DOMAINS:
+    for action in ("create", "no-op", "update"):
+        assert not module.check(custom_domain_plan(domain_site, (action,))), (domain_site, action)
+
+for field, value in (
+    ("project", "another-project"), ("site_id", "iyi-packs"),
+    ("custom_domain", "other.iyi.dev"), ("deletion_policy", "ABANDON"),
+    ("deletion_policy", "DELETE"), ("wait_dns_verification", True),
+    ("redirect_target", "https://example.test"),
+):
+    candidate = custom_domain_plan("iyi-guides", ("update",))
+    candidate["resource_changes"][0]["change"]["after"][field] = value
+    assert module.check(candidate), (field, value)
+candidate = custom_domain_plan("iyi-guides")
+candidate["resource_changes"][0]["address"] = 'google_firebase_hosting_custom_domain.sites["iyi-try"]'
+assert module.check(candidate), "a custom-domain resource cannot switch site addresses"
+for field in ("project", "site_id", "custom_domain", "deletion_policy", "wait_dns_verification", "redirect_target"):
+    candidate = custom_domain_plan("iyi-guides")
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {field: True}
+    assert module.check(candidate), ("unknown domain safety field", field)
+for actions in (("forget",), ("delete",), ("delete", "create"), ("create", "delete")):
+    assert module.check(custom_domain_plan("iyi-guides", actions)), actions
+candidate = custom_domain_plan("iyi-guides")
+candidate["resource_changes"] += custom_domain_plan("iyi-try")["resource_changes"]
+summary = module.summary(candidate, [])
+assert "google_firebase_hosting_custom_domain:iyi-guides" in summary
+assert "google_firebase_hosting_custom_domain:iyi-try" in summary
+
 # Hosting site IDs must never be deleted or replaced in either order.
 for existing in (False, True):
     for site_id in ("iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter", "iyi-try", "iyi-guides"):

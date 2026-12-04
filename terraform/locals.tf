@@ -56,7 +56,7 @@ locals {
   } : {}
 
   # Try and Guides Hosting sites exist only when their accounts are ready.
-  # Flipping custom_domains_enabled also creates the proxy and sum associations.
+  # The committed selection adds individual sites; the legacy flag adds all.
   custom_domains = merge({
     iyi-proxy = "proxy.iyi.dev"
     iyi-sum   = "sum.iyi.dev"
@@ -64,4 +64,8 @@ locals {
     iyi-guides = "guides.iyi.dev"
     iyi-try    = "try.iyi.dev"
   } : {})
+  selected_custom_domains = merge(
+    { for site in jsondecode(file("${path.module}/../deploy/custom-domains.json")).sites : site => local.custom_domains[site] },
+    var.custom_domains_enabled ? local.custom_domains : {},
+  )
 }

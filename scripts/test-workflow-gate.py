@@ -62,6 +62,8 @@ def public_release_contract(body):
     return (
         "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"] and
         'TF_VAR_custom_domains_enabled' in gate and 'TF_VAR_public_base_urls' in gate and
+        'deploy/custom-domains.json' in gate and
+        "terraform -chdir=terraform test" in validate and
         expected_if in opened and expected_if in smoked and
         "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in opened and
         "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in smoked and
@@ -348,6 +350,28 @@ with tempfile.TemporaryDirectory() as directory:
                                 capture_output=True, text=True)
         require(result.returncode != 0, f"public gate accepted missing domain prerequisites: {invalid}")
     print("public gate accepts true and false, rejects malformed input and missing domain prerequisites")
+    domains = root / "deploy/custom-domains.json"
+    narrow_env = env | {"TF_VAR_custom_domains_enabled": "false"}
+    domains.write_text(json.dumps({"sites": ["iyi-guides", "iyi-try"]}), encoding="utf-8")
+    result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=narrow_env,
+                            capture_output=True, text=True)
+    require(result.returncode == 0, f"selected domains must permit a later gate flip: {result.stderr}")
+    for selection in ({"sites": ["iyi-guides"]}, {"sites": []}, {"sites": "iyi-guides"}, {}):
+        domains.write_text(json.dumps(selection), encoding="utf-8")
+        result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=narrow_env,
+                                capture_output=True, text=True)
+        require(result.returncode != 0, f"public gate accepted incomplete domain selection: {selection}")
+    domains.write_text(json.dumps({"sites": ["iyi-guides", "iyi-try"]}), encoding="utf-8")
+    result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root,
+                            env=narrow_env | {"TF_VAR_public_base_urls": "{}"}, capture_output=True, text=True)
+    require(result.returncode != 0, "domain selection must not bypass permanent base URLs")
+    print("public gate accepts the selected pair and refuses missing domains or base URLs")
+    bad_selector = gate_script.replace("deploy/custom-domains.json", "deploy/other-domains.json")
+    require(bad_selector != gate_script, "domain selector mutation must change the gate")
+    result = subprocess.run(["bash", "-e", "-c", bad_selector], cwd=root, env=narrow_env,
+                            capture_output=True, text=True)
+    require(result.returncode != 0, "a missing domain selector must refuse the public gate")
+    print("mutation refused: gate reads a different domain selection")
 
 gate_read = "public=$(jq -r '.public' deploy/try-guides.json)"
 bad_gate = apply.replace(gate_read, "public=$(jq -r '.public' deploy/other.json)", 1)

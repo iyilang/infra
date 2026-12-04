@@ -132,8 +132,9 @@ access. Its ingress is `ALL` because the front calls its `run.app` URL without
 VPC egress; an internal-only setting would reject that path. No VPC egress
 policy is configured, so the runner's per-submission syscall confinement is
 the no-egress control. Public traffic depends on the shared-identity smoke, not on a client-IP boundary.
-The temporary Hosting sites send `X-Robots-Tag: noindex, nofollow`. Custom domains are created only when
-`IYI_CUSTOM_DOMAINS_ENABLED` is `true`.
+The temporary Hosting sites send `X-Robots-Tag: noindex, nofollow`. The
+committed `deploy/custom-domains.json` selects individual custom domains;
+`IYI_CUSTOM_DOMAINS_ENABLED=true` adds every configured domain.
 The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
 
 ### Launch order and rollback
@@ -141,9 +142,9 @@ The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
 Before the gate opens, these must be true, in this order:
 
 1. `iyilang/try#11` (runner memory accounting) and `iyilang/guides#16` (English learning examples) are merged, and `deploy/images.json` pins their merged commits. This change does not move the pins.
-2. Set the repository variable `IYI_CUSTOM_DOMAINS_ENABLED` to `true`, then merge a reviewed change. Firebase creates the custom domains for `guides.iyi.dev` and `try.iyi.dev`. The same flag also creates `proxy.iyi.dev` and `sum.iyi.dev`, which the configuration already lists, so finish those two first or accept that they wait for DNS.
+2. Merge the reviewed custom-domain selection. `deploy/custom-domains.json` selects `guides.iyi.dev` and `try.iyi.dev`; leave `IYI_CUSTOM_DOMAINS_ENABLED` unset so it does not also select `proxy.iyi.dev` and `sum.iyi.dev`.
 3. Read the records Firebase requires for each domain, from the Firebase console (Hosting, Custom domains) or from `terraform output -json custom_domain_dns_updates` with read access to the Terraform state. Add those records at the DNS host for `iyi.dev` and keep every existing record, including mail records. Add to an existing TXT set rather than replacing it. The record types and values come from Firebase, never from this repository.
-4. Wait until Firebase reports ownership active and an issued certificate for both domains.
+4. Wait until Firebase reports ownership active and an issued certificate for both domains. Firebase can remove a domain whose ownership is not verified within 30 days.
 5. Set the repository variable `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}`. The next main push applies it, so canonical and discovery links use the custom domains before the gate opens.
 6. Merge a reviewed change that sets `"public": true` in `deploy/try-guides.json`. That merge runs the main apply, which opens Try and Guides only after its checks pass.
 
@@ -184,7 +185,7 @@ Verify `/health` and a dynamic path (`/openapi.json` for Try, `/installing` for 
 
 Closing IAM leaves the existing Hosting release in place, including the Try root redirect. Previously cached public pages may remain available after closure. Guides HTML advertises `max-age=300, s-maxage=600`; immutable assets can remain cached longer. That residual is accepted because the content is public by design.
 
-Keep the custom-domain associations and DNS records in place during rollback. Setting `IYI_CUSTOM_DOMAINS_ENABLED` to `false` proposes deletion, which the deletion policy and plan gate refuse.
+Keep the custom-domain associations and DNS records in place during rollback. Removing a selected site or setting `IYI_CUSTOM_DOMAINS_ENABLED` to `false` after creating additional domains proposes deletion, which the deletion policy and plan gate refuse.
 
 ## Security and license
 

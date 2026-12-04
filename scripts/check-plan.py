@@ -24,6 +24,13 @@ SERVICES = {
     "sqladmin.googleapis.com",
 }
 
+CUSTOM_DOMAINS = {
+    "iyi-guides": "guides.iyi.dev",
+    "iyi-proxy": "proxy.iyi.dev",
+    "iyi-sum": "sum.iyi.dev",
+    "iyi-try": "try.iyi.dev",
+}
+
 
 def _has_managed_resources(module):
     if not isinstance(module, dict):
@@ -218,6 +225,19 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         if kind == "google_firebase_hosting_site":
             if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter", "iyi-try", "iyi-guides"}:
                 errors.append("unexpected Hosting site")
+        if kind == "google_firebase_hosting_custom_domain":
+            site = after.get("site_id")
+            unknown = change.get("after_unknown", {})
+            if (not isinstance(site, str) or site not in CUSTOM_DOMAINS or
+                    after.get("custom_domain") != CUSTOM_DOMAINS.get(site) or
+                    resource.get("address") != f'google_firebase_hosting_custom_domain.sites["{site}"]' or
+                    after.get("project") != "iyi-lang" or after.get("deletion_policy") != "PREVENT" or
+                    after.get("wait_dns_verification") is not False or after.get("redirect_target") is not None or
+                    not isinstance(unknown, dict) or any(
+                        unknown.get(field, False) is not False for field in
+                        ("site_id", "custom_domain", "project", "deletion_policy", "wait_dns_verification", "redirect_target")
+                    )):
+                errors.append("unexpected Hosting custom domain")
         if kind == "google_project_service":
             if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:
                 errors.append("API or project outside the intended scope")
@@ -323,7 +343,7 @@ def summary(plan, errors):
                 continue
             after = resource["change"].get("after")
             after = after if isinstance(after, dict) else {}
-            name = after.get("site_id" if kind == "google_firebase_hosting_site" else "name")
+            name = after.get("site_id" if kind in {"google_firebase_hosting_site", "google_firebase_hosting_custom_domain"} else "name")
             if isinstance(name, str) and re.fullmatch(r"iyi-[a-z0-9-]{1,58}", name):
                 detail = image_change_kind(kind, resource["change"]) if action == "update" else None
                 labels.append(f"{kind}:{name}" + (f" ({detail})" if detail else ""))

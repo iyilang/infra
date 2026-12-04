@@ -57,15 +57,22 @@ locals {
 
   # Try and Guides Hosting sites exist only when their accounts are ready.
   # The committed selection adds individual sites; the legacy flag adds all.
-  custom_domains = merge({
-    iyi-proxy = "proxy.iyi.dev"
-    iyi-sum   = "sum.iyi.dev"
-    }, var.try_accounts_ready ? {
+  custom_domains = {
+    iyi-proxy  = "proxy.iyi.dev"
+    iyi-sum    = "sum.iyi.dev"
     iyi-guides = "guides.iyi.dev"
     iyi-try    = "try.iyi.dev"
-  } : {})
+  }
+  available_custom_domains = {
+    for site, domain in local.custom_domains : site => domain
+    if var.try_accounts_ready || !contains(["iyi-guides", "iyi-try"], site)
+  }
   selected_custom_domains = merge(
-    { for site in jsondecode(file("${path.module}/../deploy/custom-domains.json")).sites : site => local.custom_domains[site] },
-    var.custom_domains_enabled ? local.custom_domains : {},
+    {
+      for site in jsondecode(file("${path.module}/../deploy/custom-domains.json")).sites :
+      site => local.custom_domains[site]
+      if var.try_accounts_ready || !contains(["iyi-guides", "iyi-try"], site)
+    },
+    var.custom_domains_enabled ? local.available_custom_domains : {},
   )
 }

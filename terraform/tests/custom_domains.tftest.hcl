@@ -49,3 +49,31 @@ run "legacy_flag_adds_all" {
     error_message = "The legacy flag must retain its all-domain behavior."
   }
 }
+
+run "accounts_not_ready_selected_only" {
+  command = plan
+
+  variables {
+    try_accounts_ready     = false
+    custom_domains_enabled = false
+  }
+
+  assert {
+    condition     = length(google_firebase_hosting_custom_domain.sites) == 0
+    error_message = "Disabled Try accounts must defer their selected domains."
+  }
+}
+
+run "accounts_not_ready_legacy_flag" {
+  command = plan
+
+  variables {
+    try_accounts_ready     = false
+    custom_domains_enabled = true
+  }
+
+  assert {
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-proxy,iyi-sum"
+    error_message = "The legacy flag must add only sites available without Try accounts."
+  }
+}

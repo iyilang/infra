@@ -134,7 +134,8 @@ policy is configured, so the runner's per-submission syscall confinement is
 the no-egress control. Public traffic depends on the shared-identity smoke, not on a client-IP boundary.
 The temporary Hosting sites send `X-Robots-Tag: noindex, nofollow`. The
 committed `deploy/custom-domains.json` selects individual custom domains;
-`IYI_CUSTOM_DOMAINS_ENABLED=true` adds every configured domain.
+`IYI_CUSTOM_DOMAINS_ENABLED=true` adds every configured domain whose site exists.
+Try and Guides domains remain deferred until their accounts are ready.
 The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
 
 ### Launch order and rollback

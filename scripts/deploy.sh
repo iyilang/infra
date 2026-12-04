@@ -66,3 +66,25 @@ for entry in "iyi-probe-public iyi-probe probe/firebase.json" \
     deploy_site "$site" "$config"
   fi
 done
+
+# Live Try and Guides configurations ship only with the committed public gate.
+# Their private previews were proven earlier in this run. Anonymous access opens
+# later, in scripts/try-public.sh, after the smoke checks.
+case "${IYI_TRY_PUBLIC:-false}" in
+  true)
+    if ! jq -e '(.["iyi-try"] | strings | test("[^[:space:]]")) and (.["iyi-guides"] | strings | test("[^[:space:]]"))' <<<"$images" >/dev/null; then
+      echo 'Public Try and Guides require both service images.' >&2
+      exit 1
+    fi
+    for service in iyi-guides iyi-try; do
+      gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >/dev/null
+    done
+    deploy_site iyi-guides hosting/guides.firebase.json
+    deploy_site iyi-try hosting/try-public.firebase.json
+    ;;
+  false) ;;
+  *)
+    echo 'IYI_TRY_PUBLIC must be true or false.' >&2
+    exit 1
+    ;;
+esac

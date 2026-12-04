@@ -67,21 +67,22 @@ The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
 
 ## Try and guides readiness
 
-As of 2026-12-02, Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`; deployment and public access remain gated.
+As of 2026-12-03, Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. Public access is gated by `deploy/try-guides.json`, whose `public` value is `false` on this branch, so merging this change leaves Try and Guides closed to anonymous callers.
+
+The public launch uses Firebase Hosting and the direct `run.app` URLs of `iyi-try` and `iyi-guides`. Once the gate opens, those URLs are public by design. All callers share one identity, so every request reports `{"ip":"unknown","source":"shared"}`. The global daily budget (`IYI_TRY_DAILY_RUNNER_SECONDS`, default 36,000) bounds the runner time that all callers share. No load balancer, per-IP limiter, or Cloud Armor is part of this launch. `iyi-try-runner` stays invokable only by the Try runtime account.
 
 `try_accounts_ready` defaults to false. The Try and Guides runtime-account
 lookups, Cloud Run services, Hosting sites, deploys, smoke checks, and retention
 changes remain disabled until the three accounts exist. After the bootstrap
 preflight and `--apply`, set the repository variable
 `IYI_TRY_ACCOUNTS_READY` to `true` and merge a reviewed infra change. Changing
-the variable alone does not trigger CI. Each main-branch deployment first closes
-existing Try and Guides services to anonymous callers and applies new images
-with invoker IAM enforced. CI then tests authenticated Hosting previews,
-including the runner, hello, and the shared identity on normal and forged-header
-requests. A passing proof does not enable anonymous invocation or deploy live
-Try or Guides Hosting. Before public launch, a load-balancer boundary must be
-built and proven to overwrite the client identity, deny direct `run.app`
-bypass, and prevent equivalent spoofing through internal ingress.
+the variable alone does not trigger CI.
+
+Each main-branch deployment first closes Try and Guides to anonymous callers. The closure removes the `allUsers` and `allAuthenticatedUsers` invoker bindings from both services, enforces invoker IAM, and checks that anonymous requests to both `run.app` health endpoints and both temporary Hosting health endpoints are refused. The apply job then applies the images and runs the authenticated previews. The deploy step publishes the live Try and Guides Hosting configurations only while the public gate is `true`.
+
+Anonymous access first becomes possible at the step `Open Try and Guides to anonymous callers`. That step runs after the smoke checks and the newsletter credential step, and before containment. It adds `allUsers` with `roles/run.invoker` to `iyi-try`, then to `iyi-guides`, and it refuses to open if `iyi-try-runner` already has a public member. The next step, `Smoke anonymous Try and Guides`, checks what anonymous callers see. The runner refuses them. Both fronts answer their health endpoints, Guides serves with noindex, and the Try root redirects to `https://guides.iyi.dev/`. The identity check reports the shared identity for normal requests through Hosting and for forged address headers sent through Hosting and directly to the front. That smoke starts no runner work, so it spends no daily budget. The containment step, the last step in the job, closes both services again after any failure or cancellation.
+
+A run lost between the open step and containment leaves both services open until an operator closes them with the rollback commands below. Every main-branch run also closes Try and Guides from the closure until the open step. That window is the price of proving each deployment before anonymous callers reach it, and its length is not yet measured.
 
 The deployer receives invoker access to the two private services for this
 proof. Run 47009769314 verified that Hosting forwards the proof identity to a
@@ -133,10 +134,46 @@ The runner requires Cloud Run invoker IAM and grants the front runtime account
 access. Its ingress is `ALL` because the front calls its `run.app` URL without
 VPC egress; an internal-only setting would reject that path. No VPC egress
 policy is configured, so the runner's per-submission syscall confinement is
-the no-egress control. The deployed probe and the Hosting client-IP boundary
-must pass review before public traffic. The temporary Hosting sites send
-`X-Robots-Tag: noindex, nofollow`; no links or custom domains are created here.
+the no-egress control. Public traffic depends on the shared-identity smoke, not on a client-IP boundary.
+The temporary Hosting sites send `X-Robots-Tag: noindex, nofollow`. Custom domains are created only when
+`IYI_CUSTOM_DOMAINS_ENABLED` is `true`.
 The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
+
+### Launch order and rollback
+
+Before the gate opens, these must be true, in this order:
+
+1. `iyilang/try#11` (runner memory accounting) and `iyilang/guides#16` (English learning examples) are merged, and `deploy/images.json` pins their merged commits. This change does not move the pins.
+2. Set the repository variable `IYI_CUSTOM_DOMAINS_ENABLED` to `true`, then merge a reviewed change. Firebase creates the custom domains for `guides.iyi.dev` and `try.iyi.dev`. The same flag also creates `proxy.iyi.dev` and `sum.iyi.dev`, which the configuration already lists, so finish those two first or accept that they wait for DNS.
+3. Read the records Firebase requires for each domain, from the Firebase console (Hosting, Custom domains) or from `terraform output -json custom_domain_dns_updates` with read access to the Terraform state. Add those records at the DNS host for `iyi.dev` and keep every existing record, including mail records. Add to an existing TXT set rather than replacing it. The record types and values come from Firebase, never from this repository.
+4. Wait until Firebase reports ownership active and an issued certificate for both domains.
+5. Set the repository variable `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}`. The next main push applies it, so canonical and discovery links use the custom domains before the gate opens.
+6. Merge a reviewed change that sets `"public": true` in `deploy/try-guides.json`. That merge runs the main apply, which opens Try and Guides only after its checks pass.
+
+### Rollback
+
+Closing comes first, and CI can do it. Set `"public": false` in `deploy/try-guides.json` in a reviewed change and merge it. The main apply closes both services before it deploys anything, and it verifies the refusal.
+
+If CI cannot run, a person with deployer access closes both services with these commands. They change only IAM and the invoker check. A remove command for a binding that is already absent may report an error, so read its output before assuming a failure.
+
+```sh
+for service in iyi-try iyi-guides; do
+  for member in allUsers allAuthenticatedUsers; do
+    gcloud run services remove-iam-policy-binding "$service" --project=iyi-lang --region=us-central1 \
+      --member="$member" --role=roles/run.invoker --quiet
+  done
+  gcloud run services update "$service" --project=iyi-lang --region=us-central1 --invoker-iam-check --quiet
+done
+curl -sS -o /dev/null -w '%{http_code}\n' "$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')/health"
+curl -sS -o /dev/null -w '%{http_code}\n' "$(gcloud run services describe iyi-guides --project=iyi-lang --region=us-central1 --format='value(status.url)')/health"
+curl -sS -o /dev/null -w '%{http_code}\n' https://iyi-guides.web.app/health
+```
+
+Each verification request must return 401 or 403, or 404 when no live release exists. Ingress needs no change: both fronts already accept all traffic by design, and the runner keeps its IAM requirement.
+
+DNS is the effective rollback for the custom domains. Remove the records added for `guides.iyi.dev` and `try.iyi.dev`, then remove those domains in the Firebase console. Do not set `IYI_CUSTOM_DOMAINS_ENABLED` to `false` to undo them: Terraform would plan to destroy the associations, and their `PREVENT` deletion policy and the plan gate refuse that. Removing a domain from Terraform state is outside this rail.
+
+The Try root redirect stays in the last live release of `iyi-try` until a later release replaces it. The redirect answers without calling the runner, so keeping it while the gate is closed exposes nothing. Visitors it sends to Guides are refused there until the gate opens. To remove the redirect, roll back the `iyi-try` Hosting release in the Firebase console (Hosting, `iyi-try`, Release history).
 
 ## Security and license
 

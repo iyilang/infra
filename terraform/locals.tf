@@ -55,8 +55,13 @@ locals {
     }
   } : {}
 
-  custom_domains = {
+  # Try and Guides Hosting sites exist only when their accounts are ready.
+  # Flipping custom_domains_enabled also creates the proxy and sum associations.
+  custom_domains = merge({
     iyi-proxy = "proxy.iyi.dev"
     iyi-sum   = "sum.iyi.dev"
-  }
+    }, var.try_accounts_ready ? {
+    iyi-guides = "guides.iyi.dev"
+    iyi-try    = "try.iyi.dev"
+  } : {})
 }

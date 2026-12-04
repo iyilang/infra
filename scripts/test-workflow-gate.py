@@ -261,12 +261,20 @@ proof_order = (
 proof_positions = [apply.find(phrase) for phrase in proof_order]
 require(all(position >= 0 for position in proof_positions) and proof_positions == sorted(proof_positions),
         "Try must be quarantined, privately deployed and proven before other Hosting deploys")
-require("try_public_access" not in apply and "try-release.sh" not in apply and "outputs.public" not in apply,
-        "main apply must not contain an automatic public release path")
+require("deploy/try-guides.json" in workflow and "id: public_gate" in apply and
+        "steps.public_gate.outputs.public == 'true'" in apply,
+        "the public release must be gated by the committed public flag")
+open_step = apply.find("bash scripts/try-public.sh open")
+smoke_step = apply.find("bash scripts/try-public.sh smoke")
+newsletter_step = apply.find("python3 scripts/provision-newsletter-db.py\n")
+containment_step = apply.find("      - name: Close Try after failed or cancelled release")
+require(0 < newsletter_step < open_step < smoke_step < containment_step,
+        "anonymous access must open only after every other apply step and before containment")
 require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
         "private preview proof must use scoped service identities")
-require("hosting/try.firebase.json" not in deploy and "hosting/guides.firebase.json" not in deploy,
-        "the live Hosting deployment must exclude private Try and Guides")
+require("hosting/try-public.firebase.json" in deploy and "hosting/guides.firebase.json" in deploy and
+        "hosting/try.firebase.json" not in deploy and "IYI_TRY_PUBLIC" in deploy,
+        "live Try and Guides Hosting must ship only behind the public gate, with Try's root redirect")
 recovery_preflight = apply.find('python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"')
 require(apply.find('python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json"') < recovery_preflight <
         apply.find("terraform -chdir=terraform apply"),

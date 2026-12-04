@@ -41,6 +41,7 @@ jobs:
           python3 scripts/test-try-readiness.py
           python3 scripts/test-try-private-proof.py
           python3 scripts/test-try-quarantine.py
+          python3 scripts/test-try-public.py
           python3 scripts/test-try-preview.py
           python3 scripts/test-try-smoke.py
           python3 scripts/test-try-probes.py
@@ -48,7 +49,7 @@ jobs:
           python3 scripts/test-runner-recovery-bootstrap.py
           python3 scripts/test-terraform-state.py
           python3 scripts/test-newsletter-credential.py
-          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh
+          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/try-public.sh scripts/try-quarantine.sh
 
   build:
     runs-on: ubuntu-latest
@@ -362,7 +363,20 @@ jobs:
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
       - name: Check newsletter credential before activation
         run: python3 scripts/provision-newsletter-db.py --preflight
-      - name: Quarantine existing Try services
+      - name: Read the Try and Guides public gate
+        id: public_gate
+        run: |
+          jq -e 'keys == ["public"] and (.public | type == "boolean")' deploy/try-guides.json >/dev/null || {
+            echo '::error::deploy/try-guides.json must contain only a boolean public flag.'
+            exit 1
+          }
+          public=$(jq -r '.public' deploy/try-guides.json)
+          if [[ "$public" == true && "$TF_VAR_try_accounts_ready" != true ]]; then
+            echo '::error::The public gate is set, but Try accounts are not ready.'
+            exit 1
+          fi
+          printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
+      - name: Close Try and Guides to anonymous callers before deploy
         run: bash scripts/try-quarantine.sh
       - name: Create and check plan
         run: |
@@ -433,6 +447,8 @@ jobs:
           IYI_GUIDES_PROOF_TOKEN: ${{ steps.guides_proof_auth.outputs.id_token }}
         run: bash scripts/try-private-proof.sh
       - name: Deploy Hosting
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
         run: bash scripts/deploy.sh
       - name: Run configured ingestion jobs
         run: |
@@ -452,6 +468,16 @@ jobs:
         run: bash scripts/set-hosting-retention.sh
       - name: Provision newsletter database credential
         run: python3 scripts/provision-newsletter-db.py
+      - name: Open Try and Guides to anonymous callers
+        if: ${{ steps.public_gate.outputs.public == 'true' }}
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: bash scripts/try-public.sh open
+      - name: Smoke anonymous Try and Guides
+        if: ${{ steps.public_gate.outputs.public == 'true' }}
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: bash scripts/try-public.sh smoke
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}
         with:

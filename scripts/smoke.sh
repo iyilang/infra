@@ -82,6 +82,19 @@ guides_curl() {
     curl "$@"
   fi
 }
+cache_policy_has() {
+  local file=$1 policy token
+  shift
+  policy=$(awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ { value = ""; count = 0; next }
+    tolower($1) == "cache-control:" { sub(/^[^:]*:[[:space:]]*/, ""); value = tolower($0); count++ }
+    END { if (count != 1) exit 1; print value }
+  ' "$file" | tr -d '[:space:]') || return 1
+  for token in "$@"; do
+    [[ ",$policy," == *",$token,"* ]] || return 1
+  done
+  [[ ",$policy," != *",private,"* && ",$policy," != *",no-cache,"* && ",$policy," != *",no-store,"* ]]
+}
 images=${TF_VAR_service_images:?TF_VAR_service_images is required}
 if [[ "${IYI_TRY_PROOF_MODE:-false}" == true ]]; then
   images=$(jq -c 'with_entries(select(.key == "iyi-try" or .key == "iyi-guides"))' <<<"$images")
@@ -239,6 +252,14 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     [[ "$health" == ok ]] || { echo 'Guides health did not return ok.' >&2; exit 1; }
     guides_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/installing" -o "$tmp/installing"
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Guides noindex header missing.' >&2; exit 1; }
+    cache_policy_has "$tmp/headers" public max-age=300 s-maxage=600 ||
+      { echo 'Guides HTML cache policy differs from the public cache contract.' >&2; exit 1; }
+    asset=$(python3 -c 'import re,sys; m=re.search(r"/assets/site\.[0-9a-f]+\.css", open(sys.argv[1], encoding="utf-8").read()); print(m.group(0) if m else "")' "$tmp/installing")
+    [[ -n "$asset" ]] || { echo 'Guides HTML has no versioned site CSS.' >&2; exit 1; }
+    guides_curl --fail --silent --show-error --dump-header "$tmp/asset-headers" "$base$asset" -o "$tmp/asset"
+    cache_policy_has "$tmp/asset-headers" public max-age=31536000 immutable ||
+      { echo 'Guides asset cache policy differs from the immutable cache contract.' >&2; exit 1; }
+    echo 'Guides HTML and asset cache policies match the public cache contract.'
     guides_curl --fail --silent --show-error -H 'Accept: text/markdown' "$base/installing" >"$tmp/negotiated"
     guides_curl --fail --silent --show-error "$base/installing.md" >"$tmp/twin"
     cmp -s "$tmp/negotiated" "$tmp/twin" || { echo 'Guides Markdown negotiation differs from its twin.' >&2; exit 1; }

@@ -67,21 +67,22 @@ The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
 
 ## Try and guides readiness
 
-As of 2026-12-02, Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`; deployment and public access remain gated.
+As of 2026-12-03, Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. Public access is gated by `deploy/try-guides.json`, whose `public` value is `false` on this branch, so merging this change leaves Try and Guides closed to anonymous callers.
+
+The public launch uses Firebase Hosting and the direct `run.app` URLs of `iyi-try` and `iyi-guides`. Once the gate opens, those URLs are public by design. All callers share one identity, so every request reports `{"ip":"unknown","source":"shared"}`. The global daily budget (`IYI_TRY_DAILY_RUNNER_SECONDS`, default 36,000) bounds the runner time that all callers share. No load balancer, per-IP limiter, or Cloud Armor is part of this launch. `iyi-try-runner` stays invokable only by the Try runtime account.
 
 `try_accounts_ready` defaults to false. The Try and Guides runtime-account
 lookups, Cloud Run services, Hosting sites, deploys, smoke checks, and retention
 changes remain disabled until the three accounts exist. After the bootstrap
 preflight and `--apply`, set the repository variable
 `IYI_TRY_ACCOUNTS_READY` to `true` and merge a reviewed infra change. Changing
-the variable alone does not trigger CI. Each main-branch deployment first closes
-existing Try and Guides services to anonymous callers and applies new images
-with invoker IAM enforced. CI then tests authenticated Hosting previews,
-including the runner, hello, and the shared identity on normal and forged-header
-requests. A passing proof does not enable anonymous invocation or deploy live
-Try or Guides Hosting. Before public launch, a load-balancer boundary must be
-built and proven to overwrite the client identity, deny direct `run.app`
-bypass, and prevent equivalent spoofing through internal ingress.
+the variable alone does not trigger CI.
+
+Before Terraform apply, an admitted main run removes public IAM members from both fronts and verifies that uncached requests to their origins are refused. After the private previews pass, the deploy step publishes live Try and Guides Hosting only when the public gate is `true`. The Try root redirect is public as soon as that Hosting release is published; dynamic origin requests remain behind invoker IAM until the grants below.
+
+The `Open Try and Guides to anonymous callers` step runs after deployed smoke and the newsletter credential step. It grants `allUsers` invoker access to `iyi-try`, then `iyi-guides`, after checking the current main revision and the runner's private IAM. The runner's service-level policy must contain the Try service account as its only principal. Anonymous access to each direct `run.app` URL begins when its grant takes effect. The open script checks the public paths, shared identity, and current main revision before it returns; the following smoke step checks the public paths again. Neither proof starts a run.
+
+Failed and normally cancelled main runs attempt closure both in the apply job and in a separate recovery job, including when validation or the image build fails. Apply and recovery share a serialized queue. Both refuse stale main revisions. The next admitted main run closes before applying. If a force-cancel stops every job, GitHub is unavailable, or authentication fails, a grant can remain until the next successful main run or an operator closes it. This is an unproven-revision window on the two public-by-design fronts, not a new exposure class. Independent rollback outside GitHub is out of scope for this launch.
 
 The deployer receives invoker access to the two private services for this
 proof. Run 47009769314 verified that Hosting forwards the proof identity to a
@@ -113,30 +114,77 @@ expected to disappear when the old service is deleted; verify it on the new
 service. Revoking an already absent binding is a no-op. The unbound custom role
 remains in the project.
 
-The final apply step attempts to close and verify both services after a failed
-or cancelled run. GitHub cannot guarantee that step after force cancellation,
-runner loss, or an authentication failure. In those cases an authorized
-incident operator must independently use the Cloud Run console to enable
-invoker IAM and restrict ingress to internal for both `iyi-try` and
-`iyi-guides` in `us-central1`. Verify that anonymous requests to both run.app
-health endpoints and both Hosting health endpoints are refused. If either
-remains reachable, contain the public route separately and investigate effective
-IAM and Hosting access. Do not flip `try_accounts_ready` false as containment:
-that asks Terraform to delete the protected Hosting sites.
+The recovery job uses a separate runner, but it still depends on GitHub Actions,
+the current main-ref read, and cloud authentication. If it cannot run or close
+both fronts, use the incident commands below. Do not set
+`try_accounts_ready` false as containment: that asks Terraform to delete the
+protected Hosting sites.
 
 `IYI_TRY_DAILY_RUNNER_SECONDS` sets the front's daily budget; its default is
-36,000 seconds. The front runs one instance and the runner runs at most one
-instance with concurrency one. The budget is in memory and resets on a front
-restart, so it is not a persistent spending limit.
+36,000 seconds. The front and runner each have a configured maximum of one
+instance, and runner concurrency is one. [Cloud Run can temporarily exceed the
+configured instance maximum](https://cloud.google.com/run/docs/configuring/max-instances-limits#handle-traffic-spikes)
+during traffic spikes or deployments. The in-memory budget resets on a front
+restart and does not impose a persistent spending cap.
 
 The runner requires Cloud Run invoker IAM and grants the front runtime account
 access. Its ingress is `ALL` because the front calls its `run.app` URL without
 VPC egress; an internal-only setting would reject that path. No VPC egress
 policy is configured, so the runner's per-submission syscall confinement is
-the no-egress control. The deployed probe and the Hosting client-IP boundary
-must pass review before public traffic. The temporary Hosting sites send
-`X-Robots-Tag: noindex, nofollow`; no links or custom domains are created here.
+the no-egress control. Public traffic depends on the shared-identity smoke, not on a client-IP boundary.
+The temporary Hosting sites send `X-Robots-Tag: noindex, nofollow`. Custom domains are created only when
+`IYI_CUSTOM_DOMAINS_ENABLED` is `true`.
 The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
+
+### Launch order and rollback
+
+Before the gate opens, these must be true, in this order:
+
+1. `iyilang/try#11` (runner memory accounting) and `iyilang/guides#16` (English learning examples) are merged, and `deploy/images.json` pins their merged commits. This change does not move the pins.
+2. Set the repository variable `IYI_CUSTOM_DOMAINS_ENABLED` to `true`, then merge a reviewed change. Firebase creates the custom domains for `guides.iyi.dev` and `try.iyi.dev`. The same flag also creates `proxy.iyi.dev` and `sum.iyi.dev`, which the configuration already lists, so finish those two first or accept that they wait for DNS.
+3. Read the records Firebase requires for each domain, from the Firebase console (Hosting, Custom domains) or from `terraform output -json custom_domain_dns_updates` with read access to the Terraform state. Add those records at the DNS host for `iyi.dev` and keep every existing record, including mail records. Add to an existing TXT set rather than replacing it. The record types and values come from Firebase, never from this repository.
+4. Wait until Firebase reports ownership active and an issued certificate for both domains.
+5. Set the repository variable `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}`. The next main push applies it, so canonical and discovery links use the custom domains before the gate opens.
+6. Merge a reviewed change that sets `"public": true` in `deploy/try-guides.json`. That merge runs the main apply, which opens Try and Guides only after its checks pass.
+
+### Rollback
+
+Set `"public": false` in `deploy/try-guides.json` in a reviewed change and merge it. The main apply closes both fronts before applying. If validation, build, or apply fails, the independent recovery job attempts the same closure on a fresh runner.
+
+If CI cannot close the release, an authorized incident operator can run the following in Cloud Shell. It removes every service-level public IAM member and enables invoker checks on both fronts.
+
+```sh
+set -uo pipefail
+failed=0
+for service in iyi-try iyi-guides; do
+  if policy=$(gcloud run services get-iam-policy "$service" --project=iyi-lang --region=us-central1 --format=json) &&
+     bindings=$(jq -r '.bindings[]? | .role as $role | (.members // [])[] |
+       select(. == "allUsers" or . == "allAuthenticatedUsers") | [$role, .] | @tsv' <<<"$policy"); then
+    if [[ -n "$bindings" ]]; then
+      while IFS=$'\t' read -r role member; do
+        gcloud run services remove-iam-policy-binding "$service" --project=iyi-lang --region=us-central1 \
+          --member="$member" --role="$role" --all --quiet || echo "Removal failed; checking $service again." >&2
+      done <<<"$bindings"
+    fi
+  else
+    echo "Could not read public IAM members on $service." >&2
+    failed=1
+  fi
+  gcloud run services update "$service" --project=iyi-lang --region=us-central1 --invoker-iam-check --quiet || failed=1
+  if ! policy=$(gcloud run services get-iam-policy "$service" --project=iyi-lang --region=us-central1 --format=json) ||
+     ! jq -e 'type == "object" and all(.bindings[]?; all((.members // [])[]; . != "allUsers" and . != "allAuthenticatedUsers"))' <<<"$policy" >/dev/null; then
+    echo "Public IAM removal is not verified on $service." >&2
+    failed=1
+  fi
+done
+if (( failed )); then echo "Closure is not verified; investigate both services and sites." >&2; exit 1; fi
+```
+
+Verify `/health` and a dynamic path (`/openapi.json` for Try, `/installing` for Guides) through both direct `run.app` and existing Hosting hostnames. Use a unique query string and `Cache-Control: no-cache` on each request. Each response must be 401 or 403, with no positive `Age` or hit marker in `Via` or `X-Cache` headers; a 404, DNS failure, or failed request does not prove origin closure. Check associated custom domains too. If a site has no live Hosting release, verify its absence through the Hosting API rather than treating a 404 as origin proof.
+
+Closing IAM leaves the existing Hosting release in place, including the Try root redirect. Previously cached public pages may remain available after closure. Guides HTML advertises `max-age=300, s-maxage=600`; immutable assets can remain cached longer. That residual is accepted because the content is public by design.
+
+Keep the custom-domain associations and DNS records in place during rollback. Setting `IYI_CUSTOM_DOMAINS_ENABLED` to `false` proposes deletion, which the deletion policy and plan gate refuse.
 
 ## Security and license
 

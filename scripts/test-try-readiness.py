@@ -52,7 +52,7 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
         calls.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", str(ROOT / "scripts" / script)], cwd=ROOT,
-            env=env | {"TF_VAR_try_accounts_ready": ready, "TF_VAR_try_public_access": public,
+            env=env | {"TF_VAR_try_accounts_ready": ready, "IYI_TRY_PUBLIC": public,
                        "IYI_TRY_PROOF_MODE": str(proof).lower(),
                        "IYI_TRY_PROOF_URL": "https://iyi-try--preview.web.app",
                        "IYI_GUIDES_PROOF_URL": "https://iyi-guides--preview.web.app",
@@ -75,13 +75,17 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
     assert "gcloud run services describe iyi-try" not in log and " deploy --only hosting " not in log, (
         "ready accounts must not publish Try/Guides before the public gate", log)
 
-
     result, log = run("deploy.sh", "true", public="true")
     assert result.returncode == 0, result.stderr
-    assert "gcloud run services describe iyi-try " not in log
-    assert "gcloud run services describe iyi-guides " not in log
-    assert "hosting/try.firebase.json" not in log and "hosting/guides.firebase.json" not in log, (
-        "public environment flags must not publish the private sites", log)
+    assert "gcloud run services describe iyi-try " in log and "gcloud run services describe iyi-guides " in log, (
+        "the public gate must check both Cloud Run services before publishing", log)
+    assert "--config hosting/guides.firebase.json" in log and "--config hosting/try-public.firebase.json" in log, (
+        "the public gate must publish the live Guides and the redirecting Try configurations", log)
+    assert "--config hosting/try.firebase.json" not in log, (
+        "the preview configuration for Try must never become the live configuration", log)
+    result, log = run("deploy.sh", "true", public="maybe")
+    assert result.returncode != 0 and " deploy --only hosting " not in log, (
+        "a gate that is neither true nor false must refuse to publish", log)
     result, log = run("smoke.sh", "true", fail_curl=True)
     assert result.returncode == 0 and "curl " not in log, "non-proof smoke must not call private Try or Guides"
     result, log = run("smoke.sh", "true", fail_curl=True, proof=True)
@@ -90,4 +94,4 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
     assert result.returncode == 0 and "/sites/iyi-try/" in log and "/sites/iyi-guides/" in log, (
         "enabled Try/Guides must set retention", log)
 
-print("Try/Guides deployment, smoke, and retention follow the readiness switch.")
+print("Try/Guides deployment, smoke, and retention follow the readiness switch and the public gate.")

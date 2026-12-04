@@ -41,6 +41,7 @@ jobs:
           python3 scripts/test-try-readiness.py
           python3 scripts/test-try-private-proof.py
           python3 scripts/test-try-quarantine.py
+          python3 scripts/test-try-public.py
           python3 scripts/test-try-preview.py
           python3 scripts/test-try-smoke.py
           python3 scripts/test-try-probes.py
@@ -48,7 +49,7 @@ jobs:
           python3 scripts/test-runner-recovery-bootstrap.py
           python3 scripts/test-terraform-state.py
           python3 scripts/test-newsletter-credential.py
-          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh
+          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/try-public.sh scripts/try-quarantine.sh
 
   build:
     runs-on: ubuntu-latest
@@ -220,12 +221,14 @@ jobs:
     if: ${{ github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: [validate, build]
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     permissions:
       contents: read
       id-token: write
     concurrency:
       group: iyi-terraform-apply
       cancel-in-progress: false
+      queue: max
     env:
       IYI_WIF_PROVIDER: ${{ vars.IYI_WIF_PROVIDER }}
       IYI_PROJECT_ID: ${{ vars.IYI_PROJECT_ID }}
@@ -249,6 +252,11 @@ jobs:
           [[ "$IYI_DEPLOYER_SERVICE_ACCOUNT" == iyi-deployer@iyi-lang.iam.gserviceaccount.com ]] || { echo '::error::IYI_DEPLOYER_SERVICE_ACCOUNT must name the bootstrap deployer.'; exit 1; }
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Invalid push revision.'; exit 1; }
           [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || { echo '::error::Invalid GitHub run identity.'; exit 1; }
+      - name: Admit only the current main revision
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/main-tip.sh --require "$GITHUB_SHA"
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -362,8 +370,34 @@ jobs:
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
       - name: Check newsletter credential before activation
         run: python3 scripts/provision-newsletter-db.py --preflight
-      - name: Quarantine existing Try services
-        run: bash scripts/try-quarantine.sh
+      - name: Read the Try and Guides public gate
+        id: public_gate
+        run: |
+          jq -e 'keys == ["public"] and (.public | type == "boolean")' deploy/try-guides.json >/dev/null || {
+            echo '::error::deploy/try-guides.json must contain only a boolean public flag.'
+            exit 1
+          }
+          public=$(jq -r '.public' deploy/try-guides.json)
+          if [[ "$public" == true && "$TF_VAR_try_accounts_ready" != true ]]; then
+            echo '::error::The public gate is set, but Try accounts are not ready.'
+            exit 1
+          fi
+          if [[ "$public" == true ]]; then
+            [[ "$TF_VAR_custom_domains_enabled" == true ]] || {
+              echo '::error::The public gate requires the custom domains.'; exit 1;
+            }
+            jq -e '.["iyi-guides"] == "https://guides.iyi.dev" and .["iyi-try"] == "https://try.iyi.dev"' \
+              <<<"$TF_VAR_public_base_urls" >/dev/null || {
+                echo '::error::The public gate requires both permanent base URLs.'; exit 1;
+              }
+          fi
+          printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
+      - name: Close Try and Guides to anonymous callers before deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          bash scripts/try-quarantine.sh
       - name: Create and check plan
         run: |
           if ! terraform -chdir=terraform plan -input=false -no-color -out="$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-plan.log" 2>&1; then
@@ -385,7 +419,10 @@ jobs:
       - name: Verify live runner recovery
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
       - name: Apply checked plan
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
           if ! terraform -chdir=terraform apply -input=false -no-color "$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-apply.log" 2>&1; then
             echo '::error::Terraform apply failed. Check deployer permissions and the affected resources before retrying.'
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-apply.log" || echo 'Terraform output withheld: it could not be sanitized.'
@@ -433,7 +470,12 @@ jobs:
           IYI_GUIDES_PROOF_TOKEN: ${{ steps.guides_proof_auth.outputs.id_token }}
         run: bash scripts/try-private-proof.sh
       - name: Deploy Hosting
-        run: bash scripts/deploy.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          bash scripts/deploy.sh
       - name: Run configured ingestion jobs
         run: |
           for job in iyi-ingest iyi-sum-sequencer; do
@@ -452,12 +494,63 @@ jobs:
         run: bash scripts/set-hosting-retention.sh
       - name: Provision newsletter database credential
         run: python3 scripts/provision-newsletter-db.py
+      - name: Open Try and Guides to anonymous callers
+        if: ${{ success() && steps.public_gate.outputs.public == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: bash scripts/try-public.sh open
+      - name: Smoke anonymous Try and Guides
+        if: ${{ success() && steps.public_gate.outputs.public == 'true' }}
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: bash scripts/try-public.sh smoke
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}
+        if: ${{ always() && (failure() || cancelled()) && steps.admit.outcome == 'success' && env.TF_VAR_try_accounts_ready == 'true' }}
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
       - name: Close Try after failed or cancelled release
-        if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}
+        if: ${{ always() && (failure() || cancelled()) && steps.admit.outcome == 'success' && env.TF_VAR_try_accounts_ready == 'true' }}
         run: bash scripts/try-quarantine.sh
+
+  recover-failed-apply:
+    if: ${{ always() && github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.validate.result != 'success' || needs.build.result != 'success' || needs.apply.result != 'success') }}
+    needs: [validate, build, apply]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: iyi-terraform-apply
+      cancel-in-progress: false
+      queue: max
+    env:
+      IYI_PROJECT_ID: ${{ vars.IYI_PROJECT_ID }}
+      TF_VAR_try_accounts_ready: 'true'
+      TF_VAR_custom_domains_enabled: ${{ vars.IYI_CUSTOM_DOMAINS_ENABLED || 'false' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Admit only current main recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/main-tip.sh --require "$GITHUB_SHA"
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Close Try and Guides after failed apply
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          bash scripts/try-quarantine.sh

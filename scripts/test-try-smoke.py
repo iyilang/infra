@@ -38,7 +38,19 @@ elif url.endswith('/hostile.iyi'): body = 'puts 1\\n'
 elif url.endswith('/expect-confined.txt'): body = pathlib.Path(os.environ['TEST_MANIFEST']).read_text()
 elif url.startswith('https://iyi-guides--preview.web.app/'):
     if url.endswith('/health'): body = 'ok'
-    elif url.endswith('/installing') or url.endswith('/installing.md'): body = '# Installing\\n'
+    elif url.endswith('/installing.md') or (url.endswith('/installing') and 'Accept: text/markdown' in args):
+        body = '# Installing\\n'
+    elif url.endswith('/installing'):
+        body = ('<!doctype html><link href="/assets/site.0123456789ab.css">'
+                if os.environ.get('GUIDES_NO_ASSET') != 'true' else '<!doctype html>')
+        headers = ('HTTP/2 200\\r\\nX-Robots-Tag: noindex, nofollow\\r\\nCache-Control: ' +
+                   os.environ.get('GUIDES_HTML_CACHE', 'public, max-age=300, s-maxage=600') + '\\r\\n\\r\\n')
+        if os.environ.get('GUIDES_HTML_DUPLICATE') == 'true':
+            headers = headers.replace('\\r\\n\\r\\n', '\\r\\nCache-Control: no-store\\r\\n\\r\\n')
+    elif url.endswith('/assets/site.0123456789ab.css'):
+        body = 'body{}'
+        headers = ('HTTP/2 200\\r\\nCache-Control: ' +
+                   os.environ.get('GUIDES_ASSET_CACHE', 'public, max-age=31536000, immutable') + '\\r\\n\\r\\n')
     elif url.endswith('/guides.json'): body = json.dumps({'parts': [{'chapters': [{'slug': 'installing'}]}]})
     elif url.endswith('/api/v1/versions'): body = json.dumps({'versions': [{'version': '0.22.0'}]})
     elif url.endswith('/search?q=install'):
@@ -180,6 +192,17 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
                                 capture_output=True, text=True)
         assert "local-fake-token" not in result.stdout + result.stderr
         return result, json.loads(counts.read_text())
+
+    for extra in ({"GUIDES_HTML_CACHE": "private, no-store"},
+                  {"GUIDES_HTML_CACHE": "public, max-age=300"},
+                  {"GUIDES_ASSET_CACHE": "public, max-age=60"},
+                  {"GUIDES_HTML_DUPLICATE": "true"},
+                  {"GUIDES_NO_ASSET": "true"}):
+        result, _ = guides_probe(**extra)
+        assert result.returncode != 0 and ("cache policy differs" in result.stderr or
+                                           "no versioned site CSS" in result.stderr), (
+            "wrong HTML or asset caching must stop the private preview", extra, result.stdout, result.stderr)
+        print(f"cache mutation refused: {extra}")
 
     result, seen = guides_probe(GUIDES_SEARCH_TYPE="application/json; charset=utf-8")
     assert result.returncode != 0 and seen.get(search) == 1 and "Guides search q=0 failed" in result.stderr, (

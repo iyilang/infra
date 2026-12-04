@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Check workflow trust boundaries without cloud credentials or extra packages."""
+import ast
+import json
+import os
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 
 workflow = Path(".github/workflows/terraform.yml").read_text(encoding="utf-8")
 deploy = Path("scripts/deploy.sh").read_text(encoding="utf-8")
@@ -24,6 +29,46 @@ def guard(body):
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+def step(body, name):
+    matches = re.findall(
+        rf"(?ms)^      - name: {re.escape(name)}\n(.*?)(?=^      - (?:name|uses):|\Z)", body
+    )
+    return matches[0] if len(matches) == 1 else ""
+
+
+def public_release_contract(body):
+    gate = step(body, "Read the Try and Guides public gate")
+    opened = step(body, "Open Try and Guides to anonymous callers")
+    smoked = step(body, "Smoke anonymous Try and Guides")
+    expected_if = "if: ${{ success() && steps.public_gate.outputs.public == 'true' }}"
+    reads = re.findall(r"(?m)^\s*public=\$\(jq -r '\.public' ([^)]+)\)$", gate)
+    schema = "jq -e 'keys == [\"public\"] and (.public | type == \"boolean\")' deploy/try-guides.json"
+    names = (
+        "Resolve pinned image digests",
+        "Close Try and Guides to anonymous callers before deploy",
+        "Apply checked plan",
+        "Prove private Try previews",
+        "Deploy Hosting",
+        "Run configured ingestion jobs",
+        "Smoke deployed services",
+        "Limit retained Hosting versions",
+        "Provision newsletter database credential",
+        "Open Try and Guides to anonymous callers",
+        "Smoke anonymous Try and Guides",
+        "Close Try after failed or cancelled release",
+    )
+    positions = [body.find(f"      - name: {name}\n") for name in names]
+    return (
+        "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"] and
+        'TF_VAR_custom_domains_enabled' in gate and 'TF_VAR_public_base_urls' in gate and
+        expected_if in opened and expected_if in smoked and
+        "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in opened and
+        "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in smoked and
+        "run: bash scripts/try-public.sh open" in opened and
+        "run: bash scripts/try-public.sh smoke" in smoked and
+        all(position >= 0 for position in positions) and positions == sorted(positions)
+    )
 
 
 validate = job("validate")
@@ -261,15 +306,157 @@ proof_order = (
 proof_positions = [apply.find(phrase) for phrase in proof_order]
 require(all(position >= 0 for position in proof_positions) and proof_positions == sorted(proof_positions),
         "Try must be quarantined, privately deployed and proven before other Hosting deploys")
-require("deploy/try-guides.json" in workflow and "id: public_gate" in apply and
-        "steps.public_gate.outputs.public == 'true'" in apply,
-        "the public release must be gated by the committed public flag")
-open_step = apply.find("bash scripts/try-public.sh open")
-smoke_step = apply.find("bash scripts/try-public.sh smoke")
-newsletter_step = apply.find("python3 scripts/provision-newsletter-db.py\n")
-containment_step = apply.find("      - name: Close Try after failed or cancelled release")
-require(0 < newsletter_step < open_step < smoke_step < containment_step,
-        "anonymous access must open only after every other apply step and before containment")
+require(public_release_contract(apply), "public gate, success conditions, or proof order is unsafe")
+
+# Exercise the actual workflow step with both valid gate states and bad inputs.
+gate_step = step(apply, "Read the Try and Guides public gate")
+gate_lines = gate_step.splitlines()
+run_at = gate_lines.index("        run: |")
+gate_script = "\n".join(line[10:] if line.startswith("          ") else line
+                        for line in gate_lines[run_at + 1:]) + "\n"
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "deploy").mkdir()
+    output = root / "output"
+    env = os.environ | {
+        "GITHUB_OUTPUT": str(output), "TF_VAR_try_accounts_ready": "true",
+        "TF_VAR_custom_domains_enabled": "true",
+        "TF_VAR_public_base_urls": json.dumps({
+            "iyi-guides": "https://guides.iyi.dev", "iyi-try": "https://try.iyi.dev",
+        }),
+    }
+    for value, expected, success in (
+        ({"public": False}, "public=false", True),
+        ({"public": True}, "public=true", True),
+        ({"public": "true"}, "", False),
+        ({"public": True, "extra": 1}, "", False),
+        ({}, "", False),
+    ):
+        (root / "deploy/try-guides.json").write_text(json.dumps(value), encoding="utf-8")
+        output.write_text("", encoding="utf-8")
+        result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=env,
+                                capture_output=True, text=True)
+        require((result.returncode == 0) == success and
+                (not success or output.read_text(encoding="utf-8").strip() == expected),
+                f"public gate rejected or accepted the wrong value: {value}")
+    for invalid in (
+        {"TF_VAR_custom_domains_enabled": "false"},
+        {"TF_VAR_public_base_urls": "{}"},
+    ):
+        (root / "deploy/try-guides.json").write_text('{"public":true}', encoding="utf-8")
+        result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=env | invalid,
+                                capture_output=True, text=True)
+        require(result.returncode != 0, f"public gate accepted missing domain prerequisites: {invalid}")
+    print("public gate accepts true and false, rejects malformed input and missing domain prerequisites")
+
+gate_read = "public=$(jq -r '.public' deploy/try-guides.json)"
+bad_gate = apply.replace(gate_read, "public=$(jq -r '.public' deploy/other.json)", 1)
+require(bad_gate != apply and not public_release_contract(bad_gate),
+        "a gate that validates one file and reads another must be refused")
+print("mutation refused: gate reads a different file")
+
+safe_if = "if: ${{ success() && steps.public_gate.outputs.public == 'true' }}"
+bad_condition = apply.replace(safe_if, "if: ${{ always() && steps.public_gate.outputs.public == 'true' }}", 1)
+require(bad_condition != apply and not public_release_contract(bad_condition),
+        "an open step that can run after failure must be refused")
+print("mutation refused: open runs after failed proof")
+
+deployed_smoke = re.search(r"(?ms)^      - name: Smoke deployed services\n.*?(?=^      - (?:name|uses):|\Z)", apply)
+require(deployed_smoke is not None, "deployed smoke step is absent")
+without_smoke = apply[:deployed_smoke.start()] + apply[deployed_smoke.end():]
+open_block = re.search(r"(?ms)^      - name: Open Try and Guides to anonymous callers\n.*?(?=^      - (?:name|uses):|\Z)", without_smoke)
+require(open_block is not None, "open step is absent")
+bad_order = without_smoke[:open_block.end()] + deployed_smoke.group(0) + without_smoke[open_block.end():]
+require(not public_release_contract(bad_order), "deployed smoke after the grant must be refused")
+print("mutation refused: deployed smoke follows the grant")
+
+admit = step(apply, "Admit only the current main revision")
+require("id: admit" in admit and 'bash scripts/main-tip.sh --require "$GITHUB_SHA"' in admit and
+        apply.find("      - name: Admit only the current main revision") <
+        apply.find("      - uses: google-github-actions/auth@"),
+        "the current main revision must be admitted before cloud authentication")
+for name in ("Close Try and Guides to anonymous callers before deploy", "Apply checked plan", "Deploy Hosting"):
+    require('bash scripts/main-tip.sh --require "$GITHUB_SHA"' in step(apply, name),
+            f"{name} must recheck the main tip before it changes public access")
+require("GH_TOKEN: ${{ github.token }}" in step(apply, "Open Try and Guides to anonymous callers"),
+        "the grant step must be able to recheck main")
+
+recover = job("recover-failed-apply")
+recovery_guard = ("always() && github.repository == 'iyilang/infra' && github.event_name == 'push' && "
+                  "github.ref == 'refs/heads/main' && (needs.validate.result != 'success' || "
+                  "needs.build.result != 'success' || needs.apply.result != 'success')")
+
+
+def recovery_contract(body):
+    return (
+        guard(body) == recovery_guard and "needs: [validate, build, apply]" in body and
+        "group: iyi-terraform-apply" in body and "queue: max" in body and
+        "cancel-in-progress: false" in body and "TF_VAR_try_accounts_ready: 'true'" in body and
+        job_permissions(body) == {"contents": "read", "id-token": "write"} and
+        "bash scripts/try-quarantine.sh" in step(body, "Close Try and Guides after failed apply") and
+        'bash scripts/main-tip.sh --require "$GITHUB_SHA"' in step(body, "Admit only current main recovery") and
+        'bash scripts/main-tip.sh --require "$GITHUB_SHA"' in step(body, "Close Try and Guides after failed apply") and
+        body.find("      - name: Admit only current main recovery") <
+        body.find("      - uses: google-github-actions/auth@") <
+        body.find("      - name: Close Try and Guides after failed apply")
+    )
+
+
+queue = "concurrency:\n      group: iyi-terraform-apply\n      cancel-in-progress: false\n      queue: max"
+require(recovery_contract(recover) and queue in apply and queue in recover,
+        "failed main runs must close on an independent runner serialized with apply")
+
+
+def recovery_runs(body, validate_result, build_result, apply_result):
+    expression = guard(body)
+    values = {
+        "always()": True, "github.repository": "iyilang/infra", "github.event_name": "push",
+        "github.ref": "refs/heads/main", "needs.validate.result": validate_result,
+        "needs.build.result": build_result, "needs.apply.result": apply_result, "false": False,
+    }
+    for name, value in values.items():
+        expression = expression.replace(name, repr(value))
+    expression = expression.replace("&&", "and").replace("||", "or")
+
+    def interpret(node):
+        if isinstance(node, ast.Expression):
+            return interpret(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (bool, str)):
+            return node.value
+        if isinstance(node, ast.BoolOp):
+            values = [interpret(item) for item in node.values]
+            if isinstance(node.op, ast.And):
+                return all(values)
+            if isinstance(node.op, ast.Or):
+                return any(values)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+            left, right = interpret(node.left), interpret(node.comparators[0])
+            if isinstance(node.ops[0], ast.Eq):
+                return left == right
+            if isinstance(node.ops[0], ast.NotEq):
+                return left != right
+        raise ValueError("unsupported workflow condition")
+
+    return interpret(ast.parse(expression, mode="eval"))
+
+
+for results, expected in (
+    (("success", "success", "success"), False),
+    (("failure", "success", "skipped"), True),
+    (("success", "failure", "skipped"), True),
+    (("success", "success", "failure"), True),
+    (("success", "success", "cancelled"), True),
+):
+    require(recovery_runs(recover, *results) == expected, f"incorrect recovery decision for {results}")
+for dependency, results in (
+    ("validate", ("failure", "success", "success")),
+    ("build", ("success", "failure", "success")),
+    ("apply", ("success", "success", "failure")),
+):
+    mutant = recover.replace(f"needs.{dependency}.result != 'success'", "false", 1)
+    require(mutant != recover and not recovery_contract(mutant) and not recovery_runs(mutant, *results),
+            f"recovery must detect a failed {dependency} job")
+    print(f"mutation refused: recovery ignores failed {dependency}")
 require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
         "private preview proof must use scoped service identities")
 require("hosting/try-public.firebase.json" in deploy and "hosting/guides.firebase.json" in deploy and
@@ -279,12 +466,21 @@ recovery_preflight = apply.find('python3 scripts/check-try-recovery-live.py "$RU
 require(apply.find('python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json"') < recovery_preflight <
         apply.find("terraform -chdir=terraform apply"),
         "live runner recovery preflight must follow the policy and precede apply")
-containment = re.search(r"(?ms)^      - name: Close Try after failed or cancelled release\n(.*?)(?=^      - |\Z)", apply)
-require(containment is not None and
-        "if: ${{ always() && (failure() || cancelled()) && env.TF_VAR_try_accounts_ready == 'true' }}" in containment.group(1),
-        "final containment must cover failed and cancelled runs")
-require(apply.rfind("      - name: Close Try after failed or cancelled release") >
-        apply.rfind("      - name: Provision newsletter database credential") and
-        not re.search(r"(?m)^      - (?:name|uses):", apply[containment.end():]),
-        "containment must be the final apply step")
+containment_if = ("if: ${{ always() && (failure() || cancelled()) && "
+                  "steps.admit.outcome == 'success' && env.TF_VAR_try_accounts_ready == 'true' }}")
+
+
+def containment_contract(body):
+    auth = re.findall(r"(?ms)^      - uses: google-github-actions/auth@.*?(?=^      - (?:name|uses):|\Z)", body)
+    close = step(body, "Close Try after failed or cancelled release")
+    return bool(auth and containment_if in auth[-1] and containment_if in close and
+                "run: bash scripts/try-quarantine.sh" in close and
+                body.rstrip().endswith("run: bash scripts/try-quarantine.sh"))
+
+
+require(containment_contract(apply), "final authentication and containment must cover failed and cancelled runs")
+weakened = apply.replace(containment_if, "if: ${{ always() }}", 1)
+require(weakened != apply and not containment_contract(weakened),
+        "containment authentication must reject a weakened condition")
+print("mutation refused: containment authentication bypasses admission")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")

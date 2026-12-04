@@ -1,51 +1,155 @@
 #!/usr/bin/env python3
-"""Exercise the public Try open and anonymous smoke with local gcloud and curl stubs."""
+"""Exercise public Try opening, containment, and smoke checks with local stubs."""
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
+SHA = "a" * 40
+
+
+def valid_gate(value):
+    return isinstance(value, dict) and set(value) == {"public"} and type(value["public"]) is bool
+
+
 GATE = json.loads((ROOT / "deploy/try-guides.json").read_text(encoding="utf-8"))
-assert GATE == {"public": False}, "the committed public gate must stay closed on this branch"
+assert valid_gate(GATE), "the public gate must contain exactly one boolean public field"
+for value in ({"public": True}, {"public": False}):
+    assert valid_gate(value), ("both gate settings must be valid", value)
+for value in (None, [], {}, {"public": 0}, {"public": 1}, {"public": "true"},
+              {"public": None}, {"public": False, "extra": True}):
+    assert not valid_gate(value), ("malformed gate must be refused", value)
+
 preview = json.loads((ROOT / "hosting/try.firebase.json").read_text(encoding="utf-8"))
 live = json.loads((ROOT / "hosting/try-public.firebase.json").read_text(encoding="utf-8"))
 assert live["hosting"].pop("redirects") == [{"source": "/", "destination": "https://guides.iyi.dev/", "type": 302}], (
     "the live Try configuration may add only a root redirect to Guides")
 assert live == preview, "the live Try configuration must otherwise match the preview configuration"
 
-GCLOUD = '''#!/usr/bin/env python3
+GH = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
+args = sys.argv[1:]
+with pathlib.Path(os.environ["CALLS"]).open("a", encoding="utf-8") as log:
+    log.write("gh " + " ".join(args) + "\\n")
+if args != ["api", "repos/iyilang/infra/git/ref/heads/main", "--jq", ".object.sha"]:
+    sys.exit(2)
+path = pathlib.Path(os.environ["STATE"])
+state = json.loads(path.read_text(encoding="utf-8"))
+state["main_checks"] += 1
+path.write_text(json.dumps(state), encoding="utf-8")
+n = str(state["main_checks"])
+if os.environ.get("GH_FAIL_AT") == n:
+    print(os.environ["EXPECTED_SHA"])
+    print("GitHub API unavailable", file=sys.stderr)
+    sys.exit(1)
+if os.environ.get("GH_EMPTY_AT") == n:
+    sys.exit(0)
+if os.environ.get("GH_INVALID_AT") == n:
+    print("not-a-commit")
+elif os.environ.get("GH_STALE_AT") == n:
+    print("b" * 40)
+else:
+    print(os.environ["EXPECTED_SHA"])
+'''
+
+GCLOUD = '''#!/usr/bin/env python3
+import json, os, pathlib, signal, sys
 args = sys.argv[1:]
 with pathlib.Path(os.environ["CALLS"]).open("a", encoding="utf-8") as log:
     log.write("gcloud " + " ".join(args) + "\\n")
 state_path = pathlib.Path(os.environ["STATE"])
 state = json.loads(state_path.read_text(encoding="utf-8"))
+if args == ["auth", "print-access-token"]:
+    print("stub-access-token")
+    sys.exit(0)
 urls = {"iyi-try": "https://front-test.run.app", "iyi-guides": "https://guides-test.run.app",
         "iyi-try-runner": "https://runner-test.run.app"}
+if args[:3] == ["run", "services", "list"]:
+    print("\\n".join(urls))
+    sys.exit(0)
+if args[:4] == ["run", "services", "describe", "iyi-try-runner"] and "--format=json" in args:
+    state["runner_describes"] = state.get("runner_describes", 0) + 1
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    n = str(state["runner_describes"])
+    if os.environ.get("RUNNER_DESC_FAIL_AT") == n:
+        sys.exit(1)
+    if os.environ.get("RUNNER_DESC_JSON"):
+        print(os.environ["RUNNER_DESC_JSON"])
+        sys.exit(0)
+    annotations = {}
+    if os.environ.get("RUNNER_IAM_DISABLED_AT") == n:
+        annotations["run.googleapis.com/invoker-iam-disabled"] = "true"
+    elif os.environ.get("RUNNER_EXPLICIT_FALSE") == "true":
+        annotations["run.googleapis.com/invoker-iam-disabled"] = "false"
+    print(json.dumps({"apiVersion": "serving.knative.dev/v1", "kind": "Service",
+                      "metadata": {"name": "iyi-try-runner", "annotations": annotations}}))
+    sys.exit(0)
 if args[:3] == ["run", "services", "describe"] and args[3] in urls and "--format=value(status.url)" in args:
     print(urls[args[3]])
     sys.exit(0)
 if args[:3] == ["run", "services", "get-iam-policy"] and args[3] in urls:
-    if args[3] == "iyi-try-runner":
-        members = ["allUsers"] if state.get("runner_public") else []
+    service = args[3]
+    if os.environ.get("FAIL_POLICY_ONCE") == service and not state.get("policy_failure_consumed"):
+        state["policy_failure_consumed"] = True
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        sys.exit(1)
+    if service == "iyi-try-runner" and os.environ.get("MALFORMED_RUNNER_POLICY") == "true":
+        print("not JSON")
+        sys.exit(0)
+    if service == "iyi-try-runner" and os.environ.get("RUNNER_POLICY_JSON"):
+        print(os.environ["RUNNER_POLICY_JSON"])
+        sys.exit(0)
+    if service == "iyi-try-runner":
+        members = [state["runner_public"]] if state.get("runner_public") else []
     else:
-        members = ["allUsers"] if args[3] in state["public"] else []
+        members = ["allUsers"] if service in state["public"] else []
     members.append("serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
     print(json.dumps({"bindings": [{"role": "roles/run.invoker", "members": members}], "etag": "stub"}))
     sys.exit(0)
 if args[:3] == ["run", "services", "add-iam-policy-binding"] and args[3] in ("iyi-try", "iyi-guides"):
-    if "--member=allUsers" in args and "--role=roles/run.invoker" in args:
+    if all(flag in args for flag in ("--member=allUsers", "--role=roles/run.invoker", "--condition=None")):
         if args[3] not in state["public"]:
             state["public"].append(args[3])
         state_path.write_text(json.dumps(state), encoding="utf-8")
+        if os.environ.get("KILL_GRANT_SERVICE") == args[3]:
+            os.kill(os.getppid(), signal.SIGKILL)
+            sys.exit(0)
+        if os.environ.get("TERM_GRANT_SERVICE") == args[3]:
+            os.kill(os.getppid(), getattr(signal, os.environ.get("GRANT_SIGNAL", "SIGTERM")))
+        if os.environ.get("FAIL_GRANT_SERVICE") == args[3]:
+            print("grant failed after applying", file=sys.stderr)
+            sys.exit(1)
         sys.exit(0)
+if args[:3] == ["run", "services", "remove-iam-policy-binding"] and args[3] in ("iyi-try", "iyi-guides"):
+    if "--member=allUsers" in args and args[3] in state["public"]:
+        state["public"].remove(args[3])
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    sys.exit(0)
+if args[:3] == ["run", "services", "update"] and args[3] in ("iyi-try", "iyi-guides"):
+    sys.exit(0)
 sys.exit(1)
+'''
+
+NPX = '''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with pathlib.Path(os.environ["CALLS"]).open("a", encoding="utf-8") as log:
+    log.write("npx " + " ".join(args) + "\\n")
+if "hosting:sites:list" in args:
+    print(json.dumps({"status": "success", "result": {"sites": [
+        {"name": "projects/iyi-lang/sites/iyi-try"},
+        {"name": "projects/iyi-lang/sites/iyi-guides"},
+    ]}}))
+    sys.exit(0)
+sys.exit(2)
 '''
 
 CURL = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
+from urllib.parse import urlparse
 args = sys.argv[1:]
 with pathlib.Path(os.environ["CALLS"]).open("a", encoding="utf-8") as log:
     log.write("curl " + " ".join(args) + "\\n")
@@ -61,6 +165,15 @@ def option(*names):
 
 
 url = next((arg for arg in args if arg.startswith("https://")), "")
+parsed = urlparse(url)
+host = parsed.hostname or ""
+path = parsed.path or "/"
+if host == os.environ.get("DNS_FAIL_HOST") and (
+        state.get("dns_failure_seen") != host or os.environ.get("DNS_FAIL_PERSISTENT") == "true"):
+    state["dns_failure_seen"] = host
+    pathlib.Path(os.environ["STATE"]).write_text(json.dumps(state), encoding="utf-8")
+    print("Could not resolve host", file=sys.stderr)
+    sys.exit(6)
 forged = any(arg.startswith(("Fastly-Client-IP:", "X-Forwarded-For:")) for arg in args)
 headers = ["HTTP/2 200", "x-robots-tag: noindex, nofollow"]
 body = ""
@@ -73,13 +186,24 @@ def identity(surface):
                        "global": {"daily_runner_seconds": 36000, "runner_slots": 1}})
 
 
-if url.startswith("https://runner-test.run.app/"):
-    if option("-X") == "POST" and url.endswith("/execute"):
-        status = int(os.environ.get("RUNNER_POST_STATUS", "403"))
+if host == "firebasehosting.googleapis.com":
+    if "/sites/iyi-try/" in path:
+        site, domain = "iyi-try", "try.iyi.dev"
+    elif "/sites/iyi-guides/" in path:
+        site, domain = "iyi-guides", "guides.iyi.dev"
     else:
-        status = 404
-elif url.startswith("https://front-test.run.app/"):
-    path = url[len("https://front-test.run.app"):]
+        sys.exit(2)
+    if path.endswith("/channels/live"):
+        body = json.dumps({"name": f"sites/{site}/channels/live", "release": {
+            "name": f"sites/{site}/channels/live/releases/release1", "type": "DEPLOY",
+            "version": {"name": f"sites/{site}/versions/v1"}}})
+    elif path.endswith("/customDomains"):
+        body = json.dumps({"customDomains": [{"name": f"projects/iyi-lang/sites/{site}/customDomains/{domain}"}]})
+    else:
+        sys.exit(2)
+elif host == "runner-test.run.app":
+    status = int(os.environ.get("RUNNER_POST_STATUS", "403")) if option("-X") == "POST" and path == "/execute" else 404
+elif host == "front-test.run.app":
     if "iyi-try" not in public:
         status = 403
     elif path == "/health":
@@ -88,41 +212,59 @@ elif url.startswith("https://front-test.run.app/"):
         body = identity("direct")
     else:
         status = 404
-elif url.startswith("https://guides-test.run.app/health"):
+elif host == "guides-test.run.app":
     if "iyi-guides" not in public:
         status = 403
-    else:
+    elif path == "/health":
         body = "ok"
-elif url.startswith("https://iyi-guides.web.app/"):
-    path = url[len("https://iyi-guides.web.app"):] or "/"
-    if "iyi-guides" not in public:
+    else:
+        status = 404
+elif host in ("iyi-guides.web.app", "iyi-guides.firebaseapp.com", "guides.iyi.dev"):
+    if "iyi-guides" in state["hosting_closed"]:
+        status = 404
+    elif "iyi-guides" not in public:
         status = 403
     elif path == "/health":
         body = "ok"
     elif path == "/":
+        status = int(os.environ.get("GUIDES_DEST_STATUS", "200")) if host == "guides.iyi.dev" else 200
         body = "<!doctype html>"
     elif path == "/api/v1/versions":
+        status = int(os.environ.get("GUIDES_VERSIONS_STATUS", "200")) if host == "guides.iyi.dev" else 200
         body = json.dumps({"versions": [{"version": "0.22.0"}]})
     elif path == "/api/v1/limits":
-        body = identity("hosting")
+        body = identity("permanent" if host == "guides.iyi.dev" else "hosting")
     else:
         status = 404
-elif url.startswith("https://iyi-try.web.app/"):
-    path = url[len("https://iyi-try.web.app"):] or "/"
-    if path == "/":
+elif host in ("iyi-try.web.app", "iyi-try.firebaseapp.com", "try.iyi.dev"):
+    if "iyi-try" in state["hosting_closed"]:
+        status = 404
+    elif path == "/":
         status = 302
-        headers = ["HTTP/2 302", "location: " + os.environ.get("REDIRECT_LOCATION", "https://guides.iyi.dev/"),
-                   "x-robots-tag: noindex, nofollow"]
+        destination = os.environ.get("REDIRECT_LOCATION", "https://guides.iyi.dev/")
+        if host == os.environ.get("BAD_REDIRECT_HOST"):
+            destination = "https://try.iyi.dev/"
+        headers = ["HTTP/2 302", "location: " + destination, "x-robots-tag: noindex, nofollow"]
+        if host == os.environ.get("DUPLICATE_REDIRECT_HOST"):
+            headers.insert(1, "location: https://try.iyi.dev/")
     elif "iyi-try" not in public:
         status = 403
     elif path == "/health":
+        status = int(os.environ.get("TRY_HEALTH_STATUS", "200")) if host == "try.iyi.dev" else 200
         body = json.dumps({"status": "ok"})
     elif path == "/openapi.json":
+        status = int(os.environ.get("TRY_OPENAPI_STATUS", "200")) if host == "try.iyi.dev" else 200
         body = json.dumps({"openapi": "3.1.0"})
     else:
         status = 404
 else:
     status = 599
+if status in (401, 403):
+    headers = ["HTTP/2 " + str(status), "cache-control: private, no-store", "x-robots-tag: noindex, nofollow"]
+    if host == os.environ.get("CACHE_HIT_HOST"):
+        headers.append("x-cache: HIT")
+if host == os.environ.get("NO_NOINDEX_HOST"):
+    headers = [line for line in headers if not line.lower().startswith("x-robots-tag:")]
 dump = option("--dump-header", "-D")
 if dump:
     pathlib.Path(dump).write_text("".join(line + "\\r\\n" for line in headers) + "\\r\\n", encoding="utf-8")
@@ -142,73 +284,176 @@ with tempfile.TemporaryDirectory() as directory:
     tmp = Path(directory)
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
-    (bin_dir / "gcloud").write_text(GCLOUD, encoding="utf-8")
-    (bin_dir / "curl").write_text(CURL, encoding="utf-8")
-    for command in bin_dir.iterdir():
+    for name, source in (("gh", GH), ("gcloud", GCLOUD), ("curl", CURL), ("npx", NPX),
+                         ("timeout", '#!/usr/bin/env bash\nshift\nexec "$@"\n')):
+        command = bin_dir / name
+        command.write_text(source, encoding="utf-8")
         command.chmod(0o755)
     state_path = tmp / "state.json"
     calls = tmp / "calls"
     base = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
-        "CALLS": str(calls), "STATE": str(state_path),
+        "CALLS": str(calls), "STATE": str(state_path), "EXPECTED_SHA": SHA,
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra", "GITHUB_EVENT_NAME": "push",
-        "GITHUB_REF": "refs/heads/main", "IYI_PROJECT_ID": "iyi-lang",
-        "TF_VAR_try_accounts_ready": "true", "IYI_TRY_PUBLIC": "true",
-        "TF_VAR_try_daily_runner_seconds": "36000", "IYI_TRY_PUBLIC_WAIT": "0",
+        "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA, "IYI_PROJECT_ID": "iyi-lang",
+        "TF_VAR_try_accounts_ready": "true", "IYI_TRY_PUBLIC": "true", "TF_VAR_custom_domains_enabled": "true",
+        "TF_VAR_try_daily_runner_seconds": "36000", "IYI_TRY_PUBLIC_WAIT": "0", "IYI_TRY_QUARANTINE_WAIT": "0",
     }
 
-    def run(mode, public=(), runner_public=False, **extra):
-        state_path.write_text(json.dumps({"public": list(public), "runner_public": runner_public}), encoding="utf-8")
+    def run(mode, public=(), runner_public="", **extra):
+        state_path.write_text(json.dumps({"public": list(public), "runner_public": runner_public,
+                                          "main_checks": 0, "hosting_closed": []}), encoding="utf-8")
         calls.write_text("", encoding="utf-8")
         result = subprocess.run(["bash", str(script), mode], cwd=ROOT, env=base | extra,
                                 capture_output=True, text=True)
         return result, calls.read_text(encoding="utf-8"), json.loads(state_path.read_text(encoding="utf-8"))
 
+    def assert_contained(result, log, state):
+        assert result.returncode != 0, ("the failed open must remain failed", result.stdout, result.stderr)
+        assert state["public"] == [], ("both public grants must be removed", state, log, result.stderr)
+        assert state["hosting_closed"] == [] and not any(
+            line.startswith("npx ") and " deploy " in line for line in log.splitlines()
+        ), ("containment must leave Hosting releases unchanged", state, log)
+        for url in ("https://iyi-try.web.app/health", "https://iyi-try.web.app/api/v1/limits",
+                    "https://iyi-guides.web.app/health", "https://iyi-guides.web.app/installing"):
+            assert any(url in line and "--data-urlencode" in line and "--dump-header" in line and
+                       "Cache-Control: no-cache" in line for line in log.splitlines()), (
+                "containment must check uncached dynamic routes", url, log, result.stderr)
+        probe_lines = [line for line in log.splitlines() if line.startswith("curl ") and "Cache-Control: no-cache" in line]
+        names = [next((part.split("=", 1)[0] for part in line.split()
+                       if part.startswith("_iyi_quarantine_") and part.endswith("=1")), None) for line in probe_lines]
+        assert names and None not in names and len(names) == len(set(names)), (
+            "every quarantine probe must use a unique query parameter name", log)
+        assert "quarantine failed" not in result.stderr, (log, result.stderr)
+
     result, log, _ = run("open", GITHUB_REF="refs/heads/feature")
     assert result.returncode != 0 and log == "", ("a non-main run must refuse before any cloud call", log, result.stderr)
-
     result, log, _ = run("open", IYI_TRY_PUBLIC="false")
     assert result.returncode != 0 and log == "", ("a closed gate must refuse before any cloud call", log, result.stderr)
 
     result, log, state = run("open")
     assert result.returncode == 0, ("the open step must succeed", result.stdout, result.stderr)
-    first = log.find("add-iam-policy-binding iyi-try ")
-    second = log.find("add-iam-policy-binding iyi-guides ")
-    assert 0 <= first < second, ("Try must open before Guides", log)
+    lines = log.splitlines()
+    grants = [i for i, line in enumerate(lines) if "add-iam-policy-binding" in line]
+    assert len(grants) == 2 and "iyi-try " in lines[grants[0]] and "iyi-guides " in lines[grants[1]], (
+        "Try must open before Guides", log)
+    for index in grants:
+        assert lines[index - 1].startswith("gh api ") and "--condition=None" in lines[index], (
+            "each unconditional grant must immediately follow a live main check", log)
     assert "add-iam-policy-binding iyi-try-runner" not in log, ("the runner must never gain a binding", log)
-    assert "--member=allUsers" in log and "--role=roles/run.invoker" in log, ("open must grant only allUsers run.invoker", log)
-    assert sorted(state["public"]) == ["iyi-guides", "iyi-try"], ("open must grant exactly the two fronts", state)
+    assert sorted(state["public"]) == ["iyi-guides", "iyi-try"] and not state["hosting_closed"], (state, log)
+    assert "Public Try smoke passed" in result.stdout, ("open must complete the smoke", result.stdout)
 
-    result, log, state = run("open", runner_public=True)
+    for runner_member in ("allUsers", "allAuthenticatedUsers"):
+        result, log, state = run("open", runner_public=runner_member)
+        assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
+            "a public runner must refuse the open before any binding is added", log, result.stderr)
+    result, log, state = run("open", RUNNER_POST_STATUS="200")
     assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
-        "a public runner must refuse the open before any binding is added", log, result.stderr)
+        "an anonymously reachable runner must refuse the open before any binding is added", log, result.stderr)
+    invalid_runner = {"apiVersion": "serving.knative.dev/v1", "kind": "Service",
+                      "metadata": {"name": "iyi-try-runner",
+                                   "annotations": {"run.googleapis.com/invoker-iam-disabled": True}}}
+    for extra in ({"RUNNER_IAM_DISABLED_AT": "1"}, {"RUNNER_DESC_FAIL_AT": "1"},
+                  {"RUNNER_DESC_JSON": "{}"}, {"RUNNER_DESC_JSON": "not JSON"},
+                  {"RUNNER_DESC_JSON": json.dumps(invalid_runner)}):
+        result, log, state = run("open", **extra)
+        assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
+            "a disabled or unreadable runner IAM check must refuse the open", extra, log, result.stderr)
+    result, log, state = run("open", RUNNER_EXPLICIT_FALSE="true")
+    assert result.returncode == 0, ("an explicitly enabled IAM check must allow a private runner", log, result.stderr)
+    for extra in ({"RUNNER_IAM_DISABLED_AT": "2"}, {"RUNNER_DESC_FAIL_AT": "2"}):
+        result, log, state = run("open", **extra)
+        assert_contained(result, log, state)
+        assert "add-iam-policy-binding iyi-try " in log and "add-iam-policy-binding iyi-guides " not in log, (
+            "a runner privacy failure between grants must stop the second grant", extra, log)
+    for extra in ({"RUNNER_IAM_DISABLED_AT": "3"}, {"RUNNER_DESC_FAIL_AT": "3"}):
+        result, log, state = run("open", **extra)
+        assert_contained(result, log, state)
+    for extra in ({"FAIL_POLICY_ONCE": "iyi-try-runner"}, {"MALFORMED_RUNNER_POLICY": "true"},
+                  {"RUNNER_POLICY_JSON": '{"bindings":false}'},
+                  {"RUNNER_POLICY_JSON": "{}" + chr(10) + "not JSON"},
+                  {"RUNNER_POLICY_JSON": '{"bindings":[{"role":"roles/run.invoker","members":"allUsers"}]}'}):
+        result, log, state = run("open", **extra)
+        assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
+            "an unreadable runner policy must refuse the open", log, result.stderr)
 
-    result, log, state = run("smoke", public=["iyi-try", "iyi-guides"])
+    for extra in ({"GH_STALE_AT": "1"}, {"GH_FAIL_AT": "1"}, {"GH_EMPTY_AT": "1"},
+                  {"GH_INVALID_AT": "1"}, {"GITHUB_SHA": ""}, {"GITHUB_SHA": "not-a-sha"}):
+        result, log, state = run("open", **extra)
+        assert result.returncode != 0 and "add-iam-policy-binding" not in log and state["public"] == [], (
+            "a stale, failed, empty, or invalid main read must refuse every grant", extra, log, result.stderr)
+    for extra in ({"GH_STALE_AT": "2"}, {"GH_FAIL_AT": "2"}, {"GH_EMPTY_AT": "2"}, {"GH_INVALID_AT": "2"}):
+        result, log, state = run("open", **extra)
+        assert_contained(result, log, state)
+        assert "add-iam-policy-binding iyi-try " in log and "add-iam-policy-binding iyi-guides " not in log, (
+            "an invalid main read between grants must close the partial opening", extra, log)
+
+    for service in ("iyi-try", "iyi-guides"):
+        result, log, state = run("open", FAIL_GRANT_SERVICE=service)
+        assert_contained(result, log, state)
+
+    for service, exposed in (("iyi-try", {"iyi-try"}), ("iyi-guides", {"iyi-try", "iyi-guides"})):
+        result, log, state = run("open", KILL_GRANT_SERVICE=service)
+        assert result.returncode == -signal.SIGKILL and set(state["public"]) == exposed, (
+            "a killed open must leave its grants for independent recovery", service, result.returncode, state, log)
+        assert "remove-iam-policy-binding" not in log, ("SIGKILL must bypass the EXIT trap", log)
+        recovery = subprocess.run(["bash", str(ROOT / "scripts/try-quarantine.sh")], cwd=ROOT, env=base,
+                                  capture_output=True, text=True)
+        log = calls.read_text(encoding="utf-8")
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert recovery.returncode == 0, ("independent quarantine must succeed", log, recovery.stderr)
+        assert_contained(result, log, state)
+    for signal_name, exit_status in (("SIGHUP", 129), ("SIGINT", 130), ("SIGTERM", 143)):
+        result, log, state = run("open", TERM_GRANT_SERVICE="iyi-try", GRANT_SIGNAL=signal_name)
+        assert_contained(result, log, state)
+        assert result.returncode == exit_status, (
+            "the termination status must survive containment", signal_name, result.returncode, result.stderr)
+    result, log, state = run("open", FAIL_POLICY_ONCE="iyi-try")
+    assert_contained(result, log, state)
+
+    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"])
     assert result.returncode == 0 and "Public Try smoke passed" in result.stdout, (
         "the anonymous smoke must pass when both fronts are open", result.stdout, result.stderr)
-    assert "POST https://runner-test.run.app/execute" in log or "--request POST" in log or "-X POST" in log, (
+    for url in ("https://try.iyi.dev/", "https://try.iyi.dev/health", "https://try.iyi.dev/openapi.json",
+                "https://guides.iyi.dev/", "https://guides.iyi.dev/api/v1/versions", "https://guides.iyi.dev/api/v1/limits"):
+        assert url in log, ("the smoke must request the permanent visitor path", url, log)
+    assert "-X POST" in log and "https://runner-test.run.app/execute" in log, (
         "the smoke must assert the runner refuses anonymous callers", log)
     assert "/api/v1/run" not in log and "/api/v1/runs" not in log, (
         "the public smoke must not start runner work or spend daily budget", log)
 
-    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], RUNNER_POST_STATUS="200")
-    assert result.returncode != 0 and "Public check runner-refused failed." in result.stderr, (
-        "an anonymously accepted runner must fail the smoke", result.stderr)
-
-    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], REDIRECT_LOCATION="https://try.iyi.dev/")
-    assert result.returncode != 0 and "Public check try-root-redirect failed." in result.stderr, (
-        "the Try root must redirect only to Guides", result.stderr)
-
-    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], SPOOF_DIRECT="true")
-    assert result.returncode != 0 and "Public check identity-direct-forged failed." in result.stderr, (
-        "a forged direct address must not change the identity", result.stderr)
-
-    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], SPOOF_HOSTING="true")
-    assert result.returncode != 0 and "Public check identity-hosting-forged failed." in result.stderr, (
-        "a forged Hosting address must not change the identity", result.stderr)
-
+    for extra, failure in (
+        ({"RUNNER_POST_STATUS": "200"}, "runner-refused"),
+        ({"REDIRECT_LOCATION": "https://try.iyi.dev/"}, "try-root-redirect"),
+        ({"BAD_REDIRECT_HOST": "try.iyi.dev"}, "permanent-try-root-redirect"),
+        ({"DUPLICATE_REDIRECT_HOST": "try.iyi.dev"}, "permanent-try-root-redirect"),
+        ({"TRY_HEALTH_STATUS": "503"}, "permanent-try-health"),
+        ({"TRY_OPENAPI_STATUS": "503"}, "permanent-try-openapi"),
+        ({"GUIDES_DEST_STATUS": "503"}, "permanent-guides-home"),
+        ({"GUIDES_VERSIONS_STATUS": "503"}, "permanent-guides-versions"),
+        ({"NO_NOINDEX_HOST": "try.iyi.dev"}, "permanent-try-root-redirect"),
+        ({"NO_NOINDEX_HOST": "guides.iyi.dev"}, "permanent-guides-home"),
+        ({"SPOOF_DIRECT": "true"}, "identity-direct-forged"),
+        ({"SPOOF_HOSTING": "true"}, "identity-hosting-forged"),
+        ({"SPOOF_PERMANENT": "true"}, "identity-permanent-forged"),
+    ):
+        result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], **extra)
+        assert result.returncode != 0 and f"Public check {failure} failed." in result.stderr, (
+            "a bad public path must fail the smoke", extra, log, result.stderr)
     result, log, _ = run("smoke", public=[])
     assert result.returncode != 0 and "Public check front-health failed." in result.stderr, (
         "a closed front must fail the anonymous smoke", result.stderr)
 
-print("Public Try opens Try before Guides, refuses a public runner, and proves anonymous refusal and shared identity.")
+    for extra in ({"DNS_FAIL_HOST": "try.iyi.dev"}, {"DNS_FAIL_HOST": "guides.iyi.dev"},
+                  {"GUIDES_DEST_STATUS": "503"}, {"TRY_OPENAPI_STATUS": "503"}):
+        result, log, state = run("open", **extra)
+        assert_contained(result, log, state)
+
+    for extra in ({"DNS_FAIL_HOST": "try.iyi.dev", "DNS_FAIL_PERSISTENT": "true"},
+                  {"FAIL_GRANT_SERVICE": "iyi-guides", "CACHE_HIT_HOST": "iyi-guides.web.app"}):
+        result, log, state = run("open", **extra)
+        assert result.returncode != 0 and state["public"] == [] and "quarantine failed" in result.stderr, (
+            "unproven or cached refusal must report containment failure", extra, log, result.stderr)
+
+print("Public Try checks main before each grant, contains failures, and verifies the permanent visitor path.")

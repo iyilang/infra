@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
-# Opens Try and Guides to anonymous callers, then checks what anonymous callers
-# see. Only the main apply job runs this, and only when deploy/try-guides.json
-# says public. It runs after the private proofs, the Hosting deploy and the
-# smoke checks, so anonymous access begins at the open step. The containment
-# step closes both services again after any later failure or cancellation.
+# Opens Try and Guides to anonymous callers and verifies their public paths.
+# A failed or interrupted open attempts to quarantine both services.
 set -euo pipefail
 
 if [[ "${GITHUB_ACTIONS:-}" != true || "${GITHUB_REPOSITORY:-}" != iyilang/infra ||
@@ -23,41 +20,85 @@ region=us-central1
 # check retries until this budget ends.
 budget=${IYI_TRY_PUBLIC_WAIT:-180}
 daily_budget=${TF_VAR_try_daily_runner_seconds:-36000}
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+contain=false
+cleanup() {
+  local result=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [[ "$contain" == true && "$result" != 0 ]]; then
+    echo 'Open failed or was interrupted; quarantining Try and Guides.' >&2
+    if ! bash "$script_dir/try-quarantine.sh"; then
+      echo 'Try and Guides quarantine failed; independent recovery is required.' >&2
+    fi
+  fi
+  rm -rf "$tmp"
+  return "$result"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 service_url() {
   gcloud run services describe "$1" --project=iyi-lang --region="$region" --format='value(status.url)'
 }
 
-# Prints yes or no. A failed read exits this subshell, so the caller sees no
-# answer and refuses.
+# A failed or malformed read cannot establish that the runner is private.
 runner_public() {
   local policy
-  policy=$(gcloud run services get-iam-policy iyi-try-runner --project=iyi-lang --region="$region" --format=json) || exit 1
-  if jq -e 'any(.bindings[]?; (.members // []) | any(. == "allUsers" or . == "allAuthenticatedUsers"))' <<<"$policy" >/dev/null; then
-    echo yes
-  else
-    echo no
-  fi
+  policy=$(gcloud run services get-iam-policy iyi-try-runner --project=iyi-lang --region="$region" --format=json) || return 1
+  jq -er '
+    if type != "object" or (has("bindings") and (.bindings | type != "array")) or
+       any((.bindings // [])[]; type != "object" or (.role | type != "string") or
+           (.members | type != "array") or any(.members[]; type != "string"))
+    then error("invalid runner IAM policy")
+    elif any((.bindings // [])[]; any(.members[]; . == "allUsers" or . == "allAuthenticatedUsers"))
+    then "yes" else "no" end' <<<"$policy"
+}
+
+runner_iam_check_enabled() {
+  local service
+  service=$(gcloud run services describe iyi-try-runner --project=iyi-lang --region="$region" --format=json) || return 1
+  jq -e '
+    if type != "object" or .apiVersion != "serving.knative.dev/v1" or .kind != "Service" or
+       (.metadata | type != "object") or .metadata.name != "iyi-try-runner" then false
+    elif (.metadata | has("annotations") | not) then true
+    elif (.metadata.annotations | type != "object") then false
+    elif (.metadata.annotations | has("run.googleapis.com/invoker-iam-disabled") | not) then true
+    else .metadata.annotations["run.googleapis.com/invoker-iam-disabled"] == "false"
+    end' <<<"$service" >/dev/null
+}
+
+runner_private() {
+  local public runner_url
+  public=$(runner_public) || return 1
+  [[ "$public" == no ]] && runner_iam_check_enabled || return 1
+  runner_url=$(service_url iyi-try-runner) || return 1
+  [[ "$runner_url" == https://*.run.app ]] && check_runner_refused "$runner_url"
 }
 
 open() {
   local service policy
-  [[ "$(runner_public)" == no ]] || { echo 'iyi-try-runner has a public member; refusing to open Try.' >&2; exit 1; }
   for service in iyi-try iyi-guides; do
+    runner_private || { echo 'Cannot confirm runner privacy and IAM enforcement; refusing to open Try.' >&2; exit 1; }
+    bash "$script_dir/main-tip.sh" --require "${GITHUB_SHA:-}"
+    contain=true
     gcloud run services add-iam-policy-binding "$service" --project=iyi-lang --region="$region" \
-      --member=allUsers --role=roles/run.invoker --quiet >/dev/null
+      --member=allUsers --role=roles/run.invoker --condition=None --quiet >/dev/null
   done
   for service in iyi-try iyi-guides; do
     policy=$(gcloud run services get-iam-policy "$service" --project=iyi-lang --region="$region" --format=json)
-    if ! jq -e 'any(.bindings[]?; .role == "roles/run.invoker" and ((.members // []) | index("allUsers") != null))' \
-        <<<"$policy" >/dev/null; then
+    if ! jq -e 'any(.bindings[]?; .role == "roles/run.invoker" and .condition == null and
+        (.members | type == "array" and index("allUsers") != null))' <<<"$policy" >/dev/null; then
       echo "$service has no allUsers invoker binding after the open step." >&2
       exit 1
     fi
   done
-  [[ "$(runner_public)" == no ]] || { echo 'iyi-try-runner became public during the open step.' >&2; exit 1; }
+  runner_private || { echo 'Cannot confirm runner privacy and IAM enforcement after opening.' >&2; exit 1; }
+  smoke
+  contain=false
   echo 'Try and Guides are open to anonymous callers; iyi-try-runner remains private.'
 }
 
@@ -73,13 +114,14 @@ fetch() {
 }
 
 redirect_target() {
-  awk 'tolower($1) == "location:" { gsub("\r", "", $2); value = $2 } END { print value }' "$tmp/$1.headers"
+  awk 'tolower($1) == "location:" { count++; if (NF == 2) { gsub("\r", "", $2); value = $2 } }
+    END { if (count == 1) print value }' "$tmp/$1.headers"
 }
 
 check_runner_refused() {
-  local code
+  local code runner_url=${1:-$runner}
   code=$(curl --silent --show-error --connect-timeout 5 --max-time 20 -o /dev/null -w '%{http_code}' \
-    -X POST "$runner/execute") || code=000
+    -X POST "$runner_url/execute") || code=000
   [[ "$code" == 403 ]]
 }
 
@@ -99,28 +141,28 @@ check_guides_hosting_health() {
 }
 
 check_guides_home() {
-  fetch guides-home "https://iyi-guides.web.app/" && [[ "$status" == 200 ]] &&
+  fetch guides-home "${1:-https://iyi-guides.web.app/}" && [[ "$status" == 200 ]] &&
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/guides-home.headers"
 }
 
 check_guides_versions() {
-  fetch guides-versions "https://iyi-guides.web.app/api/v1/versions" && [[ "$status" == 200 ]] &&
+  fetch guides-versions "${1:-https://iyi-guides.web.app/api/v1/versions}" && [[ "$status" == 200 ]] &&
     jq -e '.versions[0].version == "0.22.0"' "$tmp/guides-versions.body" >/dev/null
 }
 
 check_try_root_redirect() {
-  fetch try-root "https://iyi-try.web.app/" && [[ "$status" == 302 ]] &&
+  fetch try-root "${1:-https://iyi-try.web.app/}" && [[ "$status" == 302 ]] &&
     [[ "$(redirect_target try-root)" == https://guides.iyi.dev/ ]] &&
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/try-root.headers"
 }
 
 check_try_hosting_health() {
-  fetch try-health "https://iyi-try.web.app/health" && [[ "$status" == 200 ]] &&
+  fetch try-health "${1:-https://iyi-try.web.app/health}" && [[ "$status" == 200 ]] &&
     jq -e '.status == "ok"' "$tmp/try-health.body" >/dev/null
 }
 
 check_try_openapi() {
-  fetch try-openapi "https://iyi-try.web.app/openapi.json" && [[ "$status" == 200 ]] &&
+  fetch try-openapi "${1:-https://iyi-try.web.app/openapi.json}" && [[ "$status" == 200 ]] &&
     jq -e '.openapi | type == "string"' "$tmp/try-openapi.body" >/dev/null
 }
 
@@ -168,6 +210,14 @@ smoke() {
   run_check try-root-redirect check_try_root_redirect
   run_check try-health check_try_hosting_health
   run_check try-openapi check_try_openapi
+  run_check permanent-try-root-redirect check_try_root_redirect "https://try.iyi.dev/"
+  run_check permanent-try-health check_try_hosting_health "https://try.iyi.dev/health"
+  run_check permanent-try-openapi check_try_openapi "https://try.iyi.dev/openapi.json"
+  run_check permanent-guides-home check_guides_home "https://guides.iyi.dev/"
+  run_check permanent-guides-versions check_guides_versions "https://guides.iyi.dev/api/v1/versions"
+  run_check identity-permanent-normal check_identity identity-permanent-normal "https://guides.iyi.dev/api/v1/limits"
+  run_check identity-permanent-forged check_identity identity-permanent-forged "https://guides.iyi.dev/api/v1/limits" \
+    -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'
   run_check identity-hosting-normal check_identity identity-hosting-normal "https://iyi-guides.web.app/api/v1/limits"
   run_check identity-hosting-forged check_identity identity-hosting-forged "https://iyi-guides.web.app/api/v1/limits" \
     -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'

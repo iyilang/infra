@@ -16,7 +16,7 @@ Each site has two Firebase Hosting hostnames:
 
 Keep responses on both hostnames for every site marked `noindex` while they are temporary. An `X-Robots-Tag: noindex` response header can cover non-HTML responses as well as pages. Do not rely on a `robots.txt` block as a substitute: a crawler must be able to read the response to see its `noindex` instruction.
 
-The Try root (`/`) is the one exception once public access is enabled. Both Try hostnames answer it with a 302 to `https://guides.iyi.dev/`, and every other Try path keeps answering from the Try service. The public smoke checks that the redirect response carries `X-Robots-Tag: noindex`. Firebase applies the first matching redirect before any rewrite, so a redirect of every path would also hide the Try API, the MCP endpoint, `openapi.json` and the problem pages. The Try service publishes those URLs at its base URL, so links to them depend on it.
+When the public gate is true, the live Hosting deploy publishes the Try root (`/`) redirect to `https://guides.iyi.dev/` before the later Cloud Run IAM grants. Other Try paths still rewrite to the Try service. The public smoke checks the redirect and its noindex header on both the temporary and permanent hostnames, and checks a non-root Try route. Firebase applies redirects before rewrites, so redirecting every path would hide the Try API, MCP endpoint, `openapi.json`, and problem pages.
 
 ## Prepare the custom domains
 

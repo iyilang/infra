@@ -43,7 +43,7 @@ tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iyi-try-recover.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 verdict="$tmp/verdict.json"
 failed=0
-if ! python3 scripts/try-rollout.py recover --verdict "$verdict" "${job[@]}"; then
+if ! IYI_TRY_PUBLIC="$gate" python3 scripts/try-rollout.py recover --verdict "$verdict" "${job[@]}"; then
   failed=1
 fi
 

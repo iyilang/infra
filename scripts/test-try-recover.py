@@ -96,6 +96,26 @@ sys.exit(int(os.environ.get("RECOVER_EXIT", "0")))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(calls, ["recover", "tip", "quarantine"])
 
+    def test_wrapper_passes_validated_gate_to_recovery_child(self):
+        child = self.root / "scripts/try-rollout.py"
+        content = child.read_text()
+        child.write_text(content.replace(
+            'sys.exit(int(os.environ.get("RECOVER_EXIT", "0")))',
+            'assert os.environ.get("IYI_TRY_PUBLIC") == os.environ["EXPECTED_GATE"]\n'
+            'sys.exit(int(os.environ.get("RECOVER_EXIT", "0")))'))
+        for gate_value in ("true", "false"):
+            with self.subTest(gate=gate_value):
+                result, calls, _ = self.run_recovery(
+                    gate='{"public":' + gate_value + '}', EXPECTED_GATE=gate_value, IYI_TRY_PUBLIC="stale")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(calls[0], "recover")
+
+    def test_nonzero_recovery_still_honors_quarantine_verdict(self):
+        value = json.dumps({"quarantine": True, "reason": "rollback incomplete", "unverifiable": ["traffic"]})
+        result, calls, _ = self.run_recovery(VERDICT=value, RECOVER_EXIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(calls, ["recover", "tip", "quarantine"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

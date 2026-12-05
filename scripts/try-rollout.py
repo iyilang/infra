@@ -62,7 +62,8 @@ def short_revision(value):
 def mask(value):
     if not isinstance(value, str) or not value or "\n" in value or "\r" in value:
         raise Refused("invalid sensitive value")
-    print("::add-mask::" + value, file=sys.stderr, flush=True)
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::add-mask::" + value, file=sys.stderr, flush=True)
 
 
 def mask_record(value):
@@ -161,7 +162,7 @@ class Cloud:
     def json(self, method, url, body=None):
         headers, data = self.request(method, url, body)
         try:
-            return (json.loads(data) if data else {}), headers
+            return json.loads(data), headers
         except (UnicodeError, ValueError):
             raise CloudError("cloud response is not JSON") from None
 
@@ -397,7 +398,8 @@ def desired_fields(service, fields):
             if service.get("traffic") != value:
                 return False
             if value == [latest_target()]:
-                if any(tag for _, _, tag in signature(service)):
+                latest = short_revision(service.get("latestReadyRevision"))
+                if not latest or signature(service) != [(latest, 100, None)]:
                     return False
             elif signature(service) != [(value[0]["revision"], 100, None)]:
                 return False
@@ -447,12 +449,15 @@ class Rollout:
         gate = self.gate_value()
         if not self.enabled or not gate:
             return "closed", True
+        fronts = self.fronts()
+        if all(state in ("CLOSED", "ABSENT") for state in fronts):
+            return "closed", True
         active, _ = self.cloud.get_object(ACTIVE)
         if active is not None:
             raise Refused("active release requires reconciliation")
         if self.unpin_names():
             raise Refused("unpin requires reconciliation")
-        if self.fronts() != ["OPEN_SINGLE", "OPEN_SINGLE"]:
+        if fronts != ["OPEN_SINGLE", "OPEN_SINGLE"]:
             return "closed", True
         runner = self.cloud.service(SERVICES[0])
         proof = self.cloud.service(PROOF)
@@ -637,13 +642,14 @@ class Rollout:
         history_name = "try-release/history/" + self.record["tx"] + ".json"
         recorded, _ = self.cloud.get_object(history_name)
         if recorded is not None:
+            outcome = recorded.get("outcome")
             expected = copy.deepcopy(self.record)
-            expected["outcome"] = "rolled-back"
-            if recorded != expected:
-                raise Contention("rollback history differs from active release")
+            expected["outcome"] = outcome
+            if outcome not in ("rolled-back", "superseded") or recorded != expected:
+                raise Contention("release history differs from active release")
             self.cloud.delete_object(ACTIVE, self.generation)
             self.record, self.generation = None, 0
-            return verdict(reason="rollback completed")
+            return verdict(reason="rollback completed" if outcome == "rolled-back" else "superseded bookkeeping completed")
         if self.record.get("state") not in ("planned", "staged", "releasing", "rolling-back", "rollback-incomplete"):
             raise Refused("unknown release state")
         services = {}
@@ -721,7 +727,10 @@ class Rollout:
         history, _ = self.cloud.get_object("try-release/history/" + self.tx + ".json")
         if history and history.get("outcome") == "committed":
             return verdict(reason="release already committed")
-        return verdict(not self.enabled or not self.gate_value(), "no active release")
+        mode = self.env.get("IYI_TRY_MODE", "")
+        if mode not in ("", "closed", "zero-downtime", "disabled"):
+            raise Refused("release mode is unknown")
+        return verdict(mode == "closed" or not self.enabled or not self.gate_value(), "no active release")
 
     def unpin_names(self):
         names = self.cloud.list_objects(UNPIN_PREFIX)
@@ -766,6 +775,20 @@ class Rollout:
             return verdict(True, "incomplete unpin requires closed convergence")
         return result
 
+    def validate_unpin_service(self, name, service, active):
+        if not settled(service):
+            raise Refused("service is not settled")
+        candidate = active["services"][name].get("candidate") if active else None
+        for revision, _, tag in signature(service):
+            if tag and (not isinstance(candidate, dict) or candidate.get("revision") != revision or
+                        candidate.get("tag") != tag):
+                raise Refused("unknown traffic tag")
+        if name == SERVICES[0] and service.get("customAudiences", []):
+            saved = active.get("runner_audience") if active else None
+            value = saved.get("value") if isinstance(saved, dict) else None
+            if not value or service["customAudiences"] != [value]:
+                raise Refused("unknown runner audience")
+
     def unpin(self):
         if not self.ready:
             return
@@ -775,25 +798,18 @@ class Rollout:
         if active and active.get("state") == "committed":
             self.bookkeeping()
             active = None
-        plans = []
+        plans, expected_etags = [], {}
         for name in SERVICES:
             service = self.cloud.service(name)
             if service is None:
                 continue
-            if not settled(service):
-                raise Refused("service is not settled")
-            candidate = active["services"][name].get("candidate") if active else None
-            for revision, _, tag in signature(service):
-                if tag and (not isinstance(candidate, dict) or candidate.get("revision") != revision or
-                            candidate.get("tag") != tag):
-                    raise Refused("unknown traffic tag")
+            self.validate_unpin_service(name, service, active)
+            if not status_entries(service) and short_revision(service.get("latestReadyRevision")):
+                raise Refused("ready service has no observed traffic")
+            expected_etags[name] = service.get("etag")
             if status_entries(service) and not desired_fields(service, {"traffic": [latest_target()]}):
                 plans.append((name, {"traffic": [latest_target()]}))
             if name == SERVICES[0] and service.get("customAudiences", []):
-                saved = active.get("runner_audience") if active else None
-                value = saved.get("value") if isinstance(saved, dict) else None
-                if not value or service["customAudiences"] != [value]:
-                    raise Refused("unknown runner audience")
                 plans.append((name, {"customAudiences": []}))
         # This short-lived CAS object is the durable intent when closed mode has no active release.
         name = UNPIN_PREFIX + self.tx + ".json"
@@ -807,15 +823,18 @@ class Rollout:
             if any(x not in ("CLOSED", "ABSENT") for x in self.fronts()):
                 raise Refused("front opened during unpin")
             service = self.cloud.settle(service_name)
-            if not service.get("etag"):
-                raise Refused("service etag unavailable")
+            if not service.get("etag") or service["etag"] != expected_etags[service_name]:
+                raise Contention("Cloud Run service changed since unpin preflight")
+            self.validate_unpin_service(service_name, service, active)
             step = {"service": service_name, "fields": fields, "etag_before": service["etag"], "status": "intent"}
             pending["steps"].append(step)
             generation = self.write_cas(name, pending, generation)
             operation = self.cloud.patch(service_name, fields, service["etag"])
             self.cloud.wait_operation(operation)
-            if not desired_fields(self.cloud.settle(service_name), fields):
+            updated = self.cloud.settle(service_name)
+            if not desired_fields(updated, fields):
                 raise Refused("unpin write did not reach desired state")
+            expected_etags[service_name] = updated.get("etag")
             step["status"] = "done"
             generation = self.write_cas(name, pending, generation)
         if plans:

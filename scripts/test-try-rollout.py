@@ -5,9 +5,11 @@ import copy
 import importlib.util
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("rollout", Path(__file__).with_name("try-rollout.py"))
 r = importlib.util.module_from_spec(spec)
@@ -457,7 +459,7 @@ class RolloutTests(unittest.TestCase):
         self.cloud.services[r.FRONTS[0]]["trafficStatuses"].append(
             {"revision": "candidate", "percent": 0, "tag": tag})
         output, errors = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             result = r.main(["status", "--json"], cloud=self.cloud, env=self.env, root=self.root)
         self.assertEqual(result, 0)
         self.assertEqual(json.loads(output.getvalue())["services"][r.FRONTS[0]]["tags"], 1)
@@ -529,6 +531,219 @@ class RolloutTests(unittest.TestCase):
     def test_latest_created_runner_that_never_became_ready_forces_closed(self):
         self.cloud.services[r.SERVICES[0]]["latestCreatedRevision"] = r.SERVICES[0] + "-unready"
         self.assertEqual(self.driver.classify()[0], "closed")
+
+    def test_quarantined_incomplete_rollback_can_enter_closed_mode(self):
+        self.store_record(self.promoted_record(tx="99-1"))
+        self.cloud.fail_patch = True
+        self.assertTrue(self.driver.reconcile()["quarantine"])
+        self.close_fronts()
+        self.assertEqual(self.driver.classify(), ("closed", True))
+        self.cloud.fail_patch = False
+        self.driver.unpin()
+        self.assertIsNone(self.cloud.get_object(r.ACTIVE)[0])
+        self.assertEqual(self.cloud.get_object("try-release/history/99-1.json")[0]["outcome"], "superseded")
+
+    def test_quarantined_incomplete_unpin_can_enter_closed_mode(self):
+        front = r.FRONTS[0]
+        self.cloud.services[front]["traffic"] = [r.revision_target(front + "-old")]
+        intent = {"schema": "iyi-try-unpin/v1", "tx": "99-1", "steps": [
+            {"service": front, "fields": {"traffic": [r.latest_target()]}, "etag_before": "e1", "status": "intent"}]}
+        self.cloud.put_object(r.UNPIN_PREFIX + "99-1.json", intent, 0)
+        self.assertTrue(self.driver.reconcile()["quarantine"])
+        self.close_fronts()
+        self.assertEqual(self.driver.classify(), ("closed", True))
+        self.driver.unpin()
+        self.assertFalse(self.cloud.list_objects(r.UNPIN_PREFIX))
+
+    def test_no_record_closed_mode_requests_quarantine_with_flags_true(self):
+        self.env["IYI_TRY_MODE"] = "closed"
+        self.assertTrue(self.reload().recover()["quarantine"])
+
+    def test_no_record_zero_downtime_mode_does_not_quarantine(self):
+        self.env["IYI_TRY_MODE"] = "zero-downtime"
+        self.assertFalse(self.reload().recover()["quarantine"])
+
+    def test_no_record_unknown_mode_is_refused(self):
+        self.env["IYI_TRY_MODE"] = "misspelled"
+        with self.assertRaises(r.Refused):
+            self.reload().recover()
+
+    def test_closed_mode_preserves_committed_history(self):
+        self.env["IYI_TRY_MODE"] = "closed"
+        self.cloud.put_object("try-release/history/123-1.json", {"outcome": "committed"}, 0)
+        self.assertFalse(self.reload().recover()["quarantine"])
+
+    def test_interrupted_superseded_archive_finishes_without_traffic_write(self):
+        record = handwritten_record(tx="99-1", state="rollback-incomplete")
+        self.store_record(record)
+        archived = copy.deepcopy(record)
+        archived["outcome"] = "superseded"
+        self.cloud.put_object("try-release/history/99-1.json", archived, 0)
+        self.cloud.calls.clear()
+        self.assertFalse(self.driver.reconcile()["unverifiable"])
+        self.assertIsNone(self.cloud.get_object(r.ACTIVE)[0])
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
+
+    def test_unpin_refuses_foreign_tag_added_before_fresh_etag(self):
+        self.close_fronts()
+        name = r.FRONTS[0]
+        self.cloud.services[name]["traffic"] = [r.revision_target(name + "-old")]
+        original = self.cloud.settle
+        changed = False
+        def racing_settle(service_name):
+            nonlocal changed
+            if service_name == name and not changed:
+                changed = True
+                service = self.cloud.services[name]
+                service["etag"] = "new-etag"
+                service["trafficStatuses"].append({"revision": "foreign", "percent": 0, "tag": "t" + "d" * 24})
+            return original(service_name)
+        self.cloud.settle = racing_settle
+        with self.assertRaises(r.Refused):
+            self.driver.unpin()
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
+
+    def test_unpin_refuses_foreign_audience_added_before_fresh_etag(self):
+        self.close_fronts()
+        name = r.SERVICES[0]
+        self.cloud.services[name]["traffic"] = [r.revision_target(name + "-old")]
+        original = self.cloud.settle
+        changed = False
+        def racing_settle(service_name):
+            nonlocal changed
+            if service_name == name and not changed:
+                changed = True
+                self.cloud.services[name]["etag"] = "new-etag"
+                self.cloud.services[name]["customAudiences"] = ["https://foreign.example"]
+            return original(service_name)
+        self.cloud.settle = racing_settle
+        with self.assertRaises(r.Refused):
+            self.driver.unpin()
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
+
+    def test_empty_cloud_json_refuses_object_listing(self):
+        cloud = r.Cloud()
+        cloud.request = lambda *args, **kwargs: ({}, b"")
+        with self.assertRaises(r.CloudError):
+            cloud.list_objects(r.UNPIN_PREFIX)
+
+    def test_empty_cloud_json_refuses_iam_read(self):
+        cloud = r.Cloud()
+        cloud.request = lambda *args, **kwargs: ({}, b"")
+        with self.assertRaises(r.CloudError):
+            cloud.iam(r.FRONTS[0])
+
+    def test_nonempty_empty_json_object_remains_valid(self):
+        cloud = r.Cloud()
+        cloud.request = lambda *args, **kwargs: ({}, b"{}")
+        self.assertEqual(cloud.list_objects(r.UNPIN_PREFIX), [])
+        self.assertEqual(cloud.iam(r.FRONTS[0]), {})
+
+    def test_unpin_retains_intent_when_latest_has_no_observed_target(self):
+        self.close_fronts()
+        name = r.FRONTS[0]
+        self.cloud.services[name]["traffic"] = [r.revision_target(name + "-old")]
+        original = self.cloud.patch
+        def missing_status(service_name, fields, etag):
+            operation = original(service_name, fields, etag)
+            self.cloud.services[service_name]["trafficStatuses"] = []
+            return operation
+        self.cloud.patch = missing_status
+        with self.assertRaises(r.Refused):
+            self.driver.unpin()
+        self.assertTrue(self.cloud.list_objects(r.UNPIN_PREFIX))
+
+    def test_reconcile_retains_unpin_intent_without_observed_latest(self):
+        self.close_fronts()
+        name = r.FRONTS[0]
+        self.cloud.services[name]["trafficStatuses"] = []
+        intent = {"schema": "iyi-try-unpin/v1", "tx": "99-1", "steps": [
+            {"service": name, "fields": {"traffic": [r.latest_target()]}, "etag_before": "e1", "status": "intent"}]}
+        key = r.UNPIN_PREFIX + "99-1.json"
+        self.cloud.put_object(key, intent, 0)
+        self.assertTrue(self.driver.reconcile()["quarantine"])
+        self.assertIsNotNone(self.cloud.get_object(key)[0])
+
+    def test_local_status_never_prints_tag_or_uri(self):
+        tag = "t" + "e" * 24
+        uri = "https://private-tag.example"
+        self.cloud.services[r.FRONTS[0]]["trafficStatuses"].append(
+            {"revision": "candidate", "percent": 0, "tag": tag, "uri": uri})
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            result = r.main(["status", "--json"], cloud=self.cloud, env=self.env, root=self.root)
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue())["services"][r.FRONTS[0]]["tags"], 1)
+        self.assertNotIn(tag, errors.getvalue())
+        self.assertNotIn(uri, errors.getvalue())
+
+    def test_pin_readback_failure_is_not_accepted(self):
+        original = self.cloud.patch
+        def stale_config(service_name, fields, etag):
+            operation = original(service_name, fields, etag)
+            self.cloud.services[service_name]["traffic"] = [r.latest_target()]
+            return operation
+        self.cloud.patch = stale_config
+        with self.assertRaises(r.Refused):
+            self.driver.begin()
+
+    def test_rollback_readback_failure_keeps_active_record(self):
+        self.store_record(self.promoted_record())
+        original = self.cloud.patch
+        def stale_config(service_name, fields, etag):
+            operation = original(service_name, fields, etag)
+            self.cloud.services[service_name]["traffic"] = [r.latest_target()]
+            return operation
+        self.cloud.patch = stale_config
+        self.assertTrue(self.driver.recover()["unverifiable"])
+        self.assertIsNotNone(self.cloud.get_object(r.ACTIVE)[0])
+
+    def test_unpin_rechecks_closed_fronts_after_saving_intent(self):
+        self.close_fronts()
+        name = r.FRONTS[0]
+        self.cloud.services[name]["traffic"] = [r.revision_target(name + "-old")]
+        original = self.cloud.put_object
+        def reopen_after_intent(key, value, generation):
+            result = original(key, value, generation)
+            if key.startswith(r.UNPIN_PREFIX) and not value["steps"]:
+                self.cloud.policies[name] = policy("allUsers")
+            return result
+        self.cloud.put_object = reopen_after_intent
+        with self.assertRaises(r.Refused):
+            self.driver.unpin()
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
+
+    def test_unpin_keeps_active_if_ready_front_has_no_traffic_status(self):
+        self.close_fronts()
+        self.store_record(handwritten_record())
+        self.cloud.services[r.FRONTS[0]]["trafficStatuses"] = []
+        with self.assertRaises(r.Refused):
+            self.driver.unpin()
+        self.assertIsNotNone(self.cloud.get_object(r.ACTIVE)[0])
+
+    def test_unpin_converges_observed_traffic_to_latest_ready_revision(self):
+        self.close_fronts()
+        name = r.FRONTS[0]
+        self.cloud.services[name]["latestReadyRevision"] = name + "-new"
+        self.cloud.services[name]["latestCreatedRevision"] = name + "-new"
+        self.driver.unpin()
+        self.assertEqual(self.cloud.services[name]["trafficStatuses"], [{"revision": name + "-new", "percent": 100}])
+        self.assertTrue(any(call[0] == "patch" and call[1] == name for call in self.cloud.calls))
+
+    def test_unpin_updates_etag_between_owned_runner_writes(self):
+        self.close_fronts()
+        record = handwritten_record()
+        audience = "https://owned-runner.example"
+        record["runner_audience"] = {"value": audience}
+        self.store_record(record)
+        runner = self.cloud.services[r.SERVICES[0]]
+        runner["traffic"] = [r.revision_target(r.SERVICES[0] + "-old")]
+        runner["customAudiences"] = [audience]
+        self.driver.unpin()
+        writes = [call for call in self.cloud.calls if call[0] == "patch" and call[1] == r.SERVICES[0]]
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(runner["traffic"], [r.latest_target()])
+        self.assertEqual(runner["customAudiences"], [])
 
 
 if __name__ == "__main__":

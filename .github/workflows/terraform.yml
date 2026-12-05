@@ -57,7 +57,9 @@ jobs:
           stoop run -- python3 scripts/test-runner-recovery-bootstrap.py
           stoop run -- python3 scripts/test-terraform-state.py
           stoop run -- python3 scripts/test-newsletter-credential.py
-          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh
+          stoop run -- python3 scripts/test-try-rollout.py
+          stoop run -- python3 scripts/test-try-recover.py
+          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/try-recover.sh
 
   build:
     runs-on: ubuntu-latest

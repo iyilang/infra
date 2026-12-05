@@ -24,10 +24,12 @@ for value in (None, [], {}, {"public": 0}, {"public": 1}, {"public": "true"},
     assert not valid_gate(value), ("malformed gate must be refused", value)
 
 preview = json.loads((ROOT / "hosting/try.firebase.json").read_text(encoding="utf-8"))
-live = json.loads((ROOT / "hosting/try-public.firebase.json").read_text(encoding="utf-8"))
-assert live["hosting"].pop("redirects") == [{"source": "/", "destination": "https://guides.iyi.dev/", "type": 302}], (
-    "the live Try configuration may add only a root redirect to Guides")
-assert live == preview, "the live Try configuration must otherwise match the preview configuration"
+for filename, destination in (("try-public.firebase.json", "https://iyi-guides.web.app/"),
+                              ("try-public-permanent.firebase.json", "https://guides.iyi.dev/")):
+    live = json.loads((ROOT / "hosting" / filename).read_text(encoding="utf-8"))
+    assert live["hosting"].pop("redirects") == [{"source": "/", "destination": destination, "type": 302}], (
+        "the live Try configuration may add only a root redirect to its configured Guides origin")
+    assert live == preview, "the live Try configuration must otherwise match the preview configuration"
 
 GH = '''#!/usr/bin/env python3
 import json, os, pathlib, sys
@@ -202,7 +204,8 @@ if host == "firebasehosting.googleapis.com":
             "name": f"sites/{site}/channels/live/releases/release1", "type": "DEPLOY",
             "version": {"name": f"sites/{site}/versions/v1"}}})
     elif path.endswith("/customDomains"):
-        body = json.dumps({"customDomains": [{"name": f"projects/iyi-lang/sites/{site}/customDomains/{domain}"}]})
+        body = json.dumps({"customDomains": [{"name": f"projects/iyi-lang/sites/{site}/customDomains/{domain}",
+                                              "ownershipState": os.environ.get("DOMAIN_OWNERSHIP", "OWNERSHIP_ACTIVE")}]})
     else:
         sys.exit(2)
 elif host == "runner-test.run.app":
@@ -245,7 +248,7 @@ elif host in ("iyi-try.web.app", "iyi-try.firebaseapp.com", "try.iyi.dev"):
         status = 404
     elif path == "/":
         status = 302
-        destination = os.environ.get("REDIRECT_LOCATION", "https://guides.iyi.dev/")
+        destination = os.environ.get("REDIRECT_LOCATION", "https://iyi-guides.web.app/")
         if host == os.environ.get("BAD_REDIRECT_HOST"):
             destination = "https://try.iyi.dev/"
         headers = ["HTTP/2 302", "location: " + destination, "x-robots-tag: noindex, nofollow"]
@@ -304,11 +307,16 @@ with tempfile.TemporaryDirectory() as directory:
         "TF_VAR_try_daily_runner_seconds": "36000", "IYI_TRY_PUBLIC_WAIT": "0", "IYI_TRY_QUARANTINE_WAIT": "0",
     }
 
-    def run(mode, public=(), runner_public="", **extra):
+    base.pop("TF_VAR_public_base_urls", None)
+    permanent = {"iyi-guides": "https://guides.iyi.dev", "iyi-try": "https://try.iyi.dev"}
+
+    def run(mode, public=(), runner_public="", *, custom=False, **extra):
         state_path.write_text(json.dumps({"public": list(public), "runner_public": runner_public,
                                           "main_checks": 0, "hosting_closed": []}), encoding="utf-8")
         calls.write_text("", encoding="utf-8")
-        result = subprocess.run(["bash", str(script), mode], cwd=ROOT, env=base | extra,
+        options = {"TF_VAR_public_base_urls": json.dumps(permanent),
+                   "REDIRECT_LOCATION": "https://guides.iyi.dev/"} if custom else {}
+        result = subprocess.run(["bash", str(script), mode], cwd=ROOT, env=base | options | extra,
                                 capture_output=True, text=True)
         return result, calls.read_text(encoding="utf-8"), json.loads(state_path.read_text(encoding="utf-8"))
 
@@ -453,9 +461,43 @@ with tempfile.TemporaryDirectory() as directory:
     result, log, state = run("open", FAIL_POLICY_ONCE="iyi-try")
     assert_contained(result, log, state)
 
-    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"])
+    result, log, state = run("open", FAIL_GRANT_SERVICE="iyi-guides", DOMAIN_OWNERSHIP="OWNERSHIP_MISSING",
+                             DNS_FAIL_HOST="try.iyi.dev", DNS_FAIL_PERSISTENT="true")
+    assert_contained(result, log, state)
+    assert "Skipping custom domain try.iyi.dev for iyi-try (OWNERSHIP_MISSING)." in result.stderr
+    result, log, state = run("open", FAIL_GRANT_SERVICE="iyi-guides", DOMAIN_OWNERSHIP="OWNERSHIP_ACTIVE",
+                             DNS_FAIL_HOST="try.iyi.dev", DNS_FAIL_PERSISTENT="true")
+    assert result.returncode != 0 and state["public"] == [] and "quarantine failed" in result.stderr, (
+        "an unreachable active domain must fail containment verification", log, result.stderr)
+
+    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], DNS_FAIL_HOST="try.iyi.dev",
+                         DNS_FAIL_PERSISTENT="true")
+    assert result.returncode == 0 and "Public Try smoke passed" in result.stdout, (result.stdout, result.stderr)
+    assert "https://guides.iyi.dev/" not in log and "https://try.iyi.dev/" not in log, log
+    for url in ("https://iyi-guides.web.app/", "https://iyi-guides.web.app/api/v1/versions",
+                "https://iyi-guides.web.app/api/v1/limits", "https://iyi-try.web.app/",
+                "https://iyi-try.web.app/health", "https://iyi-try.web.app/openapi.json"):
+        assert url in log, ("default smoke must request every Hosting visitor path", url, log)
+    for extra, failure in (
+        ({"REDIRECT_LOCATION": "https://guides.iyi.dev/"}, "try-root-redirect"),
+        ({"BAD_REDIRECT_HOST": "iyi-try.web.app"}, "try-root-redirect"),
+        ({"DUPLICATE_REDIRECT_HOST": "iyi-try.web.app"}, "try-root-redirect"),
+        ({"NO_NOINDEX_HOST": "iyi-try.web.app"}, "try-root-redirect"),
+        ({"NO_NOINDEX_HOST": "iyi-guides.web.app"}, "guides-home"),
+        ({"RUNNER_POST_STATUS": "200"}, "runner-refused"),
+        ({"SPOOF_DIRECT": "true"}, "identity-direct-forged"),
+        ({"SPOOF_HOSTING": "true"}, "identity-hosting-forged"),
+    ):
+        result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], **extra)
+        assert result.returncode != 0 and f"Public check {failure} failed." in result.stderr, (
+            "a broken default path must fail the smoke", extra, log, result.stderr)
+    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"],
+                         TF_VAR_public_base_urls='{"iyi-guides":"https://guides.iyi.dev"}')
+    assert result.returncode != 0 and not log, ("invalid origins must refuse before cloud calls", log)
+
+    result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], custom=True)
     assert result.returncode == 0 and "Public Try smoke passed" in result.stdout, (
-        "the anonymous smoke must pass when both fronts are open", result.stdout, result.stderr)
+        "custom-origin smoke must pass when both fronts are open", result.stdout, result.stderr)
     for url in ("https://try.iyi.dev/", "https://try.iyi.dev/health", "https://try.iyi.dev/openapi.json",
                 "https://guides.iyi.dev/", "https://guides.iyi.dev/api/v1/versions", "https://guides.iyi.dev/api/v1/limits"):
         assert url in log, ("the smoke must request the permanent visitor path", url, log)
@@ -467,6 +509,7 @@ with tempfile.TemporaryDirectory() as directory:
     for extra, failure in (
         ({"RUNNER_POST_STATUS": "200"}, "runner-refused"),
         ({"REDIRECT_LOCATION": "https://try.iyi.dev/"}, "try-root-redirect"),
+        ({"REDIRECT_LOCATION": "https://iyi-guides.web.app/"}, "try-root-redirect"),
         ({"BAD_REDIRECT_HOST": "try.iyi.dev"}, "permanent-try-root-redirect"),
         ({"DUPLICATE_REDIRECT_HOST": "try.iyi.dev"}, "permanent-try-root-redirect"),
         ({"TRY_HEALTH_STATUS": "503"}, "permanent-try-health"),
@@ -479,7 +522,7 @@ with tempfile.TemporaryDirectory() as directory:
         ({"SPOOF_HOSTING": "true"}, "identity-hosting-forged"),
         ({"SPOOF_PERMANENT": "true"}, "identity-permanent-forged"),
     ):
-        result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], **extra)
+        result, log, _ = run("smoke", public=["iyi-try", "iyi-guides"], custom=True, **extra)
         assert result.returncode != 0 and f"Public check {failure} failed." in result.stderr, (
             "a bad public path must fail the smoke", extra, log, result.stderr)
     result, log, _ = run("smoke", public=[])
@@ -488,13 +531,13 @@ with tempfile.TemporaryDirectory() as directory:
 
     for extra in ({"DNS_FAIL_HOST": "try.iyi.dev"}, {"DNS_FAIL_HOST": "guides.iyi.dev"},
                   {"GUIDES_DEST_STATUS": "503"}, {"TRY_OPENAPI_STATUS": "503"}):
-        result, log, state = run("open", **extra)
+        result, log, state = run("open", custom=True, **extra)
         assert_contained(result, log, state)
 
     for extra in ({"DNS_FAIL_HOST": "try.iyi.dev", "DNS_FAIL_PERSISTENT": "true"},
                   {"FAIL_GRANT_SERVICE": "iyi-guides", "CACHE_HIT_HOST": "iyi-guides.web.app"}):
-        result, log, state = run("open", **extra)
+        result, log, state = run("open", custom=True, **extra)
         assert result.returncode != 0 and state["public"] == [] and "quarantine failed" in result.stderr, (
             "unproven or cached refusal must report containment failure", extra, log, result.stderr)
 
-print("Public Try checks main before each grant, contains failures, and verifies the permanent visitor path.")
+print("Public Try checks main before each grant, contains failures, and verifies default and custom visitor paths.")

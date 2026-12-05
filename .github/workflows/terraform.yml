@@ -39,6 +39,7 @@ jobs:
           python3 scripts/check-bootstrap-gcloud-help.py
           python3 scripts/test-bootstrap-check.py
           python3 scripts/test-sanitized-log.py
+          python3 scripts/test-public-bases.py
           python3 scripts/test-try-readiness.py
           python3 scripts/test-try-private-proof.py
           python3 scripts/test-try-quarantine.py
@@ -50,7 +51,7 @@ jobs:
           python3 scripts/test-runner-recovery-bootstrap.py
           python3 scripts/test-terraform-state.py
           python3 scripts/test-newsletter-credential.py
-          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/try-public.sh scripts/try-quarantine.sh
+          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh
 
   build:
     runs-on: ubuntu-latest
@@ -383,17 +384,19 @@ jobs:
             echo '::error::The public gate is set, but Try accounts are not ready.'
             exit 1
           fi
-          if [[ "$public" == true ]]; then
+          bases=$(bash scripts/public-bases.sh) || exit 1
+          read -r base_mode _ <<<"$bases"
+          if [[ "$base_mode" == custom ]]; then
             if [[ "$TF_VAR_custom_domains_enabled" != true ]] &&
                ! jq -e 'type == "object" and keys == ["sites"] and (.sites | type == "array") and
                  ((["iyi-guides", "iyi-try"] - .sites) == [])' deploy/custom-domains.json >/dev/null; then
-              echo '::error::The public gate requires both selected custom domains.'; exit 1
+              echo '::error::Custom Try and Guides origins require both selected custom domains.'; exit 1
             fi
-            jq -e '.["iyi-guides"] == "https://guides.iyi.dev" and .["iyi-try"] == "https://try.iyi.dev"' \
-              <<<"$TF_VAR_public_base_urls" >/dev/null || {
-                echo '::error::The public gate requires both permanent base URLs.'; exit 1;
-              }
+            # Runs whatever the public gate says. Custom origins change GUIDES_URL and TRY_URL
+            # when Terraform applies, and this step runs before any Terraform step.
+            bash scripts/public-bases.sh active
           fi
+          echo "Try and Guides public bases: $bases"
           printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
       - name: Close Try and Guides to anonymous callers before deploy
         env:

@@ -2,6 +2,7 @@
 """Exercise the Try/Guides readiness switch without contacting cloud services."""
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -48,7 +49,9 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
         "TF_VAR_service_images": IMAGES,
     }
 
-    def run(script, ready, *, fail_curl=False, public="false", proof=False):
+    env.pop("TF_VAR_public_base_urls", None)
+
+    def run(script, ready, *, fail_curl=False, public="false", proof=False, bases=None):
         calls.write_text("", encoding="utf-8")
         result = subprocess.run(
             ["bash", str(ROOT / "scripts" / script)], cwd=ROOT,
@@ -56,7 +59,8 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
                        "IYI_TRY_PROOF_MODE": str(proof).lower(),
                        "IYI_TRY_PROOF_URL": "https://iyi-try--preview.web.app",
                        "IYI_GUIDES_PROOF_URL": "https://iyi-guides--preview.web.app",
-                       "MOCK_FAIL_CURL": str(fail_curl).lower()},
+                       "MOCK_FAIL_CURL": str(fail_curl).lower()} |
+                ({"TF_VAR_public_base_urls": json.dumps(bases)} if bases is not None else {}),
             capture_output=True, text=True,
         )
         return result, calls.read_text(encoding="utf-8")
@@ -83,6 +87,32 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
         "the public gate must publish the live Guides and the redirecting Try configurations", log)
     assert "--config hosting/try.firebase.json" not in log, (
         "the preview configuration for Try must never become the live configuration", log)
+    assert "--config hosting/try-public-permanent.firebase.json" not in log
+    permanent = {"iyi-guides": "https://guides.iyi.dev", "iyi-try": "https://try.iyi.dev"}
+    result, log = run("deploy.sh", "true", public="true", bases=permanent)
+    assert result.returncode == 0 and "--config hosting/try-public-permanent.firebase.json" in log, (
+        "permanent origins must select the corresponding Try redirect", result.stderr, log)
+    assert "--config hosting/try-public.firebase.json" not in log
+    result, log = run("deploy.sh", "true", public="true", bases={"iyi-guides": "https://guides.iyi.dev"})
+    assert result.returncode != 0 and "gcloud run services describe iyi-try " not in log and \
+        "--config hosting/try-public" not in log, ("invalid origins must refuse Try publishing", log)
+
+    config = ROOT / "hosting/try-public.firebase.json"
+    fixture = tmp / "redirect-mutation"
+    (fixture / "scripts").mkdir(parents=True)
+    (fixture / "hosting").mkdir()
+    shutil.copy2(ROOT / "scripts/public-bases.sh", fixture / "scripts/public-bases.sh")
+    bad_config = json.loads(config.read_text(encoding="utf-8"))
+    bad_config["hosting"]["redirects"][0]["destination"] = "https://guides.iyi.dev/"
+    (fixture / "hosting/try-public.firebase.json").write_text(json.dumps(bad_config), encoding="utf-8")
+    (fixture / "hosting/guides.firebase.json").write_bytes((ROOT / "hosting/guides.firebase.json").read_bytes())
+    calls.write_text("", encoding="utf-8")
+    result = subprocess.run(["bash", str(ROOT / "scripts/deploy.sh")], cwd=fixture,
+                            env=env | {"TF_VAR_try_accounts_ready": "true", "IYI_TRY_PUBLIC": "true"},
+                            capture_output=True, text=True)
+    assert result.returncode != 0 and "Try redirect must point" in result.stderr and \
+        "gcloud run services describe iyi-try " not in calls.read_text(encoding="utf-8"), (
+            "a redirect configuration targeting the wrong Guides host must be rejected", result.stderr)
     result, log = run("deploy.sh", "true", public="maybe")
     assert result.returncode != 0 and " deploy --only hosting " not in log, (
         "a gate that is neither true nor false must refuse to publish", log)

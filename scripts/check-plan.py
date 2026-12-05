@@ -228,11 +228,17 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         if kind == "google_firebase_hosting_custom_domain":
             site = after.get("site_id")
             unknown = change.get("after_unknown", {})
+            redirect = after.get("redirect_target")
+            before = change.get("before")
+            persisted_empty = (
+                actions in (["no-op"], ["update"]) and isinstance(before, dict) and
+                before.get("redirect_target") == "" and redirect == ""
+            )
             if (not isinstance(site, str) or site not in CUSTOM_DOMAINS or
                     after.get("custom_domain") != CUSTOM_DOMAINS.get(site) or
                     resource.get("address") != f'google_firebase_hosting_custom_domain.sites["{site}"]' or
                     after.get("project") != "iyi-lang" or after.get("deletion_policy") != "PREVENT" or
-                    after.get("wait_dns_verification") is not False or after.get("redirect_target") is not None or
+                    after.get("wait_dns_verification") is not False or (redirect is not None and not persisted_empty) or
                     not isinstance(unknown, dict) or any(
                         unknown.get(field, False) is not False for field in
                         ("site_id", "custom_domain", "project", "deletion_policy", "wait_dns_verification", "redirect_target")

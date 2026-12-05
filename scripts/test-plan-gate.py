@@ -303,6 +303,37 @@ for domain_site in module.CUSTOM_DOMAINS:
     for action in ("create", "no-op", "update"):
         assert not module.check(custom_domain_plan(domain_site, (action,))), (domain_site, action)
 
+# The provider persists an unset redirect as an empty string after creation.
+for domain_site in module.CUSTOM_DOMAINS:
+    for action in ("no-op", "update"):
+        candidate = custom_domain_plan(domain_site, (action,))
+        change = candidate["resource_changes"][0]["change"]
+        change["after"]["redirect_target"] = ""
+        change["before"] = copy.deepcopy(change["after"])
+        assert not module.check(candidate), ("unchanged empty redirect", domain_site, action)
+        change["after_unknown"] = {"redirect_target": True}
+        assert module.check(candidate), ("unknown redirect", domain_site, action)
+        change.pop("after_unknown")
+        change["after"]["deletion_policy"] = "ABANDON"
+        assert module.check(candidate), ("empty redirect must not bypass deletion policy", domain_site, action)
+
+for action in ("create", "no-op", "update"):
+    candidate = custom_domain_plan("iyi-guides", (action,))
+    change = candidate["resource_changes"][0]["change"]
+    change["after"]["redirect_target"] = ""
+    assert module.check(candidate), ("empty redirect without persisted before-state", action)
+
+for before, after in (
+    ("", "https://example.test"), ("https://example.test", ""),
+    (False, False), (0, 0), ([], []),
+):
+    candidate = custom_domain_plan("iyi-guides", ("update",))
+    change = candidate["resource_changes"][0]["change"]
+    change["before"] = copy.deepcopy(change["after"])
+    change["before"]["redirect_target"] = before
+    change["after"]["redirect_target"] = after
+    assert module.check(candidate), ("unexpected redirect transition", before, after)
+
 for field, value in (
     ("project", "another-project"), ("site_id", "iyi-packs"),
     ("custom_domain", "other.iyi.dev"), ("deletion_policy", "ABANDON"),

@@ -71,12 +71,50 @@ fetch /docs-assets/docs.css 200
 content_type /docs-assets/docs.css text/css
 grep -Fq '@font-face' "$tmp/body" || fail 'Docs stylesheet is missing.'
 
-# A renderer-generated 404 must not be confused with bytes from the store.
-for path in /current /index/x /exports/x /builds/x; do
-  fetch "$path" 404
-  content_type "$path" text/html
-  grep -Fq "<p class=\"build-state-copy\">No module at ${path#/}.</p>" "$tmp/body" ||
-    fail "Docs $path did not return the renderer's 404 page."
+# Derive the real baked object paths from the renderer's authenticated index.
+fetch /std/-/exports.json 200
+content_type /std/-/exports.json application/json
+store=$(jq -er '
+  [.objects[]?.path] as $objects
+  | [.std.modules[]? | select(.module == "std/json")] as $records
+  | .std.exports["std/json"] as $export
+  | select((.generation | type == "string" and test("^std-[0-9a-f]{64}$"))
+      and .compiler.version == "0.22.0"
+      and ($records | length) == 1
+      and $records[0].status == "built" and $records[0].exports == $export
+      and ($records[0].record | type == "string" and test("^builds/std/@v/0\\.22\\.0/std/json/[0-9a-f]{64}\\.json$"))
+      and ($export | type == "string" and test("^exports/sha256/[0-9a-f]{64}\\.json$"))
+      and (($objects | index($records[0].record)) != null)
+      and (($objects | index($export)) != null))
+  | .generation, "current", "index/\(.generation).json", $export, $records[0].record
+' "$tmp/body") || fail 'Docs index does not name the baked store objects.'
+generation=
+objects=()
+while IFS= read -r line; do
+  if [[ -z "$generation" ]]; then generation=$line; else objects+=("$line"); fi
+done <<<"$store"
+[[ ${#objects[@]} == 4 ]] || fail 'Docs index does not name the baked store objects.'
+
+# The 404 frame varies only by this token in the paragraph and two links.
+token=docs-proof-absent
+fetch "/$token" 404
+content_type "/$token" text/html
+cp "$tmp/body" "$tmp/control"
+if ! grep -Fq '<title>Page not found | iyi docs</title>' "$tmp/control" ||
+  ! grep -Fq "<p class=\"build-state-copy\">No module at $token.</p>" "$tmp/control" ||
+  ! jq -Rse --arg token "$token" 'split($token) | length == 4' "$tmp/control" >/dev/null ||
+  [[ $(tail -c 14 "$tmp/control") != '</body></html>' ]]; then
+  fail "Docs /$token did not return the renderer's 404 page."
+fi
+# The current pointer names the generation; the other store objects are JSON.
+if grep -Eq '[{}]' "$tmp/control" || grep -Fq "$generation" "$tmp/control"; then
+  fail 'Docs 404 page contains store bytes.'
+fi
+for object in "${objects[@]}"; do
+  fetch "/$object" 404
+  content_type "/$object" text/html
+  jq -Rjs --arg token "$token" --arg path "$object" 'split($token) | join($path)' "$tmp/control" >"$tmp/expected"
+  cmp -s "$tmp/expected" "$tmp/body" || fail "Docs /$object did not return the renderer's exact 404 page."
 done
 
 # Request the same run.app origin without credentials and bypass caches.

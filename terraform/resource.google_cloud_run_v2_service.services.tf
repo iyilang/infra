@@ -69,9 +69,13 @@ resource "google_cloud_run_v2_service" "services" {
         cpu_idle = true
       }
 
-      env {
-        name  = "PUBLIC_BASE_URL"
-        value = lookup(var.public_base_urls, each.value.site, google_firebase_hosting_site.sites[each.value.site].default_url)
+      # The Docs renderer does not need a base URL from the unreleased Hosting site.
+      dynamic "env" {
+        for_each = each.key == "iyi-docs" ? [] : [1]
+        content {
+          name  = "PUBLIC_BASE_URL"
+          value = lookup(var.public_base_urls, each.value.site, google_firebase_hosting_site.sites[each.value.site].default_url)
+        }
       }
 
       dynamic "env" {

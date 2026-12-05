@@ -37,6 +37,8 @@ jobs:
           stoop run --allow-network -- terraform -chdir=terraform test
           # Terraform starts its own provider processes and communicates with them locally.
           stoop run --allow-network -- terraform -chdir=terraform validate
+          # The Docs plan test runs Terraform with mocked providers, which communicate locally.
+          stoop run --allow-network -- python3 scripts/test-docs-plan.py
           stoop run -- python3 scripts/test-plan-gate.py
           stoop run -- python3 scripts/test-images.py
           stoop run -- python3 scripts/test-check-docs.py
@@ -242,6 +244,13 @@ jobs:
     needs: [validate, build]
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # Preserve step outcomes without passing the Docs token to another job.
+    outputs:
+      docs_ready: ${{ env.TF_VAR_docs_accounts_ready }}
+      docs_audience: ${{ steps.docs_audience.outcome }}
+      docs_enabled: ${{ steps.docs_audience.outputs.enabled }}
+      docs_auth: ${{ steps.docs_proof_auth.outcome }}
+      docs_proof: ${{ steps.docs_proof.outcome }}
     permissions:
       contents: read
       id-token: write
@@ -531,6 +540,7 @@ jobs:
       - name: Read Docs proof audience
         id: docs_audience
         if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}
+        continue-on-error: true
         run: |
           jq -e 'type == "object" and all(.[]; type == "string")' <<<"$TF_VAR_service_images" >/dev/null || {
             echo '::error::Invalid service images.'; exit 1
@@ -550,6 +560,7 @@ jobs:
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         id: docs_proof_auth
         if: ${{ steps.docs_audience.outputs.enabled == 'true' }}
+        continue-on-error: true
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
@@ -559,7 +570,9 @@ jobs:
           id_token_audience: ${{ steps.docs_audience.outputs.url }}
           id_token_include_email: true
       - name: Prove private Docs
+        id: docs_proof
         if: ${{ steps.docs_audience.outputs.enabled == 'true' }}
+        continue-on-error: true
         env:
           IYI_DOCS_PROOF_URL: ${{ steps.docs_audience.outputs.url }}
           IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}
@@ -660,3 +673,28 @@ jobs:
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
           bash scripts/try-quarantine.sh
+
+  docs-proof:
+    if: ${{ github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [apply]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      # A failed Docs proof fails the run without closing Try or Guides.
+      - name: Require the private Docs proof
+        env:
+          DOCS_READY: ${{ needs.apply.outputs.docs_ready }}
+          DOCS_AUDIENCE: ${{ needs.apply.outputs.docs_audience }}
+          DOCS_ENABLED: ${{ needs.apply.outputs.docs_enabled }}
+          DOCS_AUTH: ${{ needs.apply.outputs.docs_auth }}
+          DOCS_PROOF: ${{ needs.apply.outputs.docs_proof }}
+        run: |
+          case "$DOCS_READY/$DOCS_AUDIENCE/$DOCS_ENABLED/$DOCS_AUTH/$DOCS_PROOF" in
+            false/skipped//skipped/skipped) echo 'Docs accounts are not ready; there is no Docs service to prove.' ;;
+            true/success/false/skipped/skipped) echo 'No Docs image is configured; there is no Docs service to prove.' ;;
+            true/success/true/success/success) echo 'The private Docs proof passed.' ;;
+            *)
+              echo "::error::The private Docs proof did not pass (audience=$DOCS_AUDIENCE, auth=$DOCS_AUTH, proof=$DOCS_PROOF)."
+              exit 1
+              ;;
+          esac

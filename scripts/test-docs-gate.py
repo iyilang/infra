@@ -34,6 +34,14 @@ plan, apply = job("plan"), job("apply")
 ready = "TF_VAR_docs_accounts_ready: ${{ vars.IYI_DOCS_ACCOUNTS_READY || 'false' }}"
 assert plan.count(ready) == 1 and apply.count(ready) == 1
 
+OUTPUTS = """    outputs:
+      docs_ready: ${{ env.TF_VAR_docs_accounts_ready }}
+      docs_audience: ${{ steps.docs_audience.outcome }}
+      docs_enabled: ${{ steps.docs_audience.outputs.enabled }}
+      docs_auth: ${{ steps.docs_proof_auth.outcome }}
+      docs_proof: ${{ steps.docs_proof.outcome }}
+"""
+
 
 def proof_contract(body):
     audience = step(body, "Read Docs proof audience")
@@ -52,7 +60,11 @@ def proof_contract(body):
             "IYI_DOCS_PROOF_URL: ${{ steps.docs_audience.outputs.url }}" in proof and
             "IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}" in proof and
             "run: bash scripts/docs-private-proof.sh" in proof and
-            "IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}" in deploy)
+            "IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}" in deploy and
+            body.count("continue-on-error: true") == 3 and
+            "continue-on-error: true" in audience and "continue-on-error: true" in auth.group(1) and
+            "id: docs_proof\n" in proof and "continue-on-error: true" in proof and
+            OUTPUTS in body.split("\n    steps:\n", 1)[0])
 
 
 assert proof_contract(apply), "Docs proof must follow private Try proof and use the service audience"
@@ -60,9 +72,22 @@ for old, new in (
     ("if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}", "if: ${{ true }}"),
     ("id_token_audience: ${{ steps.docs_audience.outputs.url }}", "id_token_audience: https://wrong.run.app"),
     ("IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}", "IYI_DOCS_PROOF_TOKEN: wrong"),
+    ("        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n        continue-on-error: true\n",
+     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n"),
+    ("        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
+     "        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
+    ("        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
+     "        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
+    ("      - name: Read the Docs public gate\n        id: docs_gate\n",
+     "      - name: Read the Docs public gate\n        id: docs_gate\n        continue-on-error: true\n"),
+    ("docs_auth: ${{ steps.docs_proof_auth.outcome }}", "docs_auth: ${{ steps.docs_audience.outcome }}"),
+    ("docs_proof: ${{ steps.docs_proof.outcome }}", "docs_proof: ${{ steps.docs_audience.outcome }}"),
 ):
     mutant = apply.replace(old, new, 1)
     assert mutant != apply and not proof_contract(mutant), old
+
+assert json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8")) == {"public": False}, \
+    "public Docs rollout is not implemented"
 
 hosting = json.loads((ROOT / "hosting/docs.firebase.json").read_text(encoding="utf-8"))["hosting"]
 assert hosting["site"] == "iyi-docs" and hosting["public"] == "empty"
@@ -142,8 +167,10 @@ sys.exit(2)
 
     bypass = gate.replace('if [[ "$public" == true ]]; then', 'if false; then', 1)
     assert bypass != gate
-    result, _, _ = run_gate({"public": True}, ready="false", code=bypass)
-    assert result.returncode == 0, "negative control failed to remove the public gate"
+    for ready_state in ("false", "true"):
+        result, _, _ = run_gate({"public": True}, ready=ready_state, code=bypass)
+        assert result.returncode == 0, f"public gate bypass did not admit true/{ready_state}"
+        print(f"mutation detected: removing the Docs public guard accepts public=true, ready={ready_state}")
 
     result, written, log = run(["bash", "-e", "-o", "pipefail", "-c", audience])
     assert result.returncode == 0 and written == ["url=https://iyi-docs-example-uc.a.run.app", "enabled=true"], (result.stderr, written)

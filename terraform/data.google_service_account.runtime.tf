@@ -7,7 +7,7 @@ data "google_service_account" "runtime" {
     "iyi-probe",
     "iyi-packs",
     "iyi-newsletter",
-  ], var.try_accounts_ready ? ["iyi-try", "iyi-try-runner", "iyi-guides"] : []))
+  ], var.try_accounts_ready ? ["iyi-try", "iyi-try-runner", "iyi-guides"] : [], var.docs_accounts_ready ? ["iyi-docs"] : []))
 
   project    = var.project_id
   account_id = each.value

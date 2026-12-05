@@ -240,6 +240,126 @@ for service in ("iyi-try", "iyi-guides"):
     assert module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], public_binding)), (
         "public IAM invoker grants must be rejected", service)
 
+# Docs stays private until the committed gate opens, with no mounts or ambient account.
+docs = {
+    "name": "iyi-docs",
+    "project": "iyi-lang",
+    "location": "us-central1",
+    "ingress": "INGRESS_TRAFFIC_ALL",
+    "invoker_iam_disabled": False,
+    "scaling": [{"min_instance_count": 0, "max_instance_count": 2}],
+    "template": [{
+        "service_account": "iyi-docs@iyi-lang.iam.gserviceaccount.com",
+        "max_instance_request_concurrency": 20,
+        "volumes": [],
+        "containers": [{
+            "volume_mounts": [],
+            "resources": [{"limits": {"cpu": "1", "memory": "512Mi"}}],
+            "env": [{"name": "IYI_WEB_ENV", "value": "production"},
+                    {"name": "DOCS_DIR", "value": "/app/docs-store"}],
+        }],
+    }],
+}
+docs_address = 'google_cloud_run_v2_service.services["iyi-docs"]'
+
+def docs_service(value):
+    candidate = plan("google_cloud_run_v2_service", ["create"], copy.deepcopy(value))
+    candidate["resource_changes"][0]["address"] = docs_address
+    return candidate
+
+assert not module.check(docs_service(docs)), "private docs service should be accepted"
+for field, value in (("name", "iyi-other"), ("project", "other"),
+                     ("location", "europe-west1"), ("ingress", "INGRESS_TRAFFIC_INTERNAL_ONLY"),
+                     ("invoker_iam_disabled", True), ("invoker_iam_disabled", None),
+                     ("scaling", [{"min_instance_count": 1, "max_instance_count": 2}]),
+                     ("scaling", [{"min_instance_count": 0, "max_instance_count": 3}])):
+    bad = copy.deepcopy(docs)
+    bad[field] = value
+    assert module.check(docs_service(bad)), ("unsafe docs service field", field, value)
+for field, value in (("service_account", "iyi-guides@iyi-lang.iam.gserviceaccount.com"),
+                     ("service_account", None), ("volumes", [{"name": "store"}]),
+                     ("max_instance_request_concurrency", 21)):
+    bad = copy.deepcopy(docs)
+    bad["template"][0][field] = value
+    assert module.check(docs_service(bad)), ("unsafe docs template field", field)
+for field, value in (("volume_mounts", [{"mount_path": "/app/public"}]),
+                     ("resources", [{"limits": {"cpu": "1", "memory": "1Gi"}}]),
+                     ("env", [{"name": "IYI_WEB_ENV", "value": "development"},
+                              {"name": "DOCS_DIR", "value": "/app/docs-store"}]),
+                     ("env", [{"name": "IYI_WEB_ENV", "value": "production"},
+                              {"name": "DOCS_DIR", "value": "/app/public/store"}])):
+    bad = copy.deepcopy(docs)
+    bad["template"][0]["containers"][0][field] = value
+    assert module.check(docs_service(bad)), ("unsafe docs container field", field)
+for field in ("name", "project", "location", "ingress", "invoker_iam_disabled", "scaling", "template"):
+    candidate = docs_service(docs)
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {field: True}
+    assert module.check(candidate), ("unknown docs safety field", field)
+for field in ("service_account", "volumes", "max_instance_request_concurrency", "containers"):
+    candidate = docs_service(docs)
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{field: True}]}
+    assert module.check(candidate), ("unknown docs template field", field)
+for field in ("volume_mounts", "resources", "env"):
+    candidate = docs_service(docs)
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{"containers": [{field: True}]}]}
+    assert module.check(candidate), ("unknown docs container field", field)
+bad = docs_service(docs)
+bad["resource_changes"][0]["address"] = 'google_cloud_run_v2_service.services["iyi-other"]'
+assert module.check(bad), "docs service must retain its exact resource address"
+public_docs = copy.deepcopy(docs)
+public_docs["invoker_iam_disabled"] = True
+candidate = docs_service(public_docs)
+assert module.check(candidate), "the committed private gate must reject disabled invoker IAM"
+assert module.check(candidate, docs_public=True), "public requires account readiness in the plan"
+candidate["variables"] = {"docs_accounts_ready": {"value": True}}
+assert not module.check(candidate, docs_public=True), "the later public gate requires ready accounts"
+assert module.check(docs_service(docs), docs_public=True), "public mode must match the service IAM setting"
+
+docs_invoker = {**invoker, "name": "iyi-docs",
+                "member": "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"}
+docs_invoker_address = 'google_cloud_run_v2_service_iam_member.docs_proof_invoker["iyi-docs"]'
+def docs_grant(value):
+    candidate = plan("google_cloud_run_v2_service_iam_member", ["create"], copy.deepcopy(value))
+    candidate["resource_changes"][0]["address"] = docs_invoker_address
+    return candidate
+
+assert not module.check(docs_grant(docs_invoker)), "deployer must be allowed to prove private docs"
+for field, value in (("name", "iyi-guides"), ("project", "other"), ("location", "europe-west1"),
+                     ("role", "roles/run.admin"), ("member", "allUsers"),
+                     ("member", "allAuthenticatedUsers"), ("member", "serviceAccount:other@example.test")):
+    bad = copy.deepcopy(docs_invoker)
+    bad[field] = value
+    assert module.check(docs_grant(bad)), ("unsafe docs invoker grant", field)
+for field in ("name", "project", "location", "role", "member"):
+    candidate = docs_grant(docs_invoker)
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {field: True}
+    assert module.check(candidate), ("unknown docs invoker grant field", field)
+bad = docs_grant(docs_invoker)
+bad["resource_changes"][0]["address"] = "google_cloud_run_v2_service_iam_member.other"
+assert module.check(bad), "the deployer grant must retain its exact resource address"
+for kind in ("google_cloud_run_v2_service_iam_binding", "google_cloud_run_v2_service_iam_policy"):
+    assert module.check(plan(kind, ["create"], docs_invoker)), ("unapproved IAM resource", kind)
+
+docs_site = {"site_id": "iyi-docs", "project": "iyi-lang", "deletion_policy": "PREVENT"}
+docs_site_address = 'google_firebase_hosting_site.sites["iyi-docs"]'
+def docs_hosting(value):
+    candidate = plan("google_firebase_hosting_site", ["create"], copy.deepcopy(value))
+    candidate["resource_changes"][0]["address"] = docs_site_address
+    return candidate
+
+assert not module.check(docs_hosting(docs_site)), "the docs Hosting site should be accepted"
+for field, value in (("site_id", "iyi-other"), ("project", "other"), ("deletion_policy", "DELETE")):
+    bad = copy.deepcopy(docs_site)
+    bad[field] = value
+    assert module.check(docs_hosting(bad)), ("unsafe docs Hosting site", field)
+for field in ("site_id", "project", "deletion_policy"):
+    candidate = docs_hosting(docs_site)
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {field: True}
+    assert module.check(candidate), ("unknown docs Hosting field", field)
+bad = docs_hosting(docs_site)
+bad["resource_changes"][0]["address"] = 'google_firebase_hosting_site.sites["iyi-other"]'
+assert module.check(bad), "docs Hosting must retain its exact resource address"
+
 for site_id in ("iyi-try", "iyi-guides"):
     assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": site_id}))
 

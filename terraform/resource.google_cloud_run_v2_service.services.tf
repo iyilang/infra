@@ -4,7 +4,7 @@ resource "google_cloud_run_v2_service" "services" {
   name                 = each.key
   location             = var.region
   ingress              = each.value.ingress
-  invoker_iam_disabled = !contains(["iyi-try", "iyi-guides"], each.key)
+  invoker_iam_disabled = each.key == "iyi-docs" ? local.docs_public : !contains(["iyi-try", "iyi-guides"], each.key)
   deletion_protection  = false
 
   scaling {
@@ -13,8 +13,10 @@ resource "google_cloud_run_v2_service" "services" {
   }
 
   template {
-    service_account = data.google_service_account.runtime[each.value.account].email
-    timeout         = "60s"
+    # The baked renderer was measured at 20 concurrent requests; do not use the higher Cloud Run default.
+    service_account                  = data.google_service_account.runtime[each.value.account].email
+    max_instance_request_concurrency = each.key == "iyi-docs" ? 20 : null
+    timeout                          = "60s"
 
     dynamic "volumes" {
       for_each = contains(keys(local.service_database), each.key) ? [1] : []

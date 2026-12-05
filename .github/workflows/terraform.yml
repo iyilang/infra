@@ -48,6 +48,8 @@ jobs:
           stoop run -- python3 scripts/test-public-bases.py
           stoop run -- python3 scripts/test-try-readiness.py
           stoop run -- python3 scripts/test-try-private-proof.py
+          stoop run -- python3 scripts/test-docs-private-proof.py
+          stoop run -- python3 scripts/test-docs-gate.py
           stoop run -- python3 scripts/test-try-quarantine.py
           stoop run -- python3 scripts/test-try-public.py
           stoop run -- python3 scripts/test-try-preview.py
@@ -57,7 +59,7 @@ jobs:
           stoop run -- python3 scripts/test-runner-recovery-bootstrap.py
           stoop run -- python3 scripts/test-terraform-state.py
           stoop run -- python3 scripts/test-newsletter-credential.py
-          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh
+          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh
 
   build:
     runs-on: ubuntu-latest
@@ -95,6 +97,7 @@ jobs:
       TF_VAR_production_namespace_ready: ${{ vars.IYI_PRODUCTION_NAMESPACE_READY || 'false' }}
       TF_VAR_production_sumdb_key_name: ${{ vars.IYI_PRODUCTION_SUMDB_KEY_NAME || '' }}
       TF_VAR_try_accounts_ready: ${{ vars.IYI_TRY_ACCOUNTS_READY || 'false' }}
+      TF_VAR_docs_accounts_ready: ${{ vars.IYI_DOCS_ACCOUNTS_READY || 'false' }}
       TF_VAR_try_daily_runner_seconds: ${{ vars.IYI_TRY_DAILY_RUNNER_SECONDS || '36000' }}
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
@@ -255,6 +258,7 @@ jobs:
       TF_VAR_production_namespace_ready: ${{ vars.IYI_PRODUCTION_NAMESPACE_READY || 'false' }}
       TF_VAR_production_sumdb_key_name: ${{ vars.IYI_PRODUCTION_SUMDB_KEY_NAME || '' }}
       TF_VAR_try_accounts_ready: ${{ vars.IYI_TRY_ACCOUNTS_READY || 'false' }}
+      TF_VAR_docs_accounts_ready: ${{ vars.IYI_DOCS_ACCOUNTS_READY || 'false' }}
       TF_VAR_try_daily_runner_seconds: ${{ vars.IYI_TRY_DAILY_RUNNER_SECONDS || '36000' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -422,6 +426,24 @@ jobs:
           fi
           echo "Try and Guides public bases: $bases"
           printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
+      # Docs remain private until a separate public rollout is implemented.
+      - name: Read the Docs public gate
+        id: docs_gate
+        run: |
+          jq -e 'keys == ["public"] and (.public | type == "boolean")' deploy/docs.json >/dev/null || {
+            echo '::error::deploy/docs.json must contain only a boolean public flag.'
+            exit 1
+          }
+          public=$(jq -r '.public' deploy/docs.json)
+          if [[ "$public" == true ]]; then
+            if [[ "$TF_VAR_docs_accounts_ready" != true ]]; then
+              echo '::error::The Docs public gate is set, but Docs accounts are not ready.'
+            else
+              echo '::error::Public Docs rollout is not implemented.'
+            fi
+            exit 1
+          fi
+          printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
       # Quarantine changes cloud IAM and must run on every admitted deployment.
       - name: Close Try and Guides to anonymous callers before deploy
         env:
@@ -505,11 +527,49 @@ jobs:
           IYI_TRY_PROOF_TOKEN: ${{ steps.try_proof_auth.outputs.id_token }}
           IYI_GUIDES_PROOF_TOKEN: ${{ steps.guides_proof_auth.outputs.id_token }}
         run: bash scripts/try-private-proof.sh
+      # Docs proof uses an ID token scoped only to the deployed Docs audience.
+      - name: Read Docs proof audience
+        id: docs_audience
+        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}
+        run: |
+          jq -e 'type == "object" and all(.[]; type == "string")' <<<"$TF_VAR_service_images" >/dev/null || {
+            echo '::error::Invalid service images.'; exit 1
+          }
+          if ! jq -e 'has("iyi-docs")' <<<"$TF_VAR_service_images" >/dev/null; then
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -e '.["iyi-docs"] | test("[^[:space:]]")' <<<"$TF_VAR_service_images" >/dev/null || {
+            echo '::error::Docs image is empty.'; exit 1
+          }
+          audience=$(gcloud run services describe iyi-docs --project="$IYI_PROJECT_ID" --region=us-central1 --format='value(status.url)')
+          [[ "$audience" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || {
+            echo '::error::Invalid Docs proof audience.'; exit 1
+          }
+          printf 'url=%s\nenabled=true\n' "$audience" >> "$GITHUB_OUTPUT"
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: docs_proof_auth
+        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.docs_audience.outputs.url }}
+          id_token_include_email: true
+      - name: Prove private Docs
+        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}
+        env:
+          IYI_DOCS_PROOF_URL: ${{ steps.docs_audience.outputs.url }}
+          IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}
+        run: bash scripts/docs-private-proof.sh
       # Deployment changes Firebase Hosting.
       - name: Deploy Hosting
         env:
           GH_TOKEN: ${{ github.token }}
           IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+          IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
           bash scripts/deploy.sh

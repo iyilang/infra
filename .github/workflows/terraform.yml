@@ -25,33 +25,39 @@ jobs:
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
+      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+        with:
+          scope: validate
       - name: Validate without cloud credentials
         run: |
-          terraform -chdir=terraform fmt -check -diff -recursive
+          stoop run -- terraform -chdir=terraform fmt -check -diff -recursive
+          # Init installs providers and prepares .terraform for the following checks.
           terraform -chdir=terraform init -backend=false -input=false
-          terraform -chdir=terraform test
-          terraform -chdir=terraform validate
-          python3 scripts/test-plan-gate.py
-          python3 scripts/test-images.py
-          python3 scripts/test-check-docs.py
-          python3 scripts/test-catalog-guard.py
-          python3 scripts/test-workflow-gate.py
-          python3 scripts/check-bootstrap-gcloud-help.py
-          python3 scripts/test-bootstrap-check.py
-          python3 scripts/test-sanitized-log.py
-          python3 scripts/test-public-bases.py
-          python3 scripts/test-try-readiness.py
-          python3 scripts/test-try-private-proof.py
-          python3 scripts/test-try-quarantine.py
-          python3 scripts/test-try-public.py
-          python3 scripts/test-try-preview.py
-          python3 scripts/test-try-smoke.py
-          python3 scripts/test-try-probes.py
-          python3 scripts/test-try-recovery-live.py
-          python3 scripts/test-runner-recovery-bootstrap.py
-          python3 scripts/test-terraform-state.py
-          python3 scripts/test-newsletter-credential.py
-          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh
+          # Terraform starts its own provider processes and communicates with them locally.
+          stoop run --allow-network -- terraform -chdir=terraform test
+          # Terraform starts its own provider processes and communicates with them locally.
+          stoop run --allow-network -- terraform -chdir=terraform validate
+          stoop run -- python3 scripts/test-plan-gate.py
+          stoop run -- python3 scripts/test-images.py
+          stoop run -- python3 scripts/test-check-docs.py
+          stoop run -- python3 scripts/test-catalog-guard.py
+          stoop run -- python3 scripts/test-workflow-gate.py
+          stoop run -- python3 scripts/check-bootstrap-gcloud-help.py
+          stoop run -- python3 scripts/test-bootstrap-check.py
+          stoop run -- python3 scripts/test-sanitized-log.py
+          stoop run -- python3 scripts/test-public-bases.py
+          stoop run -- python3 scripts/test-try-readiness.py
+          stoop run -- python3 scripts/test-try-private-proof.py
+          stoop run -- python3 scripts/test-try-quarantine.py
+          stoop run -- python3 scripts/test-try-public.py
+          stoop run -- python3 scripts/test-try-preview.py
+          stoop run -- python3 scripts/test-try-smoke.py
+          stoop run -- python3 scripts/test-try-probes.py
+          stoop run -- python3 scripts/test-try-recovery-live.py
+          stoop run -- python3 scripts/test-runner-recovery-bootstrap.py
+          stoop run -- python3 scripts/test-terraform-state.py
+          stoop run -- python3 scripts/test-newsletter-credential.py
+          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh
 
   build:
     runs-on: ubuntu-latest
@@ -62,6 +68,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      # Image builds produce an artifact consumed by the apply job.
       - name: Build changed pinned images
         env:
           IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
@@ -94,6 +101,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Admission writes a prerequisite result needed by later steps.
       - name: Check plan prerequisites
         id: prerequisites
         run: |
@@ -117,6 +125,7 @@ jobs:
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
+      # Planned image values must be written to the environment on every run.
       - name: Prepare planned images
         run: |
           images=$(python3 scripts/images.py plan)
@@ -126,11 +135,13 @@ jobs:
         with:
           project_id: iyi-lang
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+      # State preflight reads current cloud state and writes a step output.
       - name: Check Terraform state
         id: state
         env:
           IYI_STATE_TOKEN: ${{ steps.preinit_auth.outputs.auth_token }}
         run: python3 scripts/check-terraform-state.py
+      # Initialization prepares providers and both commands write current diagnostic logs.
       - name: Initialize and validate
         if: ${{ steps.state.outputs.state == 'present' }}
         run: |
@@ -150,6 +161,7 @@ jobs:
         with:
           project_id: iyi-lang
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+      # Plan and show depend on cloud state and write files consumed by the policy gate.
       - name: Create plan
         if: ${{ steps.state.outputs.state == 'present' }}
         run: |
@@ -166,6 +178,7 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-show.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1
           fi
+      # The policy gate checks the current plan and writes a verdict for the PR comment.
       - name: Check plan policy
         id: gate
         if: ${{ steps.state.outputs.state == 'present' }}
@@ -183,10 +196,12 @@ jobs:
         if: ${{ steps.state.outputs.state == 'present' }}
         with:
           version: '580.0.0'
+      # The recovery preflight checks current cloud IAM state.
       - name: Inspect runner recovery grant
         id: recovery_preflight
         if: ${{ steps.state.outputs.state == 'present' }}
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json" --advisory
+      # Posting the plan verdict is a GitHub side effect.
       - name: Comment plan verdict
         if: ${{ always() }}
         env:
@@ -245,6 +260,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Admission checks the current run identity before cloud credentials are used.
       - name: Check apply prerequisites
         run: |
           expected=projects/477913052471/locations/global/workloadIdentityPools/iyi-github/providers/github
@@ -254,6 +270,7 @@ jobs:
           [[ "$IYI_DEPLOYER_SERVICE_ACCOUNT" == iyi-deployer@iyi-lang.iam.gserviceaccount.com ]] || { echo '::error::IYI_DEPLOYER_SERVICE_ACCOUNT must name the bootstrap deployer.'; exit 1; }
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::Invalid push revision.'; exit 1; }
           [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_RUN_ATTEMPT" =~ ^[0-9]+$ ]] || { echo '::error::Invalid GitHub run identity.'; exit 1; }
+      # Admission checks the live main ref and must run before authentication.
       - name: Admit only the current main revision
         id: admit
         env:
@@ -272,6 +289,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+      # This prepares the Firebase CLI cache used by the deployment step.
       - name: Prepare pinned Firebase CLI
         run: npx --yes firebase-tools@15.36.0 --version >/dev/null
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
@@ -279,6 +297,7 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      # This reads and may create a cloud secret version.
       - name: Ensure staging signing key exists
         run: |
           set -o pipefail
@@ -327,6 +346,7 @@ jobs:
         with:
           name: iyi-images
           path: ${{ runner.temp }}/iyi-images
+      # Loading and pushing images changes the local daemon and remote registry.
       - name: Load and push pinned images
         run: |
           gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
@@ -338,6 +358,7 @@ jobs:
               docker push "$image"
             fi
           done < <(jq -r '.[]' "$RUNNER_TEMP/iyi-images/tags.json")
+      # Digest resolution reads the registry and writes the environment for Terraform.
       - name: Resolve pinned image digests
         run: |
           images=$(python3 scripts/images.py plan)
@@ -353,6 +374,7 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      # Initialization prepares providers and both commands write current diagnostic logs.
       - name: Initialize and validate
         run: |
           if ! terraform -chdir=terraform init -input=false -no-color >"$RUNNER_TEMP/iyi-init.log" 2>&1; then
@@ -370,8 +392,10 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      # This preflight checks the current cloud database credential state.
       - name: Check newsletter credential before activation
         run: python3 scripts/provision-newsletter-db.py --preflight
+      # The gate checks current domain readiness and writes an output used by later steps.
       - name: Read the Try and Guides public gate
         id: public_gate
         run: |
@@ -398,12 +422,14 @@ jobs:
           fi
           echo "Try and Guides public bases: $bases"
           printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
+      # Quarantine changes cloud IAM and must run on every admitted deployment.
       - name: Close Try and Guides to anonymous callers before deploy
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
           bash scripts/try-quarantine.sh
+      # Plan, show, and policy check consume current cloud state and write the checked plan.
       - name: Create and check plan
         run: |
           if ! terraform -chdir=terraform plan -input=false -no-color -out="$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-plan.log" 2>&1; then
@@ -422,8 +448,10 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      # Recovery verification checks current cloud IAM state.
       - name: Verify live runner recovery
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
+      # Apply changes cloud infrastructure using this run's checked plan.
       - name: Apply checked plan
         env:
           GH_TOKEN: ${{ github.token }}
@@ -439,6 +467,7 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      # Proof audiences are read from current cloud services and written as step outputs.
       - name: Read Try proof audiences
         id: try_audiences
         if: ${{ env.TF_VAR_try_accounts_ready == 'true' }}
@@ -469,12 +498,14 @@ jobs:
           token_format: id_token
           id_token_audience: ${{ steps.try_audiences.outputs.guides }}
           id_token_include_email: true
+      # This proof checks the currently deployed services and live endpoints.
       - name: Prove private Try previews
         if: ${{ env.TF_VAR_try_accounts_ready == 'true' }}
         env:
           IYI_TRY_PROOF_TOKEN: ${{ steps.try_proof_auth.outputs.id_token }}
           IYI_GUIDES_PROOF_TOKEN: ${{ steps.guides_proof_auth.outputs.id_token }}
         run: bash scripts/try-private-proof.sh
+      # Deployment changes Firebase Hosting.
       - name: Deploy Hosting
         env:
           GH_TOKEN: ${{ github.token }}
@@ -482,6 +513,7 @@ jobs:
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
           bash scripts/deploy.sh
+      # Executing ingestion jobs changes cloud data.
       - name: Run configured ingestion jobs
         run: |
           for job in iyi-ingest iyi-sum-sequencer; do
@@ -489,6 +521,7 @@ jobs:
               gcloud run jobs execute "$job" --project="$IYI_PROJECT_ID" --region=us-central1 --wait
             fi
           done
+      # Smoke checks must observe the currently deployed services.
       - name: Smoke deployed services
         run: bash scripts/smoke.sh
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
@@ -496,16 +529,20 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      # Retention changes Firebase Hosting versions.
       - name: Limit retained Hosting versions
         run: bash scripts/set-hosting-retention.sh
+      # Credential provisioning changes the cloud database.
       - name: Provision newsletter database credential
         run: python3 scripts/provision-newsletter-db.py
+      # Opening the services changes public IAM access.
       - name: Open Try and Guides to anonymous callers
         if: ${{ success() && steps.public_gate.outputs.public == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
         run: bash scripts/try-public.sh open
+      # Smoke checks must observe the currently deployed public endpoints.
       - name: Smoke anonymous Try and Guides
         if: ${{ success() && steps.public_gate.outputs.public == 'true' }}
         env:
@@ -517,6 +554,7 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      # Quarantine changes cloud IAM after a failed or cancelled deployment.
       - name: Close Try after failed or cancelled release
         if: ${{ always() && (failure() || cancelled()) && steps.admit.outcome == 'success' && env.TF_VAR_try_accounts_ready == 'true' }}
         run: bash scripts/try-quarantine.sh
@@ -541,6 +579,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Admission checks the live main ref and must run before authentication.
       - name: Admit only current main recovery
         env:
           GH_TOKEN: ${{ github.token }}
@@ -554,6 +593,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+      # Recovery changes cloud IAM and must run after an admitted failed apply.
       - name: Close Try and Guides after failed apply
         env:
           GH_TOKEN: ${{ github.token }}

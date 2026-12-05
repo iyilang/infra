@@ -63,7 +63,7 @@ def public_release_contract(body):
         "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"] and
         'TF_VAR_custom_domains_enabled' in gate and 'deploy/custom-domains.json' in gate and
         'bash scripts/public-bases.sh)' in gate and 'bash scripts/public-bases.sh active' in gate and
-        "terraform -chdir=terraform test" in validate and "python3 scripts/test-public-bases.py" in validate and
+        "stoop run --allow-network -- terraform -chdir=terraform test" in validate and "stoop run -- python3 scripts/test-public-bases.py" in validate and
         "scripts/public-bases.sh" in validate and
         expected_if in opened and expected_if in smoked and
         "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in opened and
@@ -78,6 +78,46 @@ validate = job("validate")
 plan = job("plan")
 build = job("build")
 apply = job("apply")
+
+def validation_stoop_contract(body):
+    action = ("      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1\n"
+              "        with:\n          scope: validate\n")
+    script = step(body, "Validate without cloud credentials")
+    if body.count(action) != 1 or not script or body.index(action) > body.index("      - name: Validate without cloud credentials\n"):
+        return False
+    commands = [line.strip() for line in script.splitlines()
+                if line.startswith("          ") and not line.lstrip().startswith("#")]
+    return commands == [
+        "stoop run -- terraform -chdir=terraform fmt -check -diff -recursive",
+        "terraform -chdir=terraform init -backend=false -input=false",
+        "stoop run --allow-network -- terraform -chdir=terraform test",
+        "stoop run --allow-network -- terraform -chdir=terraform validate",
+        *[f"stoop run -- python3 scripts/{name}" for name in (
+            "test-plan-gate.py", "test-images.py", "test-check-docs.py",
+            "test-catalog-guard.py", "test-workflow-gate.py",
+            "check-bootstrap-gcloud-help.py", "test-bootstrap-check.py",
+            "test-sanitized-log.py", "test-public-bases.py", "test-try-readiness.py",
+            "test-try-private-proof.py", "test-try-quarantine.py", "test-try-public.py",
+            "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
+            "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
+            "test-terraform-state.py", "test-newsletter-credential.py",
+        )],
+        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh",
+    ]
+
+
+require(validation_stoop_contract(validate), "validate must wrap every check with the pinned stoop action")
+require(workflow.count("jwaldrip/stoop@") == 1, "stoop must only be installed in credential-free validation")
+require(not validation_stoop_contract(validate.replace(
+    "stoop run -- python3 scripts/test-images.py", "python3 scripts/test-images.py", 1)),
+    "stoop gate must reject an unwrapped validation check")
+require(not validation_stoop_contract(validate.replace("scope: validate", "scope: other", 1)),
+        "stoop gate must reject a different proof scope")
+require(not validation_stoop_contract(validate.replace(
+    "terraform -chdir=terraform init -backend=false -input=false",
+    "stoop run -- terraform -chdir=terraform init -backend=false -input=false", 1)),
+    "stoop gate must reject skipping provider initialization")
+
 require(not re.search(r"(?m)^\s*(pull_request_target|workflow_dispatch):", workflow),
         "privileged PR or manual dispatch trigger is forbidden")
 require(guard(plan) == "github.repository == 'iyilang/infra' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository",
@@ -212,9 +252,9 @@ require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi-(?
 require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi(?:-plan\.json|\.tfplan)', workflow),
         "saved plans and JSON plans must not be printed")
 require("TF_LOG" not in workflow, "Terraform debug logging may expose credentials")
-require("python3 scripts/test-sanitized-log.py" in validate and "python3 scripts/test-terraform-state.py" in validate,
+require("stoop run -- python3 scripts/test-sanitized-log.py" in validate and "stoop run -- python3 scripts/test-terraform-state.py" in validate,
         "credential-free validation must exercise log redaction and state preflight")
-require("python3 scripts/test-check-docs.py" in validate,
+require("stoop run -- python3 scripts/test-check-docs.py" in validate,
         "credential-free validation must exercise the docs page check")
 require("python3 scripts/check-terraform-state.py" in plan and
         "IYI_STATE_TOKEN: ${{ steps.preinit_auth.outputs.auth_token }}" in plan,
@@ -239,7 +279,8 @@ require('IYI_BILLING_ACCOUNT' not in workflow and 'TF_VAR_billing_account' not i
 action_lines = re.findall(r"(?m)^\s*- uses: ([^\n]+)$", workflow)
 require(action_lines, "workflow has no actions")
 for action in action_lines:
-    require(re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+", action) is not None,
+    require(re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+", action) is not None or
+            action == "jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1",
             f"action is not pinned to a commit with a version comment: {action}")
 require("scripts/images.py plan" in plan and "scripts/images.py plan" in apply,
         "both plan and apply must use pinned images")

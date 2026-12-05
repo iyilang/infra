@@ -10,6 +10,15 @@ branch in this repository, the plan job authenticates with a read-only
 Workload Identity principal, checks the plan, and posts a summary to the PR.
 Fork pull requests run the credential-free validation job only.
 
+Validation wraps each check with the pinned stoop action. Terraform initialization
+runs every time to prepare providers for the checks, and image builds and cloud
+operations run every time because they produce artifacts or change or inspect
+live state. The action lets only default-branch runs record proofs; pull requests
+can read but do not write them. Validation has no OIDC permission, so its cache
+is unattested and pull requests reject it and run the checks. Main can reuse its
+own proofs. PR skips require an attested recording path that preserves the
+credential-free validation boundary.
+
 The PR job checks whether the remote state object exists without reading it. If
 it does not, the job posts that the first `main` apply must initialize state
 and succeeds without running a plan. An existing-state PR plan uses

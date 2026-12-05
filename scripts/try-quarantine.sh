@@ -126,7 +126,7 @@ hosting_state() {
 
 # List every associated custom domain, including later pages.
 associated_domains() {
-  local site=$1 page page_token='' next_token pages=0
+  local site=$1 page page_token='' next_token pages=0 domain ownership
   while :; do
     pages=$((pages + 1))
     if (( pages > 100 )); then
@@ -135,21 +135,31 @@ associated_domains() {
     fi
     page=$(hosting_get "https://firebasehosting.googleapis.com/v1beta1/projects/iyi-lang/sites/$site/customDomains" \
       --data-urlencode 'pageSize=100' --data-urlencode "pageToken=$page_token") || return 1
-    if ! jq -e --arg site "$site" '
-      type == "object" and
-      ((has("nextPageToken") | not) or (.nextPageToken | type == "string")) and
-      ((has("customDomains") | not) or
-        (.customDomains | type == "array" and all(.[];
-          type == "object" and
-          (.name | type == "string" and
-            (split("/") | length == 6 and .[0] == "projects" and .[2] == "sites" and
-              .[3] == $site and .[4] == "customDomains" and
-              (.[5] | test("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")))))))
+    if ! jq -se --arg site "$site" '
+      length == 1 and (.[0] |
+        type == "object" and
+        ((has("nextPageToken") | not) or (.nextPageToken | type == "string")) and
+        ((has("customDomains") | not) or
+          (.customDomains | type == "array" and all(.[];
+            type == "object" and
+            ((has("ownershipState") | not) or (.ownershipState | type == "string")) and
+            (.name | type == "string" and
+              (split("/") | length == 6 and .[0] == "projects" and .[2] == "sites" and
+                .[3] == $site and .[4] == "customDomains" and
+                (.[5] | test("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$")))))))
+      )
     ' <<<"$page" >/dev/null 2>&1; then
       echo "Invalid custom-domain response for $site." >&2
       return 1
     fi
-    jq -r '.customDomains[]?.name | split("/") | last' <<<"$page"
+    while IFS=$'\t' read -r domain ownership; do
+      case "$ownership" in
+        OWNERSHIP_MISSING|OWNERSHIP_PENDING)
+          echo "Skipping custom domain $domain for $site ($ownership)." >&2
+          ;;
+        *) printf '%s\n' "$domain" ;;
+      esac
+    done < <(jq -r '.customDomains[]? | [(.name | split("/") | last), (.ownershipState // "")] | @tsv' <<<"$page")
     next_token=$(jq -r '.nextPageToken // ""' <<<"$page")
     [[ -n "$next_token" ]] || break
     [[ "$next_token" != "$page_token" ]] || return 1

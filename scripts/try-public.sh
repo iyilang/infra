@@ -14,13 +14,15 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" != true || "${IYI_TRY_PUBLIC:-false}
   exit 1
 fi
 
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+bases=$(bash "$script_dir/public-bases.sh") || exit 1
+read -r public_mode guides_base try_base <<<"$bases"
 mode=${1:?usage: try-public.sh open|smoke}
 region=us-central1
 # IAM changes can take a short time to reach anonymous requests. Each smoke
 # check retries until this budget ends.
 budget=${IYI_TRY_PUBLIC_WAIT:-180}
 daily_budget=${TF_VAR_try_daily_runner_seconds:-36000}
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 tmp=$(mktemp -d)
 contain=false
 cleanup() {
@@ -140,7 +142,7 @@ check_guides_run_health() {
 }
 
 check_guides_hosting_health() {
-  fetch guides-health "https://iyi-guides.web.app/health" && [[ "$status" == 200 ]] &&
+  fetch guides-health "${1:-https://iyi-guides.web.app/health}" && [[ "$status" == 200 ]] &&
     [[ "$(<"$tmp/guides-health.body")" == ok ]]
 }
 
@@ -156,7 +158,7 @@ check_guides_versions() {
 
 check_try_root_redirect() {
   fetch try-root "${1:-https://iyi-try.web.app/}" && [[ "$status" == 302 ]] &&
-    [[ "$(redirect_target try-root)" == https://guides.iyi.dev/ ]] &&
+    [[ "$(redirect_target try-root)" == "$guides_base/" ]] &&
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/try-root.headers"
 }
 
@@ -214,14 +216,19 @@ smoke() {
   run_check try-root-redirect check_try_root_redirect
   run_check try-health check_try_hosting_health
   run_check try-openapi check_try_openapi
-  run_check permanent-try-root-redirect check_try_root_redirect "https://try.iyi.dev/"
-  run_check permanent-try-health check_try_hosting_health "https://try.iyi.dev/health"
-  run_check permanent-try-openapi check_try_openapi "https://try.iyi.dev/openapi.json"
-  run_check permanent-guides-home check_guides_home "https://guides.iyi.dev/"
-  run_check permanent-guides-versions check_guides_versions "https://guides.iyi.dev/api/v1/versions"
-  run_check identity-permanent-normal check_identity identity-permanent-normal "https://guides.iyi.dev/api/v1/limits"
-  run_check identity-permanent-forged check_identity identity-permanent-forged "https://guides.iyi.dev/api/v1/limits" \
-    -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'
+  if [[ "$public_mode" == custom ]]; then
+    run_check permanent-try-root-redirect check_try_root_redirect "$try_base/"
+    run_check permanent-try-health check_try_hosting_health "$try_base/health"
+    run_check permanent-try-openapi check_try_openapi "$try_base/openapi.json"
+    run_check permanent-guides-health check_guides_hosting_health "$guides_base/health"
+    run_check permanent-guides-home check_guides_home "$guides_base/"
+    run_check permanent-guides-versions check_guides_versions "$guides_base/api/v1/versions"
+    run_check identity-permanent-normal check_identity identity-permanent-normal "$guides_base/api/v1/limits"
+    run_check identity-permanent-forged check_identity identity-permanent-forged "$guides_base/api/v1/limits" \
+      -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'
+  else
+    echo 'Permanent hosts are not configured; checking the Hosting origins.'
+  fi
   run_check identity-hosting-normal check_identity identity-hosting-normal "https://iyi-guides.web.app/api/v1/limits"
   run_check identity-hosting-forged check_identity identity-hosting-forged "https://iyi-guides.web.app/api/v1/limits" \
     -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'

@@ -28,6 +28,16 @@ variable "public_base_urls" {
   type        = map(string)
   nullable    = false
   default     = {}
+  validation {
+    condition = (
+      length(setintersection(keys(var.public_base_urls), ["iyi-guides", "iyi-try"])) == 0 ||
+      (lookup(var.public_base_urls, "iyi-guides", null) == "https://iyi-guides.web.app" &&
+      lookup(var.public_base_urls, "iyi-try", null) == "https://iyi-try.web.app") ||
+      (lookup(var.public_base_urls, "iyi-guides", null) == "https://guides.iyi.dev" &&
+      lookup(var.public_base_urls, "iyi-try", null) == "https://try.iyi.dev")
+    )
+    error_message = "Try and Guides base URLs must both be omitted, both use Hosting origins, or both use permanent origins."
+  }
 }
 
 variable "custom_domains_enabled" {

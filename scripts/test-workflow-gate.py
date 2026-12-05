@@ -61,9 +61,10 @@ def public_release_contract(body):
     positions = [body.find(f"      - name: {name}\n") for name in names]
     return (
         "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"] and
-        'TF_VAR_custom_domains_enabled' in gate and 'TF_VAR_public_base_urls' in gate and
-        'deploy/custom-domains.json' in gate and
-        "terraform -chdir=terraform test" in validate and
+        'TF_VAR_custom_domains_enabled' in gate and 'deploy/custom-domains.json' in gate and
+        'bash scripts/public-bases.sh)' in gate and 'bash scripts/public-bases.sh active' in gate and
+        "terraform -chdir=terraform test" in validate and "python3 scripts/test-public-bases.py" in validate and
+        "scripts/public-bases.sh" in validate and
         expected_if in opened and expected_if in smoked and
         "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in opened and
         "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in smoked and
@@ -319,59 +320,98 @@ gate_script = "\n".join(line[10:] if line.startswith("          ") else line
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     (root / "deploy").mkdir()
-    output = root / "output"
+    (root / "scripts").mkdir()
+    (root / "bin").mkdir()
+    (root / "scripts/public-bases.sh").write_text(Path("scripts/public-bases.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    fake = root / "bin/fake"
+    fake.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+cmd, args = Path(sys.argv[0]).name, sys.argv[1:]
+with Path(os.environ["CALLS"]).open("a", encoding="utf-8") as f: f.write(json.dumps([cmd, *args]) + "\\n")
+if cmd == "timeout": os.execvp(args[1], args[1:])
+if cmd == "gcloud": print("fake-access-token"); sys.exit(0)
+if cmd == "curl":
+    if "Authorization: Bearer fake-access-token" not in sys.stdin.read(): sys.exit(2)
+    if os.environ.get("FAKE_API_FAIL") == "true": sys.exit(22)
+    parts = urlsplit(args[-1]).path.split("/")
+    print(json.dumps({"name": "projects/iyi-lang/sites/" + parts[5] + "/customDomains/" + parts[7],
+                      "ownershipState": os.environ.get("FAKE_OWNERSHIP", "OWNERSHIP_ACTIVE"),
+                      "hostState": "HOST_ACTIVE", "cert": {"state": "CERT_ACTIVE"}}))
+    sys.exit(0)
+sys.exit(2)
+''', encoding="utf-8")
+    fake.chmod(0o755)
+    for name in ("timeout", "gcloud", "curl"):
+        (root / "bin" / name).symlink_to(fake)
+    output, calls = root / "output", root / "calls"
     env = os.environ | {
-        "GITHUB_OUTPUT": str(output), "TF_VAR_try_accounts_ready": "true",
-        "TF_VAR_custom_domains_enabled": "true",
-        "TF_VAR_public_base_urls": json.dumps({
-            "iyi-guides": "https://guides.iyi.dev", "iyi-try": "https://try.iyi.dev",
-        }),
+        "PATH": str(root / "bin") + os.pathsep + os.environ["PATH"],
+        "CALLS": str(calls), "GITHUB_OUTPUT": str(output), "TF_VAR_try_accounts_ready": "true",
+        "TF_VAR_custom_domains_enabled": "false", "TF_VAR_public_base_urls": "{}",
     }
-    for value, expected, success in (
-        ({"public": False}, "public=false", True),
-        ({"public": True}, "public=true", True),
-        ({"public": "true"}, "", False),
-        ({"public": True, "extra": 1}, "", False),
-        ({}, "", False),
-    ):
-        (root / "deploy/try-guides.json").write_text(json.dumps(value), encoding="utf-8")
-        output.write_text("", encoding="utf-8")
-        result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=env,
-                                capture_output=True, text=True)
-        require((result.returncode == 0) == success and
-                (not success or output.read_text(encoding="utf-8").strip() == expected),
-                f"public gate rejected or accepted the wrong value: {value}")
-    for invalid in (
-        {"TF_VAR_custom_domains_enabled": "false"},
-        {"TF_VAR_public_base_urls": "{}"},
-    ):
-        (root / "deploy/try-guides.json").write_text('{"public":true}', encoding="utf-8")
-        result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=env | invalid,
-                                capture_output=True, text=True)
-        require(result.returncode != 0, f"public gate accepted missing domain prerequisites: {invalid}")
-    print("public gate accepts true and false, rejects malformed input and missing domain prerequisites")
     domains = root / "deploy/custom-domains.json"
-    narrow_env = env | {"TF_VAR_custom_domains_enabled": "false"}
-    domains.write_text(json.dumps({"sites": ["iyi-guides", "iyi-try"]}), encoding="utf-8")
-    result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=narrow_env,
-                            capture_output=True, text=True)
-    require(result.returncode == 0, f"selected domains must permit a later gate flip: {result.stderr}")
-    for selection in ({"sites": ["iyi-guides"]}, {"sites": []}, {"sites": "iyi-guides"}, {}):
-        domains.write_text(json.dumps(selection), encoding="utf-8")
-        result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root, env=narrow_env,
+    pair = json.dumps({"iyi-guides": "https://guides.iyi.dev", "iyi-try": "https://try.iyi.dev"})
+
+    def gate(value, *, overrides=None, script=gate_script, selection=None, unset_bases=False):
+        (root / "deploy/try-guides.json").write_text(json.dumps(value), encoding="utf-8")
+        if selection is None:
+            domains.unlink(missing_ok=True)
+        else:
+            domains.write_text(json.dumps(selection), encoding="utf-8")
+        output.write_text("", encoding="utf-8")
+        calls.write_text("", encoding="utf-8")
+        case_env = env | (overrides or {})
+        if unset_bases:
+            case_env.pop("TF_VAR_public_base_urls", None)
+        result = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=case_env,
                                 capture_output=True, text=True)
-        require(result.returncode != 0, f"public gate accepted incomplete domain selection: {selection}")
-    domains.write_text(json.dumps({"sites": ["iyi-guides", "iyi-try"]}), encoding="utf-8")
-    result = subprocess.run(["bash", "-e", "-c", gate_script], cwd=root,
-                            env=narrow_env | {"TF_VAR_public_base_urls": "{}"}, capture_output=True, text=True)
-    require(result.returncode != 0, "domain selection must not bypass permanent base URLs")
-    print("public gate accepts the selected pair and refuses missing domains or base URLs")
+        return result, output.read_text(encoding="utf-8").strip(), calls.read_text(encoding="utf-8")
+
+    for value, expected, success in (
+        ({"public": False}, "public=false", True), ({"public": True}, "public=true", True),
+        ({"public": "true"}, "", False), ({"public": True, "extra": 1}, "", False), ({}, "", False),
+    ):
+        result, written, log = gate(value)
+        require((result.returncode == 0) == success and (not success or written == expected) and not log,
+                f"gate rejected or accepted the wrong value: {value}: {result.stderr}")
+    result, written, log = gate({"public": True}, unset_bases=True)
+    require(result.returncode == 0 and written == "public=true" and not log, "unset bases must use Hosting defaults")
+    for bad in ('{\"iyi-guides\":\"https://guides.iyi.dev\"}', 'null', '{} {}'):
+        result, _, _ = gate({"public": True}, overrides={"TF_VAR_public_base_urls": bad})
+        require(result.returncode != 0, "malformed or incomplete bases must be rejected")
+
+    selected = {"sites": ["iyi-guides", "iyi-try"]}
+    custom = {"TF_VAR_public_base_urls": pair}
+    result, written, log = gate({"public": True}, overrides=custom, selection=selected)
+    require(result.returncode == 0 and written == "public=true" and log.count('\"curl\"') == 2,
+            f"selected active custom domains must pass: {result.stderr}")
+    result, _, _ = gate({"public": True}, overrides=custom | {"TF_VAR_custom_domains_enabled": "true"})
+    require(result.returncode == 0, "legacy domain selection must also permit active custom domains")
+    for selection in (None, {"sites": ["iyi-guides"]}, {"sites": []}, {"sites": "iyi-guides"}, {}):
+        result, _, log = gate({"public": True}, overrides=custom, selection=selection)
+        require(result.returncode != 0 and not log, f"incomplete custom selection must fail before API calls: {selection}")
+    for condition in ({"FAKE_OWNERSHIP": "OWNERSHIP_MISSING"}, {"FAKE_API_FAIL": "true"}):
+        result, _, _ = gate({"public": True}, overrides=custom | condition, selection=selected)
+        require(result.returncode != 0, f"inactive or unreadable custom domain must fail: {condition}")
+
+    for old, replacement, overrides, selection in (
+        ("bash scripts/public-bases.sh active", "true", custom | {"FAKE_OWNERSHIP": "OWNERSHIP_MISSING"}, selected),
+        ('if [[ "$base_mode" == custom ]]; then', "if false; then", custom, None),
+    ):
+        mutant = gate_script.replace(old, replacement)
+        require(mutant != gate_script, "gate mutation must alter the script")
+        real, _, _ = gate({"public": True}, overrides=overrides, selection=selection)
+        broken, _, _ = gate({"public": True}, overrides=overrides, selection=selection, script=mutant)
+        require(real.returncode != 0 and broken.returncode == 0, f"gate mutation escaped: {old}")
+        print(f"mutation detected: {old}")
     bad_selector = gate_script.replace("deploy/custom-domains.json", "deploy/other-domains.json")
-    require(bad_selector != gate_script, "domain selector mutation must change the gate")
-    result = subprocess.run(["bash", "-e", "-c", bad_selector], cwd=root, env=narrow_env,
-                            capture_output=True, text=True)
-    require(result.returncode != 0, "a missing domain selector must refuse the public gate")
+    require(bad_selector != gate_script, "selector mutation must change the script")
+    result, _, _ = gate({"public": True}, overrides=custom, selection=selected, script=bad_selector)
+    require(result.returncode != 0, "the gate must refuse when its expected selection file is absent")
     print("mutation refused: gate reads a different domain selection")
+    print("public gate accepts default hosts and requires selected, active custom domains")
 
 gate_read = "public=$(jq -r '.public' deploy/try-guides.json)"
 bad_gate = apply.replace(gate_read, "public=$(jq -r '.public' deploy/other.json)", 1)

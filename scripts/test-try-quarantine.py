@@ -132,20 +132,27 @@ if command == "curl":
         if parts[6:] != ["customDomains"]:
             done(2)
         state["domain_reads"].append(service)
-        if service in state.get("fail_domains", []):
+        page_arg = next((a for a in args if a.startswith("pageToken=")), "pageToken=")
+        page_token = page_arg.split("=", 1)[1]
+        if service in state.get("fail_domains", []) or page_token in state.get("fail_domain_pages", {}).get(service, []):
             done(1)
         if service in state.get("invalid_domains", []):
             done(output='{"customDomains": false}')
-        page_arg = next((a for a in args if a.startswith("pageToken=")), "pageToken=")
-        page_token = page_arg.split("=", 1)[1]
+        raw_pages = state.get("raw_domain_pages", {}).get(service, {})
+        if page_token in raw_pages:
+            done(output=raw_pages[page_token])
         number = int(page_token[5:]) if page_token else 0
         pages = state["domains"].get(service, [[]])
         if number >= len(pages):
             done(2)
-        payload = {"customDomains": [
-            {"name": "projects/iyi-lang/sites/" + service + "/customDomains/" + domain}
-            for domain in pages[number]
-        ]}
+        payload = {"customDomains": []}
+        for domain in pages[number]:
+            if isinstance(domain, str):
+                domain = {"domain": domain}
+            domain = domain.copy()
+            host = domain.pop("domain")
+            domain["name"] = "projects/iyi-lang/sites/" + service + "/customDomains/" + host
+            payload["customDomains"].append(domain)
         if number + 1 < len(pages):
             payload["nextPageToken"] = "page-" + str(number + 1)
         done(output=json.dumps(payload))
@@ -253,6 +260,20 @@ with tempfile.TemporaryDirectory() as directory:
         assert "fake-access-token" not in result.stdout + result.stderr
         assert all(c[0] != "npx" or "deploy" not in c for c in calls), calls
         return result, calls, updated
+
+    def assert_requires_probe(state, domain, *, target=script):
+        failed, calls, _ = run(state, target=target)
+        assert failed.returncode != 0, ("probe unexpectedly succeeded", domain, failed.stdout, failed.stderr)
+        for path in ("/health", "/api/v1/limits"):
+            assert "https://" + domain + path in checked_urls(calls), (domain, path, calls)
+        assert "https://" + domain + "/health did not prove origin refusal (HTTP 000" in failed.stderr, failed.stderr
+        assert_both_attempted(calls)
+
+    def assert_listing_failure(state, *, target=script):
+        failed, calls, _ = run(state, target=target)
+        assert failed.returncode != 0, ("listing unexpectedly accepted", failed.stdout, failed.stderr)
+        assert "Cannot list custom Hosting domains for iyi-try" in failed.stderr, failed.stderr
+        assert_both_attempted(calls)
 
     state = initial_state()
     state["services"]["iyi-guides"]["policy"] = public_policy()
@@ -409,6 +430,88 @@ with tempfile.TemporaryDirectory() as directory:
     assert failed.returncode != 0 and "https://try.iyi.dev/health did not prove origin refusal (HTTP 000" in failed.stderr, failed.stderr
     assert "https://guides.iyi.dev/health" in checked_urls(calls)
     assert_both_attempted(calls)
+
+    # Only explicit missing or pending ownership can excuse an unreachable
+    # custom domain. Every other state, including an omitted field, is probed.
+    state = initial_state()
+    state["domains"]["iyi-try"] = [
+        [{"domain": "missing.iyi.dev", "ownershipState": "OWNERSHIP_MISSING"},
+         {"domain": "active.iyi.dev", "ownershipState": "ACTIVE"},
+         {"domain": "owned.iyi.dev", "ownershipState": "OWNERSHIP_ACTIVE"}],
+        [{"domain": "pending.iyi.dev", "ownershipState": "OWNERSHIP_PENDING"},
+         {"domain": "future.iyi.dev", "ownershipState": "FUTURE_STATE"},
+         {"domain": "unreported.iyi.dev"}],
+    ]
+    state["dns_fail_hosts"] = ["missing.iyi.dev", "pending.iyi.dev"]
+    passed, calls, updated = run(state)
+    assert passed.returncode == 0, (passed.stdout, passed.stderr)
+    assert updated["domain_reads"] == ["iyi-try", "iyi-try", "iyi-guides"], updated["domain_reads"]
+    assert_both_attempted(calls)
+    for domain, ownership in (("missing.iyi.dev", "OWNERSHIP_MISSING"),
+                              ("pending.iyi.dev", "OWNERSHIP_PENDING")):
+        assert "Skipping custom domain " + domain + " for iyi-try (" + ownership + ")." in passed.stderr
+        assert all("https://" + domain + "/" not in url for url in checked_urls(calls)), (domain, calls)
+    for domain in ("active.iyi.dev", "owned.iyi.dev", "future.iyi.dev", "unreported.iyi.dev"):
+        for path in ("/health", "/api/v1/limits"):
+            assert "https://" + domain + path in checked_urls(calls), (domain, path, calls)
+        unreachable = copy.deepcopy(state)
+        unreachable["dns_fail_hosts"].append(domain)
+        assert_requires_probe(unreachable, domain)
+
+    # Every page must be readable and well formed before it can authorize skips.
+    for ownership in (None, False, 0, [], {}):
+        invalid = initial_state()
+        invalid["domains"]["iyi-try"] = [[{"domain": "bad.iyi.dev", "ownershipState": ownership}]]
+        assert_listing_failure(invalid)
+    for raw in ("", "{", "{}{}", "[]", '{"nextPageToken": 5}', '{"customDomains": false}'):
+        invalid = initial_state()
+        invalid["raw_domain_pages"] = {"iyi-try": {"": raw}}
+        assert_listing_failure(invalid)
+    for failure in ("api", "malformed", "nonstring"):
+        invalid = initial_state()
+        invalid["domains"]["iyi-try"] = [["first.iyi.dev"], ["second.iyi.dev"]]
+        if failure == "api":
+            invalid["fail_domain_pages"] = {"iyi-try": ["page-1"]}
+        elif failure == "malformed":
+            invalid["raw_domain_pages"] = {"iyi-try": {"page-1": "{"}}
+        else:
+            invalid["domains"]["iyi-try"][1] = [{"domain": "second.iyi.dev", "ownershipState": None}]
+        assert_listing_failure(invalid)
+
+    # Exercise the same assertions against unsafe versions of the real script.
+    original = script.read_text(encoding="utf-8")
+    for label, suffix, domain in (
+        ("active", "|ACTIVE", "active.iyi.dev"),
+        ("owned", "|OWNERSHIP_ACTIVE", "owned.iyi.dev"),
+        ("absent", '|""', "unreported.iyi.dev"),
+    ):
+        old = "OWNERSHIP_MISSING|OWNERSHIP_PENDING)"
+        mutant_source = original.replace(old, "OWNERSHIP_MISSING|OWNERSHIP_PENDING" + suffix + ")")
+        assert mutant_source != original
+        mutant = tmp / ("unsafe-" + label + ".sh")
+        mutant.write_text(mutant_source, encoding="utf-8")
+        unreachable = copy.deepcopy(state)
+        unreachable["dns_fail_hosts"].append(domain)
+        try:
+            assert_requires_probe(unreachable, domain, target=mutant)
+        except AssertionError as error:
+            assert error.args[0][0] == "probe unexpectedly succeeded", error
+        else:
+            raise AssertionError("probe assertion accepted " + label + " skip mutant")
+
+    old = 'echo "Cannot list custom Hosting domains for $service." >&2\n    failed=1'
+    mutant_source = original.replace(old, 'echo "Cannot list custom Hosting domains for $service." >&2\n    :')
+    assert mutant_source != original
+    mutant = tmp / "unsafe-unreadable-listing.sh"
+    mutant.write_text(mutant_source, encoding="utf-8")
+    invalid = initial_state()
+    invalid["fail_domains"] = ["iyi-try"]
+    try:
+        assert_listing_failure(invalid, target=mutant)
+    except AssertionError as error:
+        assert error.args[0][0] == "listing unexpectedly accepted", error
+    else:
+        raise AssertionError("listing assertion accepted unreadable listing mutant")
 
     state = initial_state()
     state["curl_failures"] = ["iyi-try.web.app/health"]

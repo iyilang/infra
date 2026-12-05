@@ -1,0 +1,14 @@
+{
+  "hosting": {
+    "site": "iyi-try",
+    "public": "empty",
+    "headers": [
+      {"source": "/", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]},
+      {"source": "**", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]}
+    ],
+    "redirects": [
+      {"source": "/", "destination": "https://guides.iyi.dev/", "type": 302}
+    ],
+    "rewrites": [{"source": "**", "run": {"serviceId": "iyi-try", "region": "us-central1"}}]
+  }
+}

@@ -76,11 +76,23 @@ case "${IYI_TRY_PUBLIC:-false}" in
       echo 'Public Try and Guides require both service images.' >&2
       exit 1
     fi
+    bases=$(bash scripts/public-bases.sh) || exit 1
+    read -r public_mode guides_base _ <<<"$bases"
+    case "$public_mode" in
+      default) try_config=hosting/try-public.firebase.json ;;
+      custom) try_config=hosting/try-public-permanent.firebase.json ;;
+      *) echo 'Invalid public origin mode.' >&2; exit 1 ;;
+    esac
+    if ! jq -e --arg destination "$guides_base/" \
+      '.hosting.redirects == [{"source": "/", "destination": $destination, "type": 302}]' "$try_config" >/dev/null; then
+      echo 'Try redirect must point to the configured Guides origin.' >&2
+      exit 1
+    fi
     for service in iyi-guides iyi-try; do
       gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >/dev/null
     done
     deploy_site iyi-guides hosting/guides.firebase.json
-    deploy_site iyi-try hosting/try-public.firebase.json
+    deploy_site iyi-try "$try_config"
     ;;
   false) ;;
   *)

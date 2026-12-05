@@ -67,7 +67,7 @@ The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
 
 ## Try and guides readiness
 
-Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. The committed `deploy/try-guides.json` gate enables public release after the main deployment's checks pass. A successful release serves Guides at `https://guides.iyi.dev/` and redirects the root of `https://try.iyi.dev/` to Guides.
+Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. The committed `deploy/try-guides.json` gate enables public release after the main deployment's checks pass. With `IYI_PUBLIC_BASE_URLS` unset, the release serves Guides at `https://iyi-guides.web.app/` and redirects `https://iyi-try.web.app/` to Guides. The permanent domains can be selected after Firebase verifies their ownership and certificates.
 
 The public launch uses Firebase Hosting and the direct `run.app` URLs of `iyi-try` and `iyi-guides`. Once the gate opens, those URLs are public by design. All callers share one identity, so every request reports `{"ip":"unknown","source":"shared"}`. The global daily budget (`IYI_TRY_DAILY_RUNNER_SECONDS`, default 36,000) bounds the runner time that all callers share. No load balancer, per-IP limiter, or Cloud Armor is part of this launch. `iyi-try-runner` stays invokable only by the Try runtime account.
 
@@ -140,14 +140,18 @@ The [cutover guide](docs/CUTOVER.md) covers domains and checksum identity.
 
 ### Launch order and rollback
 
-Before the gate opens, these must be true, in this order:
+For the Hosting-hostname launch:
 
 1. `iyilang/try#11` (runner memory accounting) and `iyilang/guides#16` (English learning examples) are merged, and `deploy/images.json` pins their merged commits. This change does not move the pins.
-2. Merge the reviewed custom-domain selection. `deploy/custom-domains.json` selects `guides.iyi.dev` and `try.iyi.dev`; leave `IYI_CUSTOM_DOMAINS_ENABLED` unset so it does not also select `proxy.iyi.dev` and `sum.iyi.dev`.
-3. Read the records Firebase requires for each domain, from the Firebase console (Hosting, Custom domains) or from `terraform output -json custom_domain_dns_updates` with read access to the Terraform state. Add those records at the DNS host for `iyi.dev` and keep every existing record, including mail records. Add to an existing TXT set rather than replacing it. The record types and values come from Firebase, never from this repository.
-4. Wait until Firebase reports ownership active and an issued certificate for both domains. Firebase can remove a domain whose ownership is not verified within 30 days.
-5. Set the repository variable `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}`. The next main push applies it, so canonical and discovery links use the custom domains before the gate opens.
-6. Merge a reviewed change that sets `"public": true` in `deploy/try-guides.json`. That merge runs the main apply, which opens Try and Guides only after its checks pass.
+2. Leave `IYI_PUBLIC_BASE_URLS` unset, or explicitly set both Try and Guides to their `web.app` origins.
+3. Merge a reviewed change that sets `"public": true` in `deploy/try-guides.json`. The main apply opens Try and Guides only after its checks pass.
+
+For the later custom-domain cutover:
+
+1. `deploy/custom-domains.json` selects `guides.iyi.dev` and `try.iyi.dev`. Leave `IYI_CUSTOM_DOMAINS_ENABLED` unset so it does not also select `proxy.iyi.dev` and `sum.iyi.dev`.
+2. Read the current records Firebase requires from the Firebase console or from `terraform output -json custom_domain_dns_updates`. Add them at the DNS host for `iyi.dev`, preserving existing records, including mail records and existing TXT values.
+3. Wait until Firebase reports active ownership, host and issued certificate for both domains. Firebase can remove a domain whose ownership is not verified within 30 days.
+4. Set `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}` and merge a reviewed infra change. The main apply rechecks domain readiness before using the custom URLs, deploys the matching Try redirect, and checks both Hosting and permanent paths. Avoid a main deployment while ownership is active but the custom-domain certificate is still provisioning: quarantine requires an uncached refusal from an owned custom domain.
 
 ### Rollback
 
@@ -182,7 +186,7 @@ done
 if (( failed )); then echo "Closure is not verified; investigate both services and sites." >&2; exit 1; fi
 ```
 
-Verify `/health` and a dynamic path (`/openapi.json` for Try, `/installing` for Guides) through both direct `run.app` and existing Hosting hostnames. Use a unique query string and `Cache-Control: no-cache` on each request. Each response must be 401 or 403, with no positive `Age` or hit marker in `Via` or `X-Cache` headers; a 404, DNS failure, or failed request does not prove origin closure. Check associated custom domains too. If a site has no live Hosting release, verify its absence through the Hosting API rather than treating a 404 as origin proof.
+Verify `/health` and a dynamic path (`/openapi.json` for Try, `/installing` for Guides) through both direct `run.app` and existing Hosting hostnames. Use a unique query string and `Cache-Control: no-cache` on each request. Each response must be 401 or 403, with no positive `Age` or hit marker in `Via` or `X-Cache` headers; a 404, DNS failure, or failed request does not prove origin closure. Check associated custom domains too, except those Firebase explicitly reports as `OWNERSHIP_MISSING` or `OWNERSHIP_PENDING`. A missing or unknown ownership field still requires a probe, and an unreadable domain listing fails closure verification. If a site has no live Hosting release, verify its absence through the Hosting API rather than treating a 404 as origin proof.
 
 Closing IAM leaves the existing Hosting release in place, including the Try root redirect. Previously cached public pages may remain available after closure. Guides HTML advertises `max-age=300, s-maxage=600`; immutable assets can remain cached longer. That residual is accepted because the content is public by design.
 

@@ -73,6 +73,22 @@ variable "try_accounts_ready" {
   default     = false
 }
 
+variable "docs_accounts_ready" {
+  description = "Enable Docs only after its runtime account has been bootstrapped."
+  type        = bool
+  nullable    = false
+  default     = false
+  validation {
+    condition = try(
+      toset(keys(jsondecode(file("${path.module}/../deploy/docs.json")))) == toset(["public"]) &&
+      contains(["true", "false"], jsonencode(jsondecode(file("${path.module}/../deploy/docs.json")).public)) &&
+      (!jsondecode(file("${path.module}/../deploy/docs.json")).public || var.docs_accounts_ready),
+      false
+    )
+    error_message = "Docs rollout must contain only a boolean public flag, and public requires bootstrapped accounts."
+  }
+}
+
 variable "try_daily_runner_seconds" {
   description = "Try's daily runner-second budget; the front resets its counter at UTC midnight."
   type        = number

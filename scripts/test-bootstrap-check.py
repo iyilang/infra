@@ -15,8 +15,9 @@ SCRIPT = ROOT / "bootstrap" / "bootstrap.sh"
 MARKER = "managed-by: iyilang/infra bootstrap"
 PROVIDER = "projects/477913052471/locations/global/workloadIdentityPools/iyi-github/providers/github"
 LABELS = {"stack": "iyi", "managed_by": "iyi_infra"}
-NEW_ACCOUNTS = ("iyi-try", "iyi-try-runner", "iyi-guides")
+NEW_ACCOUNTS = ("iyi-try", "iyi-try-runner", "iyi-guides", "iyi-docs")
 RUNTIME_EMAIL = "iyi-try-runner@iyi-lang.iam.gserviceaccount.com"
+DOCS_EMAIL = "iyi-docs@iyi-lang.iam.gserviceaccount.com"
 
 
 def arguments(words):
@@ -116,8 +117,10 @@ def fake_gcloud(words):
         account = "XYZ999-XYZ999-XYZ999" if scenario == "billing-other-account" else "ABC123-DEF456-ABC123"
         result = {"billingEnabled": scenario != "billing-disabled", "billingAccountName": f"billingAccounts/{account}"}
     elif words[:4] == ["iam", "service-accounts", "keys", "list"]:
-        keyed = "--iam-account=iyi-try-runner@iyi-lang.iam.gserviceaccount.com" in words
-        result = [{"name": "projects/iyi-lang/serviceAccounts/x/keys/y"}] if scenario == "user-managed-key" and keyed else []
+        keyed = ((scenario == "user-managed-key" and
+                  "--iam-account=iyi-try-runner@iyi-lang.iam.gserviceaccount.com" in words) or
+                 (scenario == "docs-user-managed-key" and f"--iam-account={DOCS_EMAIL}" in words))
+        result = [{"name": "projects/iyi-lang/serviceAccounts/x/keys/y"}] if keyed else []
     elif words[:3] == ["billing", "budgets", "list"]:
         result = [{"displayName": "iyi-lang monthly alert", "budgetFilter": {"projects": ["projects/477913052471"]},
                    "amount": {"specifiedAmount": {"currencyCode": "USD", "units": "200"}},
@@ -183,6 +186,10 @@ def fake_gcloud(words):
             bindings = bindings + [{"role": "roles/run.invoker", "members": ["serviceAccount:iyi-try-runner@iyi-lang.iam.gserviceaccount.com"]}]
         if scenario == "newsletter-unscoped-role" and key == "projects iyi-lang":
             bindings = bindings + [{"role": "roles/cloudsql.client", "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
+        if scenario == "docs-extra-grant" and key == f"iam service-accounts {DOCS_EMAIL}":
+            bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]
+        if scenario == "docs-project-runtime-role" and key == "projects iyi-lang":
+            bindings = bindings + [{"role": "roles/run.invoker", "members": [f"serviceAccount:{DOCS_EMAIL}"]}]
         result = {"bindings": [{"role": "roles/owner", "members": "not an array"}]} if scenario == "malformed-policy" else {"bindings": bindings}
     else:
         raise SystemExit(f"fake gcloud rejected non-read or unknown command: {words!r}")
@@ -249,6 +256,9 @@ def main():
             ("billing-disabled", "DRIFT: the supplied billing account"),
             ("account-extra-grant", f"DRIFT: service account {RUNTIME_EMAIL} grants access beyond"),
             ("project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("docs-extra-grant", f"DRIFT: service account {DOCS_EMAIL} grants access beyond"),
+            ("docs-project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("docs-user-managed-key", f"DRIFT: service account {DOCS_EMAIL} has a user-managed key"),
             ("newsletter-unscoped-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
             ("user-managed-key", f"DRIFT: service account {RUNTIME_EMAIL} has a user-managed key"),
         ):

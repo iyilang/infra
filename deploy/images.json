@@ -23,6 +23,12 @@
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
   },
+  "docs": {
+    "source": "https://github.com/jwaldrip/packs.git",
+    "commit": "2cb6c7e6d239f1ea079572f7e74e37b0e99772f3",
+    "context": ".",
+    "dockerfile": "infra:images/docs/Dockerfile"
+  },
   "try": {
     "source": "https://github.com/iyilang/try.git",
     "commit": "6fc3d4eb9a7ef32f2a3e05976e9a1d01ed89030e",

@@ -92,17 +92,19 @@ def validation_stoop_contract(body):
         "terraform -chdir=terraform init -backend=false -input=false",
         "stoop run --allow-network -- terraform -chdir=terraform test",
         "stoop run --allow-network -- terraform -chdir=terraform validate",
+        "stoop run --allow-network -- python3 scripts/test-docs-plan.py",
         *[f"stoop run -- python3 scripts/{name}" for name in (
             "test-plan-gate.py", "test-images.py", "test-check-docs.py",
             "test-catalog-guard.py", "test-workflow-gate.py",
             "check-bootstrap-gcloud-help.py", "test-bootstrap-check.py",
             "test-sanitized-log.py", "test-public-bases.py", "test-try-readiness.py",
-            "test-try-private-proof.py", "test-try-quarantine.py", "test-try-public.py",
+            "test-try-private-proof.py", "test-docs-private-proof.py", "test-docs-gate.py",
+            "test-try-quarantine.py", "test-try-public.py",
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py",
         )],
-        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh",
+        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh",
     ]
 
 
@@ -613,3 +615,224 @@ require(weakened != apply and not containment_contract(weakened),
         "containment authentication must reject a weakened condition")
 print("mutation refused: containment authentication bypasses admission")
 print("Workflow guards reject fork and non-main applies and isolate PR plans from the deployer.")
+
+
+def job_in(text, name):
+    match = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:\n|\Z)", text)
+    if not match:
+        raise ValueError(f"missing job: {name}")
+    return match.group(1)
+
+
+def docs_result_contract(text):
+    body = job_in(text, "docs-proof")
+    block = step(body, "Require the private Docs proof")
+    return (guard(body) == guard(apply) and "    needs: [apply]\n" in body and
+            "    permissions: {}\n" in body and "uses:" not in body and "secrets" not in body and
+            len(re.findall(r"(?m)^      - ", body)) == 1 and
+            all(f"{name}: ${{{{ needs.apply.outputs.{output} }}}}" in block for name, output in (
+                ("DOCS_READY", "docs_ready"), ("DOCS_AUDIENCE", "docs_audience"),
+                ("DOCS_ENABLED", "docs_enabled"), ("DOCS_AUTH", "docs_auth"), ("DOCS_PROOF", "docs_proof"))))
+
+
+def docs_result(text, outputs):
+    # Run the job's actual shell block with its actual output bindings, no credentials.
+    block = step(job_in(text, "docs-proof"), "Require the private Docs proof")
+    lines = block.splitlines()
+    env_at, run_at = lines.index("        env:"), lines.index("        run: |")
+    env = {"PATH": os.environ["PATH"]}
+    for line in lines[env_at + 1:run_at]:
+        match = re.fullmatch(r"          ([A-Z_]+): \$\{\{ needs\.apply\.outputs\.([a-z_]+) \}\}", line)
+        if not match:
+            raise ValueError(f"unsupported Docs output binding: {line}")
+        env[match.group(1)] = outputs.get(match.group(2), "")
+    script = "\n".join(line[10:] for line in lines[run_at + 1:]) + "\n"
+    return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script],
+                          env=env, capture_output=True, text=True).returncode == 0
+
+
+require(docs_result_contract(workflow), "Docs result job must be credentialless and depend only on apply")
+for values, expected in (
+    (("false", "skipped", "", "skipped", "skipped"), True),
+    (("true", "success", "false", "skipped", "skipped"), True),
+    (("true", "success", "true", "success", "success"), True),
+    (("true", "failure", "", "skipped", "skipped"), False),
+    (("true", "failure", "true", "success", "success"), False),
+    (("true", "success", "true", "failure", "success"), False),
+    (("true", "success", "true", "success", "failure"), False),
+    (("true", "success", "true", "skipped", "success"), False),
+    (("true", "success", "true", "success", "skipped"), False),
+    (("true", "success", "", "success", "success"), False),
+    (("true", "cancelled", "", "skipped", "skipped"), False),
+    (("", "", "", "", ""), False),
+):
+    output = dict(zip(("docs_ready", "docs_audience", "docs_enabled", "docs_auth", "docs_proof"), values))
+    require(docs_result(workflow, output) == expected, f"incorrect Docs verdict: {values}")
+
+
+STATUS = re.compile(r"\b(?:success|failure|cancelled|always)\(\)")
+REFERENCE = re.compile(r"\b(?:success|failure|cancelled|always)\(\)|\b(?:env|steps|github|needs)\.[A-Za-z0-9_.-]+|\b[A-Za-z]+\(")
+
+
+def step_condition(expression, values):
+    # GitHub applies an implicit success() to step conditions without a status function.
+    if not STATUS.search(expression):
+        expression = f"success() && ({expression})"
+
+    def ref(match):
+        token = match.group(0)
+        if token not in values:
+            raise ValueError(f"unsupported workflow condition reference {token}: {expression}")
+        return repr(values[token])
+
+    tree = ast.parse(REFERENCE.sub(ref, expression).replace("&&", " and ").replace("||", " or "), mode="eval")
+
+    def interpret(node):
+        if isinstance(node, ast.Expression):
+            return interpret(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (bool, str)):
+            return node.value
+        if isinstance(node, ast.BoolOp):
+            items = [interpret(item) for item in node.values]
+            if isinstance(node.op, ast.And):
+                return all(items)
+            if isinstance(node.op, ast.Or):
+                return any(items)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+            left, right = interpret(node.left), interpret(node.comparators[0])
+            if isinstance(node.ops[0], ast.Eq):
+                return left == right
+            if isinstance(node.ops[0], ast.NotEq):
+                return left != right
+        raise ValueError(f"unsupported workflow condition: {expression}")
+
+    return interpret(tree)
+
+
+def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true",
+                 try_ready="true", outputs_on_failure=()):
+    """Replay actual YAML step guards and outcome masking with injected step results."""
+    failed, outcomes, outputs, ran = False, {}, {}, []
+    env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
+    produced = {
+        "public_gate": {"public": public},
+        "docs_gate": {"public": "false"},
+        "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
+        "docs_proof_auth": {"id_token": "fake-token"},
+    }
+    blocks = re.findall(r"(?ms)^      - (.*?)(?=^      - |\Z)", body.split("\n    steps:\n", 1)[1])
+    for block in blocks:
+        name = re.search(r"(?m)^(?:name|uses): (.+)$", block).group(1)
+        ident = re.search(r"(?m)^        id: (\S+)$", block)
+        ident = ident.group(1) if ident else None
+        guards = re.findall(r"(?m)^        if: \$\{\{ (.*) \}\}$", block)
+        masked = re.findall(r"(?m)^        continue-on-error: (\S+)$", block)
+        require(len(guards) <= 1 and masked in ([], ["true"]), f"unsupported step: {name}")
+        values = {"success()": not failed, "failure()": failed, "cancelled()": False, "always()": True}
+        values.update({f"env.{key}": value for key, value in env.items()})
+        values.update({f"steps.{key}.outcome": value for key, value in outcomes.items()})
+        for key, items in produced.items():
+            values.setdefault(f"steps.{key}.outcome", "skipped")
+            for item in items:
+                values[f"steps.{key}.outputs.{item}"] = outputs.get(key, {}).get(item, "")
+        if not (step_condition(guards[0], values) if guards else not failed):
+            if ident:
+                outcomes[ident] = "skipped"
+            continue
+        ran.append(name)
+        outcome = "failure" if name in failing or ident in failing else "success"
+        if ident:
+            outcomes[ident] = outcome
+            if outcome == "success" or ident in outputs_on_failure:
+                outputs[ident] = produced.get(ident, {})
+        failed = failed or (outcome == "failure" and not masked)
+    header = body.split("\n    steps:\n", 1)[0]
+    declared = re.search(r"(?ms)^    outputs:\n((?:^      [^\n]+\n)+)", header)
+    job_outputs = {}
+    for line in declared.group(1).splitlines() if declared else []:
+        key, _, expression = line.strip().partition(": ")
+        match = re.fullmatch(r"\$\{\{ ([A-Za-z0-9_.]+) \}\}", expression)
+        if not match:
+            raise ValueError(f"unsupported apply output: {line}")
+        parts = match.group(1).split(".")
+        if parts[0] == "env" and len(parts) == 2:
+            job_outputs[key] = env.get(parts[1], "")
+        elif parts[0] == "steps" and len(parts) == 3 and parts[2] == "outcome":
+            job_outputs[key] = outcomes.get(parts[1], "skipped")
+        elif parts[0] == "steps" and len(parts) == 4 and parts[2] == "outputs":
+            job_outputs[key] = outputs.get(parts[1], {}).get(parts[3], "")
+        else:
+            raise ValueError(f"unsupported apply output: {line}")
+    return "failure" if failed else "success", ran, job_outputs
+
+
+OPEN = "Open Try and Guides to anonymous callers"
+CLOSE = "Close Try after failed or cancelled release"
+
+
+def replay(text, failing=(), **kwargs):
+    result, ran, outputs = replay_apply(job_in(text, "apply"), failing, **kwargs)
+    docs = docs_result(text, outputs) if result == "success" else None
+    state = {"opened": OPEN in ran, "closed": CLOSE in ran, "apply": result,
+             "recovery": recovery_runs(job_in(text, "recover-failed-apply"), "success", "success", result),
+             "docs": docs}
+    return state, outputs
+
+
+OK = dict(opened=True, closed=False, apply="success", recovery=False, docs=True)
+DOCS_FAILED = dict(opened=True, closed=False, apply="success", recovery=False, docs=False)
+TRY_FAILED = dict(opened=False, closed=True, apply="failure", recovery=True, docs=None)
+SCENARIOS = (
+    ((), {}, OK),
+    (("docs_audience",), {}, DOCS_FAILED),
+    (("docs_audience",), {"outputs_on_failure": ("docs_audience",)}, DOCS_FAILED),
+    (("docs_proof_auth",), {"outputs_on_failure": ("docs_proof_auth",)}, DOCS_FAILED),
+    (("docs_proof",), {}, DOCS_FAILED),
+    ((), {"ready": "false"}, OK),
+    ((), {"enabled": "false"}, OK),
+    (("docs_proof",), {"public": "false"},
+     dict(opened=False, closed=False, apply="success", recovery=False, docs=False)),
+    (("try_proof_auth",), {}, TRY_FAILED),
+    (("guides_proof_auth",), {}, TRY_FAILED),
+    (("Prove private Try previews",), {}, TRY_FAILED),
+    (("docs_gate",), {}, TRY_FAILED),
+    (("Deploy Hosting",), {}, TRY_FAILED),
+    (("docs_proof", "Smoke anonymous Try and Guides"), {},
+     dict(opened=True, closed=True, apply="failure", recovery=True, docs=None)),
+)
+
+
+def scenarios_hold(text):
+    return all(replay(text, failing, **kwargs)[0] == expected for failing, kwargs, expected in SCENARIOS)
+
+
+require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
+state, output = replay(workflow, ("docs_proof_auth",), outputs_on_failure=("docs_proof_auth",))
+require(state == DOCS_FAILED and output["docs_auth"] == "failure" and output["docs_proof"] == "success",
+        "an auth failure remains fatal to Docs even if it wrote a token and the proof succeeded")
+print("replay: Docs audience, auth and proof failures keep Try open but fail Docs; Try failures close it")
+
+# Every mutant changes the real YAML and must break an actual replay scenario.
+for description, old, new in (
+    ("unmasked Docs audience", "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n        continue-on-error: true\n",
+     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n"),
+    ("unmasked Docs auth", "        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
+     "        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
+    ("unmasked Docs proof", "        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
+     "        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
+    ("masked Try proof", "      - name: Prove private Try previews\n",
+     "      - name: Prove private Try previews\n        continue-on-error: true\n"),
+    ("masked public Docs gate", "      - name: Read the Docs public gate\n        id: docs_gate\n",
+     "      - name: Read the Docs public gate\n        id: docs_gate\n        continue-on-error: true\n"),
+    ("auth outcome replaced by proof outcome", "docs_auth: ${{ steps.docs_proof_auth.outcome }}",
+     "docs_auth: ${{ steps.docs_proof.outcome }}"),
+    ("proof outcome replaced by audience outcome", "docs_proof: ${{ steps.docs_proof.outcome }}",
+     "docs_proof: ${{ steps.docs_audience.outcome }}"),
+    ("verdict accepts failed auth", "true/success/true/success/success)",
+     "true/success/true/*/success)"),
+    ("verdict accepts failed proof", "true/success/true/success/success)",
+     "true/success/true/success/*)"),
+):
+    mutant = workflow.replace(old, new, 1)
+    require(mutant != workflow and not scenarios_hold(mutant), f"undetected workflow mutant: {description}")
+    print(f"mutation detected: {description}")

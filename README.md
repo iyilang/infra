@@ -67,7 +67,7 @@ The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
 
 ## Try and guides readiness
 
-As of 2026-12-03, Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. Public access is gated by `deploy/try-guides.json`, whose `public` value is `false` on this branch, so merging this change leaves Try and Guides closed to anonymous callers.
+Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. The committed `deploy/try-guides.json` gate enables public release after the main deployment's checks pass. A successful release serves Guides at `https://guides.iyi.dev/` and redirects the root of `https://try.iyi.dev/` to Guides.
 
 The public launch uses Firebase Hosting and the direct `run.app` URLs of `iyi-try` and `iyi-guides`. Once the gate opens, those URLs are public by design. All callers share one identity, so every request reports `{"ip":"unknown","source":"shared"}`. The global daily budget (`IYI_TRY_DAILY_RUNNER_SECONDS`, default 36,000) bounds the runner time that all callers share. No load balancer, per-IP limiter, or Cloud Armor is part of this launch. `iyi-try-runner` stays invokable only by the Try runtime account.
 

@@ -33,7 +33,7 @@ url = next((x for x in args if x.startswith('https://')), '')
 def arg(name): return args[args.index(name) + 1] if name in args else None
 status = '200'
 headers = 'HTTP/2 200\\r\\nX-Robots-Tag: noindex, nofollow\\r\\n\\r\\n'
-if 'runner-test.run.app' in url: status, body = '403', ''
+if 'runner-test.run.app' in url or 'runner-candidate.run.app' in url: status, body = '403', ''
 elif url.endswith('/hostile.iyi'): body = 'puts 1\\n'
 elif url.endswith('/expect-confined.txt'): body = pathlib.Path(os.environ['TEST_MANIFEST']).read_text()
 elif url.startswith('https://iyi-guides--preview.web.app/'):
@@ -51,7 +51,7 @@ elif url.startswith('https://iyi-guides--preview.web.app/'):
         body = 'body{}'
         headers = ('HTTP/2 200\\r\\nCache-Control: ' +
                    os.environ.get('GUIDES_ASSET_CACHE', 'public, max-age=31536000, immutable') + '\\r\\n\\r\\n')
-    elif url.endswith('/guides.json'): body = json.dumps({'parts': [{'chapters': [{'slug': 'installing'}]}]})
+    elif url.endswith('/guides.json'): body = json.dumps({'commit': os.environ.get('GUIDES_COMMIT', os.environ['TEST_GUIDES_COMMIT']), 'parts': [{'chapters': [{'slug': 'installing'}]}]})
     elif url.endswith('/api/v1/versions'): body = json.dumps({'versions': [{'version': '0.22.0'}]})
     elif url.endswith('/search?q=install'):
         assert '--config' in args and 'Accept: application/json;q=0' in args
@@ -75,7 +75,7 @@ elif url.endswith('/api/v1/run'):
     body = json.dumps({'phase': 'run', 'exit_code': 0, 'timed_out': False, 'stdout_truncated': False, 'stdout': out})
 elif url.endswith('/api/v1/limits'):
     forged = any('Fastly-Client-IP:' in x for x in args)
-    direct = 'front-test.run.app' in url
+    direct = 'front-test.run.app' in url or 'front-candidate.run.app' in url
     spoofed = ((forged and not direct and os.environ.get('SPOOF') == 'true') or
                (direct and os.environ.get('DIRECT_SPOOF') == 'true') or
                (not forged and not direct and os.environ.get('NORMAL_SPOOF') == 'true'))
@@ -133,6 +133,7 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "TEST_MANIFEST": str(tmp / "manifest"),
         "TEST_COUNTS": str(counts), "TEST_CLOCK": str(clock),
         "TEST_HOSTILE": str(tmp / "hostile"), "TF_VAR_try_accounts_ready": "true",
+        "TEST_GUIDES_COMMIT": json.loads((root / "deploy/images.json").read_text())["guides"]["commit"],
         "TF_VAR_service_images": json.dumps({"iyi-try": "front"}), "IYI_TRY_PROOF_MODE": "true",
         "IYI_TRY_PROOF_URL": "https://iyi-try--preview.web.app", "IYI_TRY_PROOF_TOKEN": "local-fake-token",
     }
@@ -177,6 +178,18 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
         assert result.returncode != 0 and seen[run] == 1 and elapsed == 0, (
             "proof POSTs must not retry an ambiguous response", status, seen, elapsed)
 
+    runner_urls = "https://runner-test.run.app https://runner-candidate.run.app"
+    tagged_runner = "POST https://runner-candidate.run.app/execute"
+    result, seen, _ = retry_probe({}, IYI_TRY_RUNNER_REFUSE_URLS=runner_urls,
+                                  IYI_TRY_DIRECT_URL="https://front-candidate.run.app")
+    assert result.returncode == 0 and seen[tagged_runner] == 1
+    assert "GET https://front-candidate.run.app/api/v1/limits" in seen
+    assert "GET https://front-test.run.app/api/v1/limits" not in seen
+    result, seen, _ = retry_probe({tagged_runner: [200]}, IYI_TRY_RUNNER_REFUSE_URLS=runner_urls)
+    assert result.returncode != 0 and seen[tagged_runner] == 1, "an exposed runner tag must fail the proof"
+    result, _, _ = retry_probe({}, IYI_TRY_HOSTILE="compat", RUNNER_TEMP=str(tmp))
+    assert result.returncode != 0, "hostile fixtures cannot be skipped without compatibility evidence"
+
     guides_env = env | {
         "TF_VAR_service_images": json.dumps({"iyi-guides": "guides"}),
         "IYI_GUIDES_PROOF_URL": "https://iyi-guides--preview.web.app",
@@ -203,6 +216,9 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
                                            "no versioned site CSS" in result.stderr), (
             "wrong HTML or asset caching must stop the private preview", extra, result.stdout, result.stderr)
         print(f"cache mutation refused: {extra}")
+
+    result, seen = guides_probe(GUIDES_COMMIT="0" * 40)
+    assert result.returncode != 0 and search not in seen, "a stale Guides commit must stop the proof"
 
     result, seen = guides_probe(GUIDES_SEARCH_TYPE="application/json; charset=utf-8")
     assert result.returncode != 0 and seen.get(search) == 1 and "Guides search q=0 failed" in result.stderr, (

@@ -541,3 +541,62 @@ with tempfile.TemporaryDirectory() as directory:
             "unproven or cached refusal must report containment failure", extra, log, result.stderr)
 
 print("Public Try checks main before each grant, contains failures, and verifies default and custom visitor paths.")
+
+# Hosting scope and tag admission use local fake commands and copied configs.
+with tempfile.TemporaryDirectory() as directory:
+    tmp = Path(directory)
+    for name in ("scripts", "hosting", "probe", "bin"):
+        (tmp / name).mkdir()
+    (tmp / "scripts/public-bases.sh").symlink_to(ROOT / "scripts/public-bases.sh")
+    paths = ("probe/firebase.json", "hosting/proxy.firebase.json", "hosting/sum.firebase.json",
+             "hosting/packs.firebase.json", "hosting/newsletter.firebase.json",
+             "hosting/guides.firebase.json", "hosting/try-public.firebase.json")
+    for path in paths:
+        (tmp / path).write_text((ROOT / path).read_text())
+    (tmp / "bin/gcloud").write_text('#!/bin/sh\nexit 0\n')
+    (tmp / "bin/npx").write_text('''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if "hosting:sites:list" in args:
+    sites = ("iyi-probe", "iyi-proxy", "iyi-sum", "iyi-packs", "iyi-newsletter", "iyi-guides", "iyi-try")
+    print(json.dumps({"status":"success", "result":{"sites":[{"name":"sites/"+x} for x in sites]}}))
+elif "deploy" in args:
+    with open(os.environ["DEPLOYS"], "a") as f: f.write(args[args.index("--config")+1] + "\\n")
+else: sys.exit(1)
+''')
+    for command in (tmp / "bin").iterdir():
+        command.chmod(0o755)
+    deploys = tmp / "deploys"
+    images = {x: "image" for x in ("iyi-probe-public", "iyi-proxy", "iyi-sum", "iyi-packs",
+                                    "iyi-newsletter", "iyi-guides", "iyi-try")}
+    env = os.environ | {"PATH": str(tmp / "bin") + os.pathsep + os.environ["PATH"],
+                        "DEPLOYS": str(deploys), "RUNNER_TEMP": str(tmp), "IYI_PROJECT_ID": "iyi-lang",
+                        "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
+                        "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+                        "TF_VAR_service_images": json.dumps(images), "IYI_TRY_PUBLIC": "true"}
+
+    def deploy(*args, **extra):
+        deploys.write_text("")
+        result = subprocess.run(["bash", str(ROOT / "scripts/deploy.sh"), *args], cwd=tmp,
+                                env=env | extra, capture_output=True, text=True)
+        return result, deploys.read_text().splitlines()
+
+    result, deployed = deploy("others")
+    assert result.returncode == 0 and set(deployed) == set(paths[:5]), (deployed, result.stderr)
+    result, deployed = deploy("try")
+    assert result.returncode == 0 and deployed == list(paths[5:]), (deployed, result.stderr)
+    result, deployed = deploy()
+    assert result.returncode == 0 and deployed == list(paths), (deployed, result.stderr)
+    result, deployed = deploy("try", IYI_TRY_PUBLIC="false")
+    assert result.returncode == 0 and deployed == []
+    result, deployed = deploy("wrong")
+    assert result.returncode != 0 and deployed == []
+    guides_config = tmp / "hosting/guides.firebase.json"
+    original = json.loads(guides_config.read_text())
+    for key in ("tag", "pinTag"):
+        altered = json.loads(json.dumps(original))
+        altered["hosting"]["rewrites"][0]["run"][key] = "candidate" if key == "tag" else True
+        guides_config.write_text(json.dumps(altered))
+        result, deployed = deploy("try")
+        assert result.returncode != 0 and not deployed and "cannot use run tags" in result.stderr, (key, deployed, result.stderr)
+print("Hosting scope excludes Try until promotion and rejects live tag routing.")

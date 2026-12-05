@@ -6,6 +6,11 @@ if [[ "${GITHUB_ACTIONS:-}" != true || "${GITHUB_REPOSITORY:-}" != iyilang/infra
   echo 'Hosting deployment is restricted to a main-branch push in iyilang/infra.' >&2
   exit 1
 fi
+scope=${1:-all}
+if (( $# > 1 )) || [[ "$scope" != all && "$scope" != others && "$scope" != try ]]; then
+  echo 'Usage: deploy.sh [all|others|try]' >&2
+  exit 2
+fi
 project=${IYI_PROJECT_ID:?IYI_PROJECT_ID is required}
 images=${TF_VAR_service_images:?TF_VAR_service_images is required}
 runner_temp=${RUNNER_TEMP:?RUNNER_TEMP is required}
@@ -47,6 +52,16 @@ check_site() {
     printf 'Hosting config for %s must name that site and preserve its noindex headers.\n' "$site" >&2
     return 1
   fi
+  if ! jq -e '
+    all(.hosting.rewrites[]?;
+      ((has("tag") or has("pinTag")) | not) and
+      (if (.run | type) == "object" then
+        (.run | (has("tag") or has("pinTag")) | not)
+       else true end))
+  ' "$config" >/dev/null; then
+    printf 'Hosting config for %s cannot use run tags or pinTag.\n' "$site" >&2
+    return 1
+  fi
 }
 
 deploy_site() {
@@ -55,17 +70,21 @@ deploy_site() {
   "${firebase[@]}" deploy --only hosting --project "$project" --config "$config" --non-interactive
 }
 
-for entry in "iyi-probe-public iyi-probe probe/firebase.json" \
-             "iyi-proxy iyi-proxy hosting/proxy.firebase.json" \
-             "iyi-sum iyi-sum hosting/sum.firebase.json" \
-             "iyi-packs iyi-packs hosting/packs.firebase.json" \
-             "iyi-newsletter iyi-newsletter hosting/newsletter.firebase.json"; do
-  read -r service site config <<<"$entry"
-  if jq -e --arg service "$service" '.[$service] | strings | test("[^[:space:]]")' <<<"$images" >/dev/null; then
-    gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >"$runner_temp/iyi-$service.log" 2>&1
-    deploy_site "$site" "$config"
-  fi
-done
+if [[ "$scope" != try ]]; then
+  for entry in "iyi-probe-public iyi-probe probe/firebase.json" \
+               "iyi-proxy iyi-proxy hosting/proxy.firebase.json" \
+               "iyi-sum iyi-sum hosting/sum.firebase.json" \
+               "iyi-packs iyi-packs hosting/packs.firebase.json" \
+               "iyi-newsletter iyi-newsletter hosting/newsletter.firebase.json"; do
+    read -r service site config <<<"$entry"
+    if jq -e --arg service "$service" '.[$service] | strings | test("[^[:space:]]")' <<<"$images" >/dev/null; then
+      gcloud run services describe "$service" --project "$project" --region us-central1 --format='value(metadata.name)' >"$runner_temp/iyi-$service.log" 2>&1
+      deploy_site "$site" "$config"
+    fi
+  done
+fi
+
+[[ "$scope" != others ]] || exit 0
 
 # Live Try and Guides configurations ship only with the committed public gate.
 # Their private previews were proven earlier in this run. Anonymous access opens

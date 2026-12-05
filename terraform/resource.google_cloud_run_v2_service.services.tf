@@ -6,6 +6,7 @@ resource "google_cloud_run_v2_service" "services" {
   ingress              = each.value.ingress
   invoker_iam_disabled = !contains(["iyi-try", "iyi-guides"], each.key)
   deletion_protection  = false
+  # try-rollout.py owns Try and Guides traffic; do not set traffic here.
 
   scaling {
     min_instance_count = 0
@@ -15,6 +16,13 @@ resource "google_cloud_run_v2_service" "services" {
   template {
     service_account = data.google_service_account.runtime[each.value.account].email
     timeout         = "60s"
+
+    dynamic "scaling" {
+      for_each = contains(["iyi-try", "iyi-guides"], each.key) ? [1] : []
+      content {
+        max_instance_count = each.value.max_instances
+      }
+    }
 
     dynamic "volumes" {
       for_each = contains(keys(local.service_database), each.key) ? [1] : []

@@ -12,16 +12,23 @@ These controls describe proposed infrastructure, not observed production billing
 - [Hosting version retention](../scripts/set-hosting-retention.sh) requests a limit of 10 finalized versions per site after an approved deployment. The API operation and actual retention have not yet been exercised.
 - [Newsletter database](../terraform/resource.google_sql_database_instance.newsletter.tf), when enabled, uses a dedicated `db-f1-micro` in Iowa, POSTGRES_16 and 10 GiB SSD. [Google's list prices](https://cloud.google.com/sql/pricing) are $0.0105 per hour for compute and $0.000232877 per GiB-hour for SSD: approximately $9.37 for 730 hours. Used backup storage is $0.000109589 per GiB-hour, with network charges additional. Shared-core instances have no Cloud SQL SLA. This is list pricing, not observed billing.
 
-- Try's front and runner each scale from zero to at most one instance. The
-  runner has two vCPUs, 2 GiB of memory and a 512 MiB in-memory scratch volume.
+- Try's serving front and runner each have a service-level maximum of one
+  instance. A tagged candidate with 0% traffic is outside that service-level
+  maximum, so rollout also sets a maximum of one instance per Try or runner
+  revision. A serving runner and a candidate runner can run at the same time.
+  Guides revisions are capped at two instances each. The private proof service
+  has a zero minimum and a one-instance maximum: it incurs no instance compute
+  charges while scaled to zero, but requests, logs and network traffic may
+  incur charges.
+- The runner has two vCPUs, 2 GiB of memory and a 512 MiB in-memory scratch volume.
   The container memory ceiling is below the submission's 3 GiB address-space
   limit and the watchdog's 2.5 GiB RSS threshold. If memory is exhausted first,
   the request fails and Cloud Run replaces the instance; the watchdog is an
   availability control, not a guaranteed memory boundary.
 - `IYI_TRY_DAILY_RUNNER_SECONDS` defaults to 36,000. Its front-process counter
-  resets on restart, so the instance ceilings remain the platform-enforced
-  bounds. Neither the budget alert nor the in-memory counter is a hard billing
-  cap.
+  resets on restart. Instance limits constrain normal scaling, but Cloud Run
+  can temporarily exceed them during a deployment or traffic spike. Neither
+  the budget alert nor the in-memory counter is a hard billing cap.
 
 ## Privilege boundaries
 

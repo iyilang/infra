@@ -12,6 +12,7 @@ resource "google_cloud_run_v2_service" "try_runner" {
   ingress              = "INGRESS_TRAFFIC_ALL"
   invoker_iam_disabled = false
   deletion_protection  = false
+  # try-rollout.py owns traffic and the temporary candidate custom audience.
 
   scaling {
     min_instance_count = 0
@@ -23,6 +24,10 @@ resource "google_cloud_run_v2_service" "try_runner" {
     timeout                          = "30s"
     max_instance_request_concurrency = 1
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN1"
+
+    scaling {
+      max_instance_count = 1
+    }
 
     containers {
       image = each.value

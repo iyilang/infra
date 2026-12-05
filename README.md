@@ -87,16 +87,45 @@ preflight and `--apply`, set the repository variable
 `IYI_TRY_ACCOUNTS_READY` to `true` and merge a reviewed infra change. Changing
 the variable alone does not trigger CI.
 
-Before Terraform apply, an admitted main run removes public IAM members from both fronts and verifies that uncached requests to their origins are refused. After the private previews pass, the deploy step publishes live Try and Guides Hosting only when the public gate is `true`. The Try root redirect is public as soon as that Hosting release is published; dynamic origin requests remain behind invoker IAM until the grants below.
+With the public gate open and both fronts already serving, an admitted main run
+keeps the serving revisions and their public IAM bindings in place while it
+stages tagged candidates at 0% traffic. It records the previous revisions and
+the live Hosting versions in the Terraform state bucket before changing
+traffic. The plan gate still rejects unexpected deletions and replacements.
 
-The `Open Try and Guides to anonymous callers` step runs after deployed smoke and the newsletter credential step. It grants `allUsers` invoker access to `iyi-try`, then `iyi-guides`, after checking the current main revision and the runner's private IAM. The runner's service-level policy must contain the Try service account as its only principal. Anonymous access to each direct `run.app` URL begins when its grant takes effect. The open script checks the public paths, shared identity, and current main revision before it returns; the following smoke step checks the public paths again. Neither proof starts a run.
+The candidate front tags inherit the public services' IAM and are anonymously
+reachable before promotion. Their random per-run tags are not an access
+boundary: principals able to read Cloud Run service metadata or the state bucket
+can see them. The runner keeps its invoker IAM check, and an anonymous request
+to its candidate tag must return 403.
 
-Failed and normally cancelled main runs attempt closure both in the apply job and in a separate recovery job, including when validation or the image build fails. Apply and recovery share a serialized queue. Both refuse stale main revisions. The next admitted main run closes before applying. If a force-cancel stops every job, GitHub is unavailable, or authentication fails, a grant can remain until the next successful main run or an operator closes it. This is an unproven-revision window on the two public-by-design fronts, not a new exposure class. Independent rollback outside GitHub is out of scope for this launch.
+The retained `iyi-try-proof` service exercises the currently serving and
+candidate Try images against the candidate runner using the existing Try
+runtime service account. Its service-level invoker binding names the deployer;
+inherited project-level principals may also have invocation rights. A
+temporary runner custom audience lets the proof front mint a token for the
+runner tag. The audience is removed before promotion; it is a service-level
+setting, not part of an individual runner revision. The promoted runner
+revision is the same immutable revision exercised through the proof service.
 
-The deployer receives invoker access to the two private services for this
-proof. Run 47009769314 verified that Hosting forwards the proof identity to a
-private backend. The preview smoke alone does not prove platform scratch
-enforcement, OOM replacement, PID identity, or cleanup between submissions.
+After the tagged proofs pass, the release promotes runner, Try and Guides in
+that order, with a live smoke after each promotion. Hosting is then deployed
+and the public routes are checked. The recorded serving revisions and live
+Hosting versions are restored in reverse order if a pre-commit step fails or
+is cancelled. A single durable commit decision follows the successful live
+checks; recovery finishes bookkeeping rather than rolling back after that
+decision. A failed rollback is reported as unverified.
+
+This is a no-planned-closure rollout, not a guarantee against cold-start
+failures or interrupted control-plane operations. If GitHub, GCP or the runner
+is unavailable, or a run is force-cancelled, recovery can be delayed until
+another admitted run or operator action. Cached responses can outlive a
+traffic rollback. The in-memory runner budget resets on restart.
+
+When the public gate is false, the emergency path still quarantines both
+fronts. A first launch with both fronts private uses the private proof and
+opens them only after the checks pass. Unknown or divergent state refuses
+automatic promotion rather than closing a front that is already serving.
 
 The failed first runner start left `iyi-try-runner` tainted in Terraform state.
 The plan gate permits a delete-then-create only for that exact resource when
@@ -123,16 +152,19 @@ expected to disappear when the old service is deleted; verify it on the new
 service. Revoking an already absent binding is a no-op. The unbound custom role
 remains in the project.
 
-The recovery job uses a separate runner, but it still depends on GitHub Actions,
-the current main-ref read, and cloud authentication. If it cannot run or close
-both fronts, use the incident commands below. Do not set
-`try_accounts_ready` false as containment: that asks Terraform to delete the
-protected Hosting sites.
+The recovery job uses a separate runner and depends on GitHub Actions, the
+current main-ref read, cloud authentication and the durable release record.
+If it cannot restore a pre-commit release, inspect the record and the live
+traffic before taking an operator action. For emergency closure, use the
+incident commands below. Do not set `try_accounts_ready` false as containment:
+that asks Terraform to delete the protected Hosting sites.
 
 `IYI_TRY_DAILY_RUNNER_SECONDS` sets the front's daily budget; its default is
-36,000 seconds. The front and runner each have a configured maximum of one
-instance, and runner concurrency is one. [Cloud Run can temporarily exceed the
-configured instance maximum](https://cloud.google.com/run/docs/configuring/max-instances-limits#handle-traffic-spikes)
+36,000 seconds. The serving front and runner each have a service-level maximum
+of one instance and runner concurrency is one. A tagged 0%-traffic runner
+candidate has its own one-instance revision cap and can run beside the serving
+runner during proof. [Cloud Run can temporarily exceed configured instance
+maximums](https://cloud.google.com/run/docs/configuring/max-instances-limits#handle-traffic-spikes)
 during traffic spikes or deployments. The in-memory budget resets on a front
 restart and does not impose a persistent spending cap.
 
@@ -160,7 +192,34 @@ For the later custom-domain cutover:
 1. `deploy/custom-domains.json` selects `guides.iyi.dev` and `try.iyi.dev`. Leave `IYI_CUSTOM_DOMAINS_ENABLED` unset so it does not also select `proxy.iyi.dev` and `sum.iyi.dev`.
 2. Read the current records Firebase requires from the Firebase console or from `terraform output -json custom_domain_dns_updates`. Add them at the DNS host for `iyi.dev`, preserving existing records, including mail records and existing TXT values.
 3. Wait until Firebase reports active ownership, host and issued certificate for both domains. Firebase can remove a domain whose ownership is not verified within 30 days.
-4. Set `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}` and merge a reviewed infra change. The next main apply first runs the custom-origin readiness check, even while the public gate is closed. It stops unless both domains are selected and show active ownership, an active host and an issued certificate. Only after that check does Terraform change `GUIDES_URL` and `TRY_URL`. While the gate is open, the same apply also publishes the matching Try redirect and checks the permanent paths. Do not merge a change while a custom domain has active ownership but a provisioning certificate: quarantine cannot prove its refusal, and the main run stops before it deploys, in any mode.
+4. Set `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}` and merge a reviewed infra change. The next main apply checks custom-domain readiness before Terraform, even while the public gate is closed. It stops unless both domains are selected and show active ownership, an active host and an issued certificate. While the gate is open, the release also publishes the matching Try redirect and checks the permanent paths. When the gate is closed, quarantine must also prove refusal on associated domains whose ownership is active.
+
+### Read-only release checks
+
+During the first main run, compare the traffic targets to the previous
+revisions before promotion, and to the candidate revisions after it. These
+commands inspect the control plane; they do not by themselves prove which
+revision served an individual Hosting request.
+
+```sh
+for service in iyi-try-runner iyi-try iyi-guides iyi-try-proof; do
+  gcloud run services describe "$service" \
+    --project=iyi-lang --region=us-central1 --account=jason@waldrip.net \
+    --format='json(metadata.name,metadata.generation,status.observedGeneration,status.traffic,status.conditions)'
+done
+gcloud storage ls gs://iyi-lang-tfstate/try-release/ --account=jason@waldrip.net
+gcloud storage cat gs://iyi-lang-tfstate/try-release/current.json \
+  --account=jason@waldrip.net | jq '{tx, services: (.services | map_values(.revision))}'
+curl --fail --silent --show-error --header 'Cache-Control: no-cache' \
+  "https://iyi-guides.web.app/?release-check=$(date +%s)"
+curl --fail --silent --show-error "https://iyi-try.web.app/health"
+```
+
+The CI run must also show the tagged proofs, each ordered promotion and the
+public smoke passing. Inspect the run's recovery output if any step failed.
+Cloud Run retains up to 1,000 revisions per service and automatically removes
+older non-addressable revisions at the limit. Candidate tags and preview
+channels are removed by the release, recovery or next-run preflight.
 
 ### Rollback
 

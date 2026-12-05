@@ -15,10 +15,15 @@ spec.loader.exec_module(module)
 
 
 def plan(kind, actions, after, *, existing=False):
+    address = f"{kind}.example"
+    if kind == "google_cloud_run_v2_service" and after.get("name") in module.TRY_SERVICES:
+        address = module.TRY_SERVICES[after["name"]][0]
+    if kind == "google_cloud_run_v2_service_iam_member" and str(after.get("name", "")).split("/")[-1] == "iyi-try-proof":
+        address = 'google_cloud_run_v2_service_iam_member.try_proof_service_invoker["iyi-try-proof"]'
     result = {"resource_changes": [{
         "mode": "managed",
         "type": kind,
-        "address": f"{kind}.example",
+        "address": address,
         "change": {"actions": actions, "after": after},
     }]}
     if existing:
@@ -31,9 +36,17 @@ def plan(kind, actions, after, *, existing=False):
 # The runner must remain private even if a later change alters its resource.
 runner = {
     "name": "iyi-try-runner",
+    "project": "iyi-lang",
+    "location": "us-central1",
+    "ingress": "INGRESS_TRAFFIC_ALL",
     "invoker_iam_disabled": False,
-    "scaling": [{"max_instance_count": 1}],
-    "template": [{"max_instance_request_concurrency": 1}],
+    "scaling": [{"min_instance_count": 0, "max_instance_count": 1}],
+    "template": [{
+        "service_account": "iyi-try-runner@iyi-lang.iam.gserviceaccount.com",
+        "max_instance_request_concurrency": 1,
+        "scaling": [{"max_instance_count": 1}],
+        "containers": [{"image": "runner:test"}],
+    }],
 }
 for key, value in (
     ("invoker_iam_disabled", True),
@@ -213,10 +226,21 @@ for service in ("iyi-try", "iyi-guides"):
     proof_invoker = {**invoker, "name": service,
                      "member": "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"}
     assert not module.check(plan("google_cloud_run_v2_service_iam_member", ["create"], proof_invoker))
-    public_service = plan("google_cloud_run_v2_service", ["create"],
-                          {"name": service, "invoker_iam_disabled": True})
-    private_service = plan("google_cloud_run_v2_service", ["create"],
-                           {"name": service, "invoker_iam_disabled": False})
+    maximum = 1 if service == "iyi-try" else 2
+    front = {
+        "name": service, "project": "iyi-lang", "location": "us-central1",
+        "ingress": "INGRESS_TRAFFIC_ALL", "invoker_iam_disabled": False,
+        "scaling": [{"min_instance_count": 0, "max_instance_count": maximum}],
+        "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION", "percent": 100, "revision": service + "-00001"}],
+        "template": [{
+            "service_account": f"{service}@iyi-lang.iam.gserviceaccount.com",
+            "scaling": [{"max_instance_count": maximum}],
+            "containers": [{"image": service + ":test", "env": [{"name": "RUNNER_URL", "value": "https://runner.example"}]}],
+        }],
+    }
+    private_service = plan("google_cloud_run_v2_service", ["create"], front)
+    public_service = copy.deepcopy(private_service)
+    public_service["resource_changes"][0]["change"]["after"]["invoker_iam_disabled"] = True
     assert module.check(public_service), "private proof plan must reject a public service"
     assert not module.check(private_service), "private proof plan must accept authenticated-only access"
     with tempfile.TemporaryDirectory() as directory:
@@ -226,8 +250,8 @@ for service in ("iyi-try", "iyi-guides"):
                                 env=os.environ | {"TF_VAR_try_public_access": "true"})
         assert result.returncode != 0, "environment flags must not make a public plan acceptable"
     for value in (True, None, "false"):
-        candidate = plan("google_cloud_run_v2_service", ["create"],
-                         {"name": service, "invoker_iam_disabled": value})
+        candidate = copy.deepcopy(private_service)
+        candidate["resource_changes"][0]["change"]["after"]["invoker_iam_disabled"] = value
         assert module.check(candidate), ("public or unknown invocation must be rejected", service, value)
     unknown = copy.deepcopy(private_service)
     unknown["resource_changes"][0]["change"]["after_unknown"] = {"invoker_iam_disabled": True}
@@ -473,4 +497,203 @@ assert not module.check(plan("google_cloud_run_v2_service", ["create"], service)
 wrong = copy.deepcopy(service)
 wrong["template"][0]["containers"][0]["env"][0]["value_source"][0]["secret_key_ref"][0]["secret"] = "projects/other/secrets/iyi-newsletter-database-url"
 assert module.check(plan("google_cloud_run_v2_service", ["create"], wrong), database_provision=True, database_ready=True)
-print("Plan gate rejects initial updates, deletes, replacements, imports, and unexpected resources.")
+# Release fixtures model the actual resource addresses and preserve traffic.
+def release_value(name):
+    if name == "iyi-try-runner":
+        result = copy.deepcopy(runner)
+    else:
+        maximum = module.TRY_SERVICES[name][1]
+        account = "iyi-try" if name == "iyi-try-proof" else name
+        result = {
+            "name": name, "project": "iyi-lang", "location": "us-central1",
+            "ingress": "INGRESS_TRAFFIC_ALL", "invoker_iam_disabled": False,
+            "scaling": [{"min_instance_count": 0, "max_instance_count": maximum}],
+            "template": [{
+                "service_account": account + "@iyi-lang.iam.gserviceaccount.com",
+                "scaling": [{"max_instance_count": maximum}],
+                "containers": [{
+                    "image": "front:test" if name in ("iyi-try", "iyi-try-proof") else "guides:test",
+                    "env": [{"name": "RUNNER_URL", "value": "" if name == "iyi-try-proof" else "https://runner.example"}],
+                }],
+            }],
+        }
+    result["traffic"] = [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION",
+                          "revision": name + "-00001", "percent": 100}]
+    return result
+
+
+def release_plan(name, action="update"):
+    result = plan("google_cloud_run_v2_service", [action], release_value(name), existing=True)
+    change = result["resource_changes"][0]["change"]
+    if action != "create":
+        change["before"] = copy.deepcopy(change["after"])
+    if name == "iyi-try-proof":
+        grant = {**invoker, "name": "iyi-try-proof",
+                 "member": "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"}
+        result["resource_changes"].extend(
+            plan("google_cloud_run_v2_service_iam_member", ["create" if action == "create" else "no-op"], grant)["resource_changes"])
+        if action == "create":
+            result["resource_changes"].extend(release_plan("iyi-try", "create")["resource_changes"])
+    return result
+
+
+def rejects(candidate, message):
+    errors = module.check(candidate)
+    assert any(message in error for error in errors), (message, errors)
+
+
+for name in module.TRY_SERVICES:
+    for action in ("create", "update", "no-op"):
+        candidate = release_plan(name, action)
+        assert not module.check(candidate), (name, action, module.check(candidate))
+    for changed in ("different", "type_change", "missing_before", "missing_after", "unknown", "unknown_nested"):
+        candidate = release_plan(name)
+        change = candidate["resource_changes"][0]["change"]
+        if changed == "different":
+            change["after"]["traffic"][0]["revision"] = name + "-00002"
+        elif changed == "type_change":
+            change["before"]["traffic"][0]["percent"] = 1
+            change["after"]["traffic"][0]["percent"] = True
+        elif changed == "missing_before":
+            del change["before"]["traffic"]
+        elif changed == "missing_after":
+            del change["after"]["traffic"]
+        elif changed == "unknown":
+            change["after_unknown"] = {"traffic": True}
+        else:
+            change["after_unknown"] = {"traffic": [{"revision": True}]}
+        rejects(candidate, "Terraform must not change Try traffic")
+    for location, bad in (
+        (("scaling", 0, "min_instance_count"), 1),
+        (("scaling", 0, "min_instance_count"), False),
+        (("scaling", 0, "max_instance_count"), 100),
+        (("scaling", 0, "max_instance_count"), True),
+        (("template", 0, "scaling", 0, "max_instance_count"), 100),
+    ):
+        candidate = release_plan(name)
+        obj = candidate["resource_changes"][0]["change"]["after"]
+        for key in location[:-1]:
+            obj = obj[key]
+        obj[location[-1]] = bad
+        rejects(candidate, "instance cap")
+    for mask in (
+        {"scaling": [{"min_instance_count": True}]},
+        {"scaling": [{"max_instance_count": True}]},
+        {"template": [{"scaling": [{"max_instance_count": True}]}]},
+    ):
+        candidate = release_plan(name)
+        candidate["resource_changes"][0]["change"]["after_unknown"] = mask
+        rejects(candidate, "instance cap")
+    for field, value, expected in (
+        ("name", "iyi-other", "identity"),
+        ("project", "other-project", "identity"),
+        ("location", "europe-west1", "identity"),
+        ("ingress", "INGRESS_TRAFFIC_INTERNAL_ONLY", "invoker IAM"),
+        ("invoker_iam_disabled", True, "invoker IAM"),
+    ):
+        candidate = release_plan(name)
+        candidate["resource_changes"][0]["change"]["after"][field] = value
+        rejects(candidate, expected)
+    for field in ("name", "project", "location", "ingress", "invoker_iam_disabled"):
+        candidate = release_plan(name)
+        candidate["resource_changes"][0]["change"]["after_unknown"] = {field: True}
+        rejects(candidate, "identity" if field in ("name", "project", "location") else "invoker IAM")
+    candidate = release_plan(name)
+    candidate["resource_changes"][0]["address"] = "google_cloud_run_v2_service.unexpected"
+    rejects(candidate, "identity")
+    candidate = release_plan(name)
+    candidate["resource_changes"][0]["change"]["after"]["template"][0]["service_account"] = "other@iyi-lang.iam.gserviceaccount.com"
+    rejects(candidate, "runtime identity")
+    candidate = release_plan(name)
+    candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{"service_account": True}]}
+    rejects(candidate, "runtime identity")
+
+for name in ("iyi-try", "iyi-guides", "iyi-try-runner"):
+    for traffic in ([], [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}]):
+        candidate = release_plan(name)
+        change = candidate["resource_changes"][0]["change"]
+        change["before"]["traffic"] = copy.deepcopy(traffic)
+        change["after"]["traffic"] = copy.deepcopy(traffic)
+        rejects(candidate, "Terraform must not change Try traffic")
+candidate = release_plan("iyi-try-runner")
+change = candidate["resource_changes"][0]["change"]
+change["before"].update({"latest_ready_revision": None, "uri": None, "traffic": []})
+change["after"]["traffic"] = []
+assert not module.check(candidate), "a never-ready runner update remains a first creation"
+del change["before"]["uri"]
+rejects(candidate, "Terraform must not change Try traffic")
+
+for audience in (["https://candidate.example"], "https://candidate.example", False):
+    candidate = release_plan("iyi-try-runner")
+    candidate["resource_changes"][0]["change"]["after"]["custom_audiences"] = audience
+    rejects(candidate, "custom audiences")
+candidate = release_plan("iyi-try-runner")
+candidate["resource_changes"][0]["change"]["after_unknown"] = {"custom_audiences": True}
+rejects(candidate, "custom audiences")
+for value in (2, True):
+    candidate = release_plan("iyi-try-runner")
+    candidate["resource_changes"][0]["change"]["after"]["template"][0]["max_instance_request_concurrency"] = value
+    rejects(candidate, "concurrency one")
+candidate = release_plan("iyi-try-runner")
+candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{"max_instance_request_concurrency": True}]}
+rejects(candidate, "concurrency one")
+
+for action in ("create", "no-op"):
+    grant = {**invoker, "name": "iyi-try-proof",
+             "member": "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"}
+    candidate = plan("google_cloud_run_v2_service_iam_member", [action], grant, existing=True)
+    assert not module.check(candidate), (action, module.check(candidate))
+    for field, value in (("member", "allUsers"), ("member", "allAuthenticatedUsers"),
+                         ("member", "serviceAccount:someone@iyi-lang.iam.gserviceaccount.com"),
+                         ("role", "roles/run.admin"),
+                         ("condition", [{"title": "conditional", "expression": "true"}])):
+        mutant = copy.deepcopy(candidate)
+        mutant["resource_changes"][0]["change"]["after"][field] = value
+        rejects(mutant, "unexpected Cloud Run invoker grant")
+    for field in ("name", "project", "location", "role", "member", "condition"):
+        mutant = copy.deepcopy(candidate)
+        mutant["resource_changes"][0]["change"]["after_unknown"] = {field: True}
+        rejects(mutant, "unexpected Cloud Run invoker grant")
+    mutant = copy.deepcopy(candidate)
+    mutant["resource_changes"][0]["address"] = "google_cloud_run_v2_service_iam_member.unexpected"
+    rejects(mutant, "unexpected Cloud Run invoker grant")
+
+candidate = release_plan("iyi-try-proof", "create")
+candidate["resource_changes"] = [r for r in candidate["resource_changes"] if r["type"] != "google_cloud_run_v2_service_iam_member"]
+rejects(candidate, "proof service requires the deployer invoker grant")
+
+for value in ("https://runner.example", None):
+    candidate = release_plan("iyi-try-proof", "create")
+    candidate["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"][0]["value"] = value
+    rejects(candidate, "empty RUNNER_URL")
+candidate = release_plan("iyi-try-proof", "create")
+candidate["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"].append(
+    {"name": "RUNNER_URL", "value": ""})
+rejects(candidate, "empty RUNNER_URL")
+candidate = release_plan("iyi-try-proof", "create")
+candidate["resource_changes"][0]["change"]["after_unknown"] = {
+    "template": [{"containers": [{"env": [{"value": True}]}]}]}
+rejects(candidate, "empty RUNNER_URL")
+candidate = release_plan("iyi-try-proof", "create")
+candidate["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["image"] = "other:test"
+rejects(candidate, "proof image must match")
+candidate = release_plan("iyi-try-proof", "create")
+candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{"containers": [{"image": True}]}]}
+rejects(candidate, "proof image must match")
+candidate = release_plan("iyi-try-proof")
+candidate["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"][0]["value"] = "https://runner-tag.example"
+assert not module.check(candidate), "existing proof revisions may target a temporary runner tag"
+
+candidate = release_plan("iyi-try", "create")
+candidate["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"][0]["value"] = ""
+rejects(candidate, "Try front requires a configured runner")
+candidate["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"][0]["value"] = None
+candidate["resource_changes"][0]["change"]["after_unknown"] = {
+    "template": [{"containers": [{"env": [{"value": True}]}]}]}
+rejects(candidate, "Try front requires a configured runner")
+candidate["resource_changes"].extend(release_plan("iyi-try-runner", "create")["resource_changes"])
+assert not module.check(candidate), "an unknown initial runner URI is valid when the runner image is present"
+candidate["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["image"] = ""
+rejects(candidate, "Try front requires a configured runner")
+
+print("Plan gate accepts safe releases and rejects traffic, identity, IAM, instance, and runner mutations.")

@@ -19,6 +19,9 @@ exit "$SMOKE_EXIT"
     (scripts / "try-release.sh").write_text('''#!/bin/bash
 printf 'release %s\\n' "$IYI_TRY_PROOF_PASSED" >> "$CALLS"
 ''', encoding="utf-8")
+    (scripts / "try-rollout.py").write_text(
+        'import os,sys\nwith open(os.environ["CALLS"], "a") as f: f.write(" ".join(sys.argv[1:]) + "\\n")\n',
+        encoding="utf-8")
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
     (bin_dir / "npx").write_text('''#!/bin/bash
@@ -38,6 +41,7 @@ if [[ "$*" == *'--request DELETE'* ]]; then cat >/dev/null; printf 404; else pri
     log = tmp / "calls"
     env = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "CALLS": str(log),
+        "IYI_TRY_MODE": "closed",
         "TF_VAR_try_accounts_ready": "true", "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "IYI_PROJECT_ID": "iyi-lang",
         "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1", "IYI_TRY_PROOF_TOKEN": "front-secret",
@@ -67,6 +71,9 @@ with tempfile.TemporaryDirectory() as directory:
     (scripts / "try-preview-smoke.sh").symlink_to(root / "scripts/try-preview-smoke.sh")
     (scripts / "smoke.sh").write_text('#!/bin/bash\necho smoke >> "$CALLS"\nexit "${SMOKE_EXIT:-0}"\n', encoding="utf-8")
     (scripts / "try-release.sh").write_text('#!/bin/bash\necho release >> "$CALLS"\n', encoding="utf-8")
+    (scripts / "try-rollout.py").write_text(
+        'import os,sys\nwith open(os.environ["CALLS"], "a") as f: f.write(" ".join(sys.argv[1:]) + "\\n")\n',
+        encoding="utf-8")
     bin_dir = tmp / "bin"
     bin_dir.mkdir()
     (bin_dir / "npx").write_text('''#!/usr/bin/env python3
@@ -129,6 +136,7 @@ else:
     env = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
         "CALLS": str(calls), "COUNTS": str(counts), "CLOCK": str(clock),
+        "IYI_TRY_MODE": "closed",
         "TF_VAR_try_accounts_ready": "true", "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "iyilang/infra", "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/main", "IYI_PROJECT_ID": "iyi-lang",

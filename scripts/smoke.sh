@@ -1,73 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-curl() {
-  local arg url='' remaining max_time
-  for arg in "$@"; do
-    [[ "$arg" == https://* ]] && url=$arg
-  done
-  if [[ -n "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
-    remaining=$((IYI_TRY_PROOF_DEADLINE - $(date +%s)))
-    if (( remaining <= 0 )); then
-      echo "Proof deadline expired before $url." >&2
-      return 1
-    fi
-    max_time=30
-    if (( remaining < max_time )); then max_time=$remaining; fi
-    command curl --connect-timeout 5 --max-time "$max_time" "$@" || { echo "curl failed: $url" >&2; return 1; }
-  else
-    command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
-  fi
-}
-proof_curl() {
-  local token=$1 arg url='' meta attempt=1 result status now remaining max_time rc retryable=true
-  shift
-  if [[ -z "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
-    printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - "$@"
-    return
-  fi
-  for arg in "$@"; do
-    [[ "$arg" == https://* ]] && url=$arg
-    case "$arg" in
-      --data*|-d*|--json|-F*|--form*|-T*|--upload-file*|-X*|--request*) retryable=false ;;
-    esac
-  done
-  meta=$(mktemp)
-  while :; do
-    : >"$meta"
-    now=$(date +%s)
-    remaining=$((IYI_TRY_PROOF_DEADLINE - now))
-    if (( remaining <= 0 )); then
-      rm -f "$meta"
-      echo "Proof deadline expired before $url." >&2
-      return 1
-    fi
-    if [[ "$retryable" == true ]]; then max_time=15; else max_time=30; fi
-    if (( remaining < max_time )); then max_time=$remaining; fi
-    rc=0
-    printf 'header = "Authorization: Bearer %s"\n' "$token" |
-      command curl --config - "$@" --connect-timeout 5 --max-time "$max_time" \
-        --write-out "%output{$meta}%{http_code} server=%header{server} cache-control=%header{cache-control} age=%header{age} x-cache=%header{x-cache} x-served-by=%header{x-served-by}" || rc=$?
-    result=$(<"$meta")
-    status=${result%% *}
-    [[ "$status" =~ ^[0-9]{3}$ ]] || status=000
-    echo "Proof $url attempt $attempt: HTTP ${result:-000}" >&2
-    if (( rc == 0 )); then
-      rm -f "$meta"
-      return 0
-    fi
-    if [[ "$retryable" == true && ( "$status" == 404 || "$status" == 502 || "$status" == 503 ) ]]; then
-      now=$(date +%s)
-      if (( now + IYI_TRY_PROOF_INTERVAL < IYI_TRY_PROOF_DEADLINE )); then
-        sleep "$IYI_TRY_PROOF_INTERVAL"
-        attempt=$((attempt + 1))
-        continue
-      fi
-    fi
-    rm -f "$meta"
-    echo "curl failed: $url" >&2
-    return 1
-  done
-}
+# shellcheck source=scripts/try-proof-lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/try-proof-lib.sh"
 try_curl() {
   if [[ -n "${IYI_TRY_PROOF_TOKEN:-}" ]]; then
     proof_curl "$IYI_TRY_PROOF_TOKEN" "$@"
@@ -199,10 +133,17 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
     try_curl --fail --silent --show-error "$base/api/v1/versions" | jq -e '.versions[0].version == "0.22.0"' >/dev/null
 
-    runner_url=$(gcloud run services describe iyi-try-runner --project=iyi-lang --region=us-central1 --format='value(status.url)')
-    [[ "$runner_url" == https://*.run.app ]] || { echo 'Runner URL is unavailable.' >&2; exit 1; }
-    status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -X POST "$runner_url/execute")
-    [[ "$status" == 403 ]] || { echo "Anonymous runner request returned HTTP $status, not 403." >&2; exit 1; }
+    runner_urls=${IYI_TRY_RUNNER_REFUSE_URLS:-}
+    if [[ -z "$runner_urls" ]]; then
+      runner_urls=$(gcloud run services describe iyi-try-runner --project=iyi-lang --region=us-central1 --format='value(status.url)')
+    fi
+    read -r -a runner_targets <<<"$runner_urls"
+    (( ${#runner_targets[@]} > 0 )) || { echo 'Runner URL is unavailable.' >&2; exit 1; }
+    for runner_url in "${runner_targets[@]}"; do
+      [[ "$runner_url" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || { echo 'Invalid runner URL.' >&2; exit 1; }
+      status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -X POST "$runner_url/execute")
+      [[ "$status" == 403 ]] || { echo "Anonymous runner request returned HTTP $status, not 403." >&2; exit 1; }
+    done
 
     try_curl --fail --silent --show-error -H 'Content-Type: application/json' \
       --data-binary '{"source":"puts \"hello, iyi\"\n","fresh":true}' \
@@ -211,19 +152,36 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
       echo 'Try hello failed through the front.' >&2; exit 1;
     }
 
-    runner_pin=$(jq -er '."try-runner".commit | select(test("^[0-9a-f]{40}$"))' deploy/images.json)
-    fixtures="https://raw.githubusercontent.com/iyilang/try/$runner_pin/runner/fixtures"
-    curl --fail --silent --show-error "$fixtures/hostile.iyi" >"$tmp/hostile.iyi"
-    curl --fail --silent --show-error "$fixtures/expect-confined.txt" >"$tmp/expect-confined.txt"
-    jq -n --rawfile source "$tmp/hostile.iyi" '{source: $source, fresh: true}' >"$tmp/hostile-request.json"
-    try_curl --fail --silent --show-error -H 'Content-Type: application/json' \
-      --data-binary @"$tmp/hostile-request.json" "$base/api/v1/run" >"$tmp/hostile-result.json"
-    python3 scripts/check-try-probes.py "$tmp/expect-confined.txt" "$tmp/hostile-result.json"
-    echo 'Try deployed hostile probe: passed against the pinned runner expectations.'
+    case "${IYI_TRY_HOSTILE:-preview}" in
+      preview)
+        runner_pin=$(jq -er '."try-runner".commit | select(test("^[0-9a-f]{40}$"))' deploy/images.json)
+        fixtures="https://raw.githubusercontent.com/iyilang/try/$runner_pin/runner/fixtures"
+        curl --fail --silent --show-error "$fixtures/hostile.iyi" >"$tmp/hostile.iyi"
+        curl --fail --silent --show-error "$fixtures/expect-confined.txt" >"$tmp/expect-confined.txt"
+        jq -n --rawfile source "$tmp/hostile.iyi" '{source: $source, fresh: true}' >"$tmp/hostile-request.json"
+        try_curl --fail --silent --show-error -H 'Content-Type: application/json' \
+          --data-binary @"$tmp/hostile-request.json" "$base/api/v1/run" >"$tmp/hostile-result.json"
+        python3 scripts/check-try-probes.py "$tmp/expect-confined.txt" "$tmp/hostile-result.json"
+        echo 'Try deployed hostile probe: passed against the pinned runner expectations.'
+        ;;
+      compat)
+        stage="${RUNNER_TEMP:?missing runner temp}/iyi-try-stage.json"
+        evidence="$RUNNER_TEMP/iyi-try-evidence.jsonl"
+        jq -e --slurpfile stage "$stage" '
+          $stage[0] as $s | ($s.mode == "zero-downtime" and $s.runner.candidate == true) and
+          any(.[]; .phase == "compat-new" and .status == "passed" and .tx == $s.tx) and
+          (($s.proof.old_url == null) or any(.[]; .phase == "compat-old" and .status == "passed" and .tx == $s.tx))
+        ' -s "$evidence" >/dev/null || { echo 'Hostile proof requires the compatibility checks.' >&2; exit 1; }
+        ;;
+      *) echo 'Invalid hostile proof target.' >&2; exit 1 ;;
+    esac
 
     # Every path shares the same identity, even with forged address headers.
-    front_url=$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')
-    [[ "$front_url" == https://*.run.app ]] || { echo 'Front URL is unavailable.' >&2; exit 1; }
+    front_url=${IYI_TRY_DIRECT_URL:-}
+    if [[ -z "$front_url" ]]; then
+      front_url=$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')
+    fi
+    [[ "$front_url" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || { echo 'Front URL is unavailable.' >&2; exit 1; }
     try_curl --ipv4 --fail --silent --show-error "$base/api/v1/limits" >"$tmp/ip-normal.json"
     try_curl --ipv4 --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
       "$base/api/v1/limits" >"$tmp/ip-hosting-forged.json"
@@ -263,8 +221,9 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     guides_curl --fail --silent --show-error -H 'Accept: text/markdown' "$base/installing" >"$tmp/negotiated"
     guides_curl --fail --silent --show-error "$base/installing.md" >"$tmp/twin"
     cmp -s "$tmp/negotiated" "$tmp/twin" || { echo 'Guides Markdown negotiation differs from its twin.' >&2; exit 1; }
+    guides_commit=$(jq -er '.guides.commit | select(test("^[0-9a-f]{40}$"))' deploy/images.json)
     guides_curl --fail --silent --show-error "$base/guides.json" |
-      jq -e '[.parts[].chapters[].slug] | index("installing") != null' >/dev/null
+      jq -e --arg commit "$guides_commit" '.commit == $commit and ([.parts[].chapters[].slug] | index("installing") != null)' >/dev/null
     # An explicit method keeps this check to one request in proof_curl.
     guides_curl --request GET --fail --silent --show-error -H 'Accept: application/json;q=0' \
       --dump-header "$tmp/search-headers" -o "$tmp/search-body" "$base/search?q=install"

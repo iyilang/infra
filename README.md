@@ -67,7 +67,7 @@ The bootstrap and CI permissions are documented in [docs/COST.md](docs/COST.md).
 
 ## Try and guides readiness
 
-Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. The committed `deploy/try-guides.json` gate enables public release after the main deployment's checks pass. With `IYI_PUBLIC_BASE_URLS` unset, the release serves Guides at `https://iyi-guides.web.app/` and redirects `https://iyi-try.web.app/` to Guides. The permanent domains can be selected after Firebase verifies their ownership and certificates.
+Try and Guides bootstrap is applied and `IYI_TRY_ACCOUNTS_READY` is `true`. The committed `deploy/try-guides.json` gate enables public release after the main deployment's checks pass. With `IYI_PUBLIC_BASE_URLS` unset, the release serves Guides at `https://iyi-guides.web.app/` and redirects `https://iyi-try.web.app/` to Guides. The permanent domains can be selected after Firebase verifies their ownership and certificates. Once `IYI_PUBLIC_BASE_URLS` names them, every main apply checks that readiness before Terraform runs, whether or not the public gate is open.
 
 The public launch uses Firebase Hosting and the direct `run.app` URLs of `iyi-try` and `iyi-guides`. Once the gate opens, those URLs are public by design. All callers share one identity, so every request reports `{"ip":"unknown","source":"shared"}`. The global daily budget (`IYI_TRY_DAILY_RUNNER_SECONDS`, default 36,000) bounds the runner time that all callers share. No load balancer, per-IP limiter, or Cloud Armor is part of this launch. `iyi-try-runner` stays invokable only by the Try runtime account.
 
@@ -151,7 +151,7 @@ For the later custom-domain cutover:
 1. `deploy/custom-domains.json` selects `guides.iyi.dev` and `try.iyi.dev`. Leave `IYI_CUSTOM_DOMAINS_ENABLED` unset so it does not also select `proxy.iyi.dev` and `sum.iyi.dev`.
 2. Read the current records Firebase requires from the Firebase console or from `terraform output -json custom_domain_dns_updates`. Add them at the DNS host for `iyi.dev`, preserving existing records, including mail records and existing TXT values.
 3. Wait until Firebase reports active ownership, host and issued certificate for both domains. Firebase can remove a domain whose ownership is not verified within 30 days.
-4. Set `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}` and merge a reviewed infra change. The main apply rechecks domain readiness before using the custom URLs, deploys the matching Try redirect, and checks both Hosting and permanent paths. Avoid a main deployment while ownership is active but the custom-domain certificate is still provisioning: quarantine requires an uncached refusal from an owned custom domain.
+4. Set `IYI_PUBLIC_BASE_URLS` to `{"iyi-guides":"https://guides.iyi.dev","iyi-try":"https://try.iyi.dev"}` and merge a reviewed infra change. The next main apply first runs the custom-origin readiness check, even while the public gate is closed. It stops unless both domains are selected and show active ownership, an active host and an issued certificate. Only after that check does Terraform change `GUIDES_URL` and `TRY_URL`. While the gate is open, the same apply also publishes the matching Try redirect and checks the permanent paths. Do not merge a change while a custom domain has active ownership but a provisioning certificate: quarantine cannot prove its refusal, and the main run stops before it deploys, in any mode.
 
 ### Rollback
 

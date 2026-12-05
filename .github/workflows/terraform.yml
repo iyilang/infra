@@ -384,19 +384,19 @@ jobs:
             echo '::error::The public gate is set, but Try accounts are not ready.'
             exit 1
           fi
-          if [[ "$public" == true ]]; then
-            bases=$(bash scripts/public-bases.sh)
-            read -r base_mode _ <<<"$bases"
-            if [[ "$base_mode" == custom ]]; then
-              if [[ "$TF_VAR_custom_domains_enabled" != true ]] &&
-                 ! jq -e 'type == "object" and keys == ["sites"] and (.sites | type == "array") and
-                   ((["iyi-guides", "iyi-try"] - .sites) == [])' deploy/custom-domains.json >/dev/null; then
-                echo '::error::The public gate requires both selected custom domains.'; exit 1
-              fi
-              bash scripts/public-bases.sh active
+          bases=$(bash scripts/public-bases.sh) || exit 1
+          read -r base_mode _ <<<"$bases"
+          if [[ "$base_mode" == custom ]]; then
+            if [[ "$TF_VAR_custom_domains_enabled" != true ]] &&
+               ! jq -e 'type == "object" and keys == ["sites"] and (.sites | type == "array") and
+                 ((["iyi-guides", "iyi-try"] - .sites) == [])' deploy/custom-domains.json >/dev/null; then
+              echo '::error::Custom Try and Guides origins require both selected custom domains.'; exit 1
             fi
-            echo "Try and Guides public bases: $bases"
+            # Runs whatever the public gate says. Custom origins change GUIDES_URL and TRY_URL
+            # when Terraform applies, and this step runs before any Terraform step.
+            bash scripts/public-bases.sh active
           fi
+          echo "Try and Guides public bases: $bases"
           printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
       - name: Close Try and Guides to anonymous callers before deploy
         env:

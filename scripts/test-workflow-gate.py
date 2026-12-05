@@ -411,6 +411,30 @@ sys.exit(2)
     result, _, _ = gate({"public": True}, overrides=custom, selection=selected, script=bad_selector)
     require(result.returncode != 0, "the gate must refuse when its expected selection file is absent")
     print("mutation refused: gate reads a different domain selection")
+    result, _, log = gate({"public": False}, overrides=custom | {"FAKE_OWNERSHIP": "OWNERSHIP_MISSING"}, selection=selected)
+    require(result.returncode != 0 and log.count('"curl"') >= 1,
+            "a closed gate must still refuse an inactive custom origin before Terraform")
+    result, written, log = gate({"public": False}, overrides=custom, selection=selected)
+    require(result.returncode == 0 and written == "public=false" and log.count('"curl"') == 2,
+            f"a closed gate with active custom origins must pass: {result.stderr}")
+    result, _, log = gate({"public": False}, overrides=custom, selection=None)
+    require(result.returncode != 0 and not log,
+            "a closed gate must refuse incomplete custom selection before any API call")
+    closed_mutant = gate_script.replace('if [[ "$base_mode" == custom ]]; then',
+                                        'if [[ "$base_mode" == custom && "$public" == true ]]; then')
+    require(closed_mutant != gate_script, "closed-gate mutation must alter the script")
+    real, _, _ = gate({"public": False}, overrides=custom | {"FAKE_OWNERSHIP": "OWNERSHIP_MISSING"}, selection=selected)
+    broken, _, _ = gate({"public": False}, overrides=custom | {"FAKE_OWNERSHIP": "OWNERSHIP_MISSING"},
+                        selection=selected, script=closed_mutant)
+    require(real.returncode != 0 and broken.returncode == 0,
+            "the readiness check must run whatever the public gate says")
+    print("mutation detected: custom readiness check gated on public=true")
+    apply_order = (apply.find("      - name: Read the Try and Guides public gate\n"),
+                   apply.find("      - name: Create and check plan\n"),
+                   apply.find("      - name: Apply checked plan\n"))
+    require(all(position >= 0 for position in apply_order) and list(apply_order) == sorted(apply_order),
+            "the custom-origin readiness check must run before Terraform planning and apply")
+    print("closed gate still checks custom origins before Terraform")
     print("public gate accepts default hosts and requires selected, active custom domains")
 
 gate_read = "public=$(jq -r '.public' deploy/try-guides.json)"

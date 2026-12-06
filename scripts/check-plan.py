@@ -110,6 +110,216 @@ def recovery_image_changed(resource, allow_unresolved_tag=False):
     return allow_unresolved_tag and re.fullmatch(tag, after) is not None
 
 
+TRY_SERVICES = {
+    "iyi-try": ('google_cloud_run_v2_service.services["iyi-try"]', 1),
+    "iyi-guides": ('google_cloud_run_v2_service.services["iyi-guides"]', 2),
+    "iyi-try-runner": ('google_cloud_run_v2_service.try_runner["iyi-try-runner"]', 1),
+    "iyi-try-proof": ('google_cloud_run_v2_service.try_proof["iyi-try-proof"]', 1),
+}
+PROOF_INVOKER = 'google_cloud_run_v2_service_iam_member.try_proof_service_invoker["iyi-try-proof"]'
+
+
+def unknown_at(mask, *path):
+    """Whether a plan mask marks any part of a selected field unknown."""
+    if mask is True:
+        return True
+    if mask is False or mask is None:
+        return False
+    if isinstance(mask, list):
+        if path and isinstance(path[0], int):
+            index = path[0]
+            return index < len(mask) and unknown_at(mask[index], *path[1:])
+        return any(unknown_at(item, *path) for item in mask)
+    if isinstance(mask, dict):
+        if path:
+            if not isinstance(path[0], str):
+                return True
+            return unknown_at(mask.get(path[0], False), *path[1:])
+        return any(unknown_at(item) for item in mask.values())
+    return True
+
+
+def single_block(value):
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        return value[0]
+    return {}
+
+
+def valid_traffic(traffic):
+    if not isinstance(traffic, list):
+        return False
+    for target in traffic:
+        if not isinstance(target, dict) or target.get("type") not in (
+                "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"):
+            return False
+        percent = target.get("percent")
+        if percent is not None and (type(percent) is not int or not 0 <= percent <= 100):
+            return False
+        revision = target.get("revision")
+        if revision is not None and not isinstance(revision, str):
+            return False
+        if target["type"] == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION" and (
+                not isinstance(revision, str) or not revision.strip()):
+            return False
+        if target.get("tag") is not None and not isinstance(target["tag"], str):
+            return False
+    return True
+
+
+def known_traffic_mask(mask, traffic):
+    if mask is False or mask is None:
+        return True
+    if not isinstance(mask, list) or (mask and len(mask) != len(traffic)):
+        return False
+    fields = {"type", "percent", "revision", "tag"}
+    for target in mask:
+        if target is False or target is None:
+            continue
+        if (not isinstance(target, dict) or
+                any(field not in fields or value is not False for field, value in target.items())):
+            return False
+    return True
+
+
+def try_service_errors(resource, change, after, traffic_mode):
+    """Keep revision routing and the private proof boundary safe at plan time."""
+    before = change.get("before")
+    address = resource.get("address")
+    name = next((name for name, (target, _) in TRY_SERVICES.items() if address == target), None)
+    if name is None:
+        for candidate in (after, before):
+            if isinstance(candidate, dict) and isinstance(candidate.get("name"), str) and candidate["name"] in TRY_SERVICES:
+                name = candidate["name"]
+                break
+    if name is None:
+        return []
+
+    errors = []
+    unknown = change.get("after_unknown", {})
+    if not isinstance(unknown, dict):
+        return ["invalid Try service unknown values"]
+    expected_address, max_instances = TRY_SERVICES[name]
+    account = "iyi-try" if name == "iyi-try-proof" else name
+    if (address != expected_address or after.get("name") != name or
+            after.get("project") != "iyi-lang" or after.get("location") != "us-central1" or
+            any(unknown_at(unknown, field) for field in ("name", "project", "location"))):
+        errors.append("unexpected Try service identity")
+    if (after.get("ingress") != "INGRESS_TRAFFIC_ALL" or after.get("invoker_iam_disabled") is not False or
+            any(unknown_at(unknown, field) for field in ("ingress", "invoker_iam_disabled"))):
+        errors.append("Try services must enforce invoker IAM")
+
+    scaling = single_block(after.get("scaling"))
+    template = single_block(after.get("template"))
+    template_scaling = single_block(template.get("scaling"))
+    limits = (
+        (scaling.get("min_instance_count"), 0),
+        (scaling.get("max_instance_count"), max_instances),
+        (template_scaling.get("max_instance_count"), max_instances),
+    )
+    if (any(type(value) is not int or value != expected for value, expected in limits) or
+            unknown_at(unknown, "scaling", "min_instance_count") or
+            unknown_at(unknown, "scaling", "max_instance_count") or
+            unknown_at(unknown, "template", "scaling", "max_instance_count")):
+        errors.append("unexpected Try service or revision instance cap")
+    if (template.get("service_account") != f"{account}@iyi-lang.iam.gserviceaccount.com" or
+            unknown_at(unknown, "template", "service_account")):
+        errors.append("unexpected Try runtime identity")
+
+    if name == "iyi-try-runner":
+        if (after.get("custom_audiences") not in (None, []) or
+                unknown_at(unknown, "custom_audiences")):
+            errors.append("runner custom audiences must be empty before planning")
+        concurrency = template.get("max_instance_request_concurrency")
+        if (type(concurrency) is not int or concurrency != 1 or
+                unknown_at(unknown, "template", "max_instance_request_concurrency")):
+            errors.append("runner must have concurrency one")
+    actions = change.get("actions")
+    if actions == ["create"] and before is not None:
+        errors.append("Try service create must not have a prior resource")
+    if name == "iyi-try-proof" and actions == ["create"]:
+        container = single_block(template.get("containers"))
+        env = container.get("env")
+        matches = [i for i, item in enumerate(env) if isinstance(item, dict) and item.get("name") == "RUNNER_URL"] if isinstance(env, list) else []
+        if (len(matches) != 1 or env[matches[0]].get("value") != "" or
+                env[matches[0]].get("value_source") not in (None, []) or
+                unknown_at(unknown, "template", "containers", "env", "name") or
+                (matches and any(unknown_at(unknown, "template", "containers", "env", matches[0], field)
+                                 for field in ("value", "value_source")))):
+            errors.append("initial proof service must have a literal empty RUNNER_URL")
+
+    if name != "iyi-try-proof" and actions in (["update"], ["no-op"]):
+        traffic = before.get("traffic") if isinstance(before, dict) else None
+        after_traffic = after.get("traffic")
+        if (not valid_traffic(traffic) or not valid_traffic(after_traffic) or
+                not known_traffic_mask(unknown.get("traffic", False), after_traffic) or
+                json.dumps(traffic, sort_keys=True) != json.dumps(after_traffic, sort_keys=True)):
+            errors.append("Terraform must not change Try traffic")
+        if traffic_mode == "pinned":
+            target = traffic[0] if isinstance(traffic, list) and len(traffic) == 1 else None
+            if (not isinstance(target, dict) or
+                    target.get("type") != "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION" or
+                    not isinstance(target.get("revision"), str) or not target["revision"].strip() or
+                    type(target.get("percent")) is not int or target["percent"] != 100 or
+                    target.get("tag") not in (None, "")):
+                errors.append("Try traffic must be pinned to one untagged revision at 100 percent")
+    return errors
+
+
+def try_relationship_errors(changes):
+    """Ensure first creation cannot strand a front or prove a different image."""
+    errors = []
+
+    def service_change(name):
+        address = TRY_SERVICES[name][0]
+        matches = [r.get("change") for r in changes if isinstance(r, dict) and
+                   r.get("mode") == "managed" and r.get("type") == "google_cloud_run_v2_service" and
+                   r.get("address") == address]
+        return matches[0] if len(matches) == 1 and isinstance(matches[0], dict) else None
+
+    def image(change):
+        after = change.get("after") if isinstance(change, dict) else None
+        template = single_block(after.get("template")) if isinstance(after, dict) else {}
+        return single_block(template.get("containers")).get("image")
+
+    front = service_change("iyi-try")
+    runner = service_change("iyi-try-runner")
+    proof = service_change("iyi-try-proof")
+    if front is not None:
+        after = front.get("after")
+        unknown = front.get("after_unknown", {})
+        template = single_block(after.get("template")) if isinstance(after, dict) else {}
+        env = single_block(template.get("containers")).get("env")
+        matches = [i for i, item in enumerate(env) if isinstance(item, dict) and item.get("name") == "RUNNER_URL"] if isinstance(env, list) else []
+        runner_url_known = len(matches) == 1 and not unknown_at(
+            unknown, "template", "containers", "env", matches[0], "value"
+        )
+        runner_image = image(runner)
+        runner_available = (
+            runner is not None and runner.get("actions") in (["create"], ["update"], ["no-op"], ["delete", "create"]) and
+            isinstance(runner_image, str) and bool(runner_image.strip()) and
+            not unknown_at(runner.get("after_unknown", {}), "template", "containers", "image")
+        )
+        if (not isinstance(unknown, dict) or len(matches) != 1 or
+                unknown_at(unknown, "template", "containers", "env", "name") or
+                (runner_url_known and (not isinstance(env[matches[0]].get("value"), str) or
+                                       not env[matches[0]]["value"].strip())) or
+                (not runner_url_known and not runner_available)):
+            errors.append("Try front requires a configured runner")
+    if proof is not None:
+        grants = [r for r in changes if isinstance(r, dict) and r.get("mode") == "managed" and
+                  r.get("type") == "google_cloud_run_v2_service_iam_member" and r.get("address") == PROOF_INVOKER]
+        if len(grants) != 1:
+            errors.append("proof service requires the deployer invoker grant")
+    if proof is not None and proof.get("actions") == ["create"]:
+        proof_image = image(proof)
+        front_image = image(front)
+        if (not isinstance(proof_image, str) or not proof_image.strip() or proof_image != front_image or
+                unknown_at(proof.get("after_unknown", {}), "template", "containers", "image") or
+                unknown_at(front.get("after_unknown", {}) if front else True, "template", "containers", "image")):
+            errors.append("initial proof image must match the Try image")
+    return errors
+
+
 def check_docs_service(resource, after, change, public):
     """Reject changes that expose the baked store or weaken its runtime boundary."""
     errors = []
@@ -192,7 +402,9 @@ def check_docs_service(resource, after, change, public):
     return errors
 
 
-def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False, docs_public=None):
+def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False, docs_public=None, try_traffic="any"):
+    if try_traffic not in ("any", "pinned"):
+        return ["invalid Try traffic mode"]
     if database_provision is None:
         with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
             rollout = json.load(source)
@@ -225,11 +437,21 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         readiness = variables.get("docs_accounts_ready") if isinstance(variables, dict) else None
         if not isinstance(readiness, dict) or readiness.get("value") is not True:
             errors.append("public docs require bootstrapped accounts")
+    if any(field in plan and type(plan[field]) is not bool for field in ("errored", "complete")):
+        errors.append("invalid plan bookkeeping")
     if plan.get("errored") is True or plan.get("complete") is False:
         errors.append("plan is incomplete or errored")
     changes = plan.get("resource_changes")
     if not isinstance(changes, list):
         return errors + ["missing resource changes"]
+    if not changes and not creation_only:
+        errors.append("empty resource changes with managed prior state")
+    protected = {address for address, _ in TRY_SERVICES.values()}
+    addresses = Counter(resource.get("address") for resource in changes
+                        if isinstance(resource, dict) and resource.get("mode") == "managed" and
+                        isinstance(resource.get("address"), str) and resource["address"] in protected)
+    if any(count > 1 for count in addresses.values()):
+        errors.append("duplicate protected Try service")
     recoveries = sum(is_tainted_runner_replacement(resource) for resource in changes)
     if recoveries > 1:
         errors.append("multiple runner recoveries are forbidden")
@@ -266,32 +488,11 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         if kind in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
-            address = resource.get("address")
-            expected_private = (
-                "iyi-try" if address == 'google_cloud_run_v2_service.services["iyi-try"]' else
-                "iyi-guides" if address == 'google_cloud_run_v2_service.services["iyi-guides"]' else None
-            )
-            if kind == "google_cloud_run_v2_service" and (
-                    expected_private is not None or after.get("name") in ("iyi-try", "iyi-guides")):
-                unknown = change.get("after_unknown", {})
-                if ((expected_private is not None and after.get("name") != expected_private) or
-                        after.get("invoker_iam_disabled") is not False or
-                        not isinstance(unknown, dict) or unknown.get("invoker_iam_disabled", False) is not False):
-                    errors.append("Try and Guides must require invoker IAM")
-            if kind == "google_cloud_run_v2_service" and (
-                    address == 'google_cloud_run_v2_service.services["iyi-docs"]' or after.get("name") == "iyi-docs"):
-                errors.extend(check_docs_service(resource, after, change, docs_public))
-            if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-try-runner":
-                scaling = after.get("scaling")
-                template = after.get("template")
-                if after.get("invoker_iam_disabled") is not False:
-                    errors.append("runner must require invoker IAM")
-                if (not isinstance(scaling, list) or len(scaling) != 1 or
-                        not isinstance(scaling[0], dict) or scaling[0].get("max_instance_count") != 1):
-                    errors.append("runner must have at most one instance")
-                if (not isinstance(template, list) or len(template) != 1 or
-                        not isinstance(template[0], dict) or template[0].get("max_instance_request_concurrency") != 1):
-                    errors.append("runner must have concurrency one")
+            if kind == "google_cloud_run_v2_service":
+                errors.extend(try_service_errors(resource, change, after, try_traffic))
+                if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
+                        after.get("name") == "iyi-docs"):
+                    errors.extend(check_docs_service(resource, after, change, docs_public))
         if kind == "google_cloud_run_v2_service_iam_member":
             if recoveries and actions == ["update"]:
                 errors.append("IAM updates are forbidden during runner recovery")
@@ -301,13 +502,16 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             allowed_invoker = (
                 (name == "iyi-try-runner" and
                  after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
-                (name in ("iyi-try", "iyi-guides", "iyi-docs") and
+                (name in ("iyi-try", "iyi-guides", "iyi-docs", "iyi-try-proof") and
                  after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
             )
             unknown = change.get("after_unknown", {})
             if (after.get("project") != "iyi-lang" or after.get("location") != "us-central1" or
-                    not isinstance(unknown, dict) or unknown.get("location", False) is not False or
-                    after.get("role") != "roles/run.invoker" or not allowed_invoker):
+                    not isinstance(unknown, dict) or
+                    any(unknown_at(unknown, field) for field in ("name", "project", "location", "role", "member", "condition")) or
+                    after.get("role") != "roles/run.invoker" or after.get("condition") not in (None, []) or
+                    not allowed_invoker or
+                    ((name == "iyi-try-proof") != (resource.get("address") == PROOF_INVOKER))):
                 errors.append("unexpected Cloud Run invoker grant")
             docs_grant_address = 'google_cloud_run_v2_service_iam_member.docs_proof_invoker["iyi-docs"]'
             if resource.get("address") == docs_grant_address or name == "iyi-docs":
@@ -396,6 +600,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                     or after.get("instance") != "iyi-newsletter" or after.get("name") != "newsletter"
                     or after.get("deletion_policy") != "PREVENT"):
                 errors.append("unexpected Cloud SQL database")
+    errors.extend(try_relationship_errors(changes))
     return errors
 
 
@@ -480,12 +685,38 @@ def summary(plan, errors):
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: check-plan.py PLAN_JSON")
+    import argparse
+    import math
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("invalid JSON constant")
+
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("non-finite JSON number")
+        return result
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--try-traffic", choices=("any", "pinned"), default="any")
+    parser.add_argument("plan_json")
+    args = parser.parse_args()
     try:
-        with open(sys.argv[1], encoding="utf-8") as source:
-            plan = json.load(source)
-        errors = check(plan, recovery_allow_tag=os.environ.get("GITHUB_EVENT_NAME") == "pull_request")
+        with open(args.plan_json, encoding="utf-8") as source:
+            plan = json.load(source, object_pairs_hook=unique_object,
+                             parse_constant=invalid_constant, parse_float=finite_float)
+        if not isinstance(plan, dict):
+            raise ValueError("invalid plan")
+        errors = check(plan, recovery_allow_tag=os.environ.get("GITHUB_EVENT_NAME") == "pull_request",
+                       try_traffic=args.try_traffic)
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):
         print("Terraform plan rejected: invalid or unavailable plan data.")

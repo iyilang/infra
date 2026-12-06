@@ -24,6 +24,10 @@ resource "google_cloud_run_v2_service" "try_runner" {
     max_instance_request_concurrency = 1
     execution_environment            = "EXECUTION_ENVIRONMENT_GEN1"
 
+    scaling {
+      max_instance_count = 1
+    }
+
     containers {
       image = each.value
 

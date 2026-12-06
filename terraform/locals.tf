@@ -10,7 +10,7 @@ locals {
     iyi-newsletter = { site = "iyi-newsletter", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-newsletter", args = [], env = { BASE_URL = lookup(var.public_base_urls, "iyi-newsletter", google_firebase_hosting_site.sites["iyi-newsletter"].default_url), IYI_WEB_ENV = "production" } }
     iyi-docs       = { site = "iyi-docs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-docs", args = [], env = { IYI_WEB_ENV = "production", DOCS_DIR = "/app/docs-store" } }
     iyi-try = { site = "iyi-try", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-try", args = [], env = {
-      RUNNER_URL           = var.try_accounts_ready ? google_cloud_run_v2_service.try_runner["iyi-try-runner"].uri : ""
+      RUNNER_URL           = var.try_accounts_ready ? try(google_cloud_run_v2_service.try_runner["iyi-try-runner"].uri, "") : ""
       RUNNER_AUTH          = "metadata"
       GUIDES_URL           = var.try_accounts_ready ? lookup(var.public_base_urls, "iyi-guides", google_firebase_hosting_site.sites["iyi-guides"].default_url) : ""
       IYI_WEB_ENV          = "production"

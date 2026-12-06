@@ -61,10 +61,15 @@ def enabled(root=None):
 
 def target_epoch(root=None):
     text = ((ROOT if root is None else root) / "terraform/locals.tf").read_text(encoding="utf-8")
-    definitions = re.findall(r"(?m)^\s*iyi-probe-internal\s*=\s*\{([^\n]*)$", text)
-    values = re.findall(r'\bIYI_PROBE_EPOCH\s*=\s*"([A-Za-z0-9._-]+)"', definitions[0]) if len(definitions) == 1 else []
-    if len(values) != 1:
-        raise MeasurementError("internal probe epoch is missing or ambiguous")
+    values = []
+    for name in (INTERNAL, PUBLIC):
+        definitions = re.findall(rf"(?m)^\s*{name}\s*=\s*\{{([^\n]*)$", text)
+        found = re.findall(r'\bIYI_PROBE_EPOCH\s*=\s*"([A-Za-z0-9._-]+)"', definitions[0]) if len(definitions) == 1 else []
+        if len(found) != 1:
+            raise MeasurementError(f"{name} epoch is missing or ambiguous")
+        values.append(found[0])
+    if values[0] != values[1]:
+        raise MeasurementError("probe target epochs do not match")
     return values[0]
 
 
@@ -256,6 +261,9 @@ def plan_measurement(plan, old_revision):
     matches = [item for item in changes if isinstance(item, dict) and item.get("address") == address]
     if len(matches) != 1:
         return False, "internal probe is absent or duplicated in the plan"
+    if (matches[0].get("mode") != "managed" or matches[0].get("type") != "google_cloud_run_v2_service" or
+            matches[0].get("name") != "services" or matches[0].get("index") != INTERNAL):
+        return False, "internal probe plan identity does not match its address"
     change = matches[0].get("change") or {}
     before_value, after_value = change.get("before") or {}, change.get("after") or {}
     before, after = before_value.get("traffic"), after_value.get("traffic")
@@ -277,7 +285,8 @@ def observed_new_revision(old, before_latest, service):
     entries = statuses(service)
     old_percent = sum(item.get("percent", 0) for item in entries if revision(item.get("revision")) == old)
     new_percent = sum(item.get("percent", 0) for item in entries if revision(item.get("revision")) == created)
-    passed = created != before_latest and created != old and old_percent == 100 and new_percent == 0
+    passed = (same_traffic(targets(service), [pinned(old)]) and created != before_latest and
+              created != old and old_percent == 100 and new_percent == 0)
     return passed, (f"old {old_percent}%, new {new_percent}%; latestCreated={created}; "
                     f"latestReady={ready}; candidate readiness not measured")
 
@@ -409,6 +418,8 @@ class Measurement:
                 raise MeasurementError("foreign measurement owner")
         revisions = {name: require_clean(service) for name, service in services.items()}
         before_latest = revision(services[INTERNAL].get("latestCreatedRevision"))
+        if not same_traffic(targets(services[PUBLIC]), [latest()]):
+            raise MeasurementError("public probe must remain on LATEST")
         proof_url = services[PROOF].get("uri")
         if not isinstance(proof_url, str) or not URL.fullmatch(proof_url):
             raise MeasurementError("invalid proof URL")
@@ -416,10 +427,9 @@ class Measurement:
                       "proof_url": proof_url, "tag": self.tag, "probe_audience": self.probe_audience}
         self.save_state()
         self.write_json(self.report_path, self.report)
-        output(run="true", old=revisions[INTERNAL], before_latest=before_latest)
-        for name in PROBES:
-            self.claim(name)
-            self.update(name, {"traffic": [pinned(revisions[name])]})
+        output(run="true", old=revisions[INTERNAL], before_latest=before_latest, public_old=revisions[PUBLIC])
+        self.claim(INTERNAL)
+        self.update(INTERNAL, {"traffic": [pinned(revisions[INTERNAL])]})
 
     def perturb(self, plan_path):
         plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
@@ -461,15 +471,16 @@ class Measurement:
                 self.record("M2", removed, "post-plan tag removed by apply" if removed else "post-plan tag survived apply")
             try:
                 public = self.cloud.settle(PUBLIC)
-                previous = require_clean(public)
+                current = require_clean(public)
+                previous_value = os.environ.get("IYI_MEASURE_PUBLIC_OLD") or (self.state or {}).get("revisions", {}).get(PUBLIC)
+                previous = revision(previous_value) if previous_value else None
                 latest_created = revision(public.get("latestCreatedRevision"))
-                target = targets(public)[0]
-                if annotations(public).get(OWNER) != self.owner:
-                    self.record("M6", "UNMEASURED", "public probe ownership is absent or foreign")
-                elif target.get("type") != REVISION or revision(target.get("revision")) != previous:
-                    self.record("M6", "UNMEASURED", "public probe traffic is not pinned to the observed revision")
-                elif previous == latest_created:
-                    self.record("M6", "UNMEASURED", "public service exposed no distinct candidate revision")
+                if annotations(public).get(OWNER) not in (None, "", self.owner):
+                    self.record("M6", "UNMEASURED", "public probe ownership is foreign")
+                elif not same_traffic(targets(public), [latest()]):
+                    self.record("M6", "UNMEASURED", "public probe is not configured for LATEST")
+                elif not previous or previous == latest_created or current != latest_created:
+                    self.record("M6", "UNMEASURED", "public service exposed no distinct serving candidate revision")
                 else:
                     self.state = self.state or {"touched": []}
                     self.state["public_previous"] = previous
@@ -498,6 +509,7 @@ class Measurement:
         self.update(INTERNAL, {"customAudiences": []})
 
     def measure_public(self):
+        claimed = False
         try:
             previous = (self.state or {}).get("public_previous")
             expected_latest = (self.state or {}).get("public_latest")
@@ -505,17 +517,18 @@ class Measurement:
                 if self.report["M6"]["result"] != "UNMEASURED" or self.report["M6"]["detail"] == "measurement did not complete":
                     self.record("M6", "UNMEASURED", "no distinct public revision was observed before restore")
                 return
+            claimed = True
             public = self.claim(PUBLIC)
             current = require_clean(public)
-            if (current != expected_latest or previous == current or
+            if (not same_traffic(targets(public), [latest()]) or current != expected_latest or previous == current or
                     revision(public.get("latestCreatedRevision")) != expected_latest or
                     revision(public.get("latestReadyRevision")) != current):
                 self.record("M6", "UNMEASURED", "public service no longer serves the observed latest revision")
                 return
-            public = self.update(PUBLIC, {"traffic": [pinned(current), pinned(previous, 0, self.tag)]})
+            public = self.update(PUBLIC, {"traffic": [latest(), pinned(previous, 0, self.tag)]})
             public_tag = self.tagged_url(public, previous, 0)
             first = probe_status(public_tag)
-            self.update(PUBLIC, {"traffic": [pinned(current)]})
+            self.update(PUBLIC, {"traffic": [latest()]})
             removed = probe_status(public_tag)
             for _ in range(5):
                 if removed == 404:
@@ -525,6 +538,14 @@ class Measurement:
             self.record("M6", first == 200 and removed == 404, f"zero-percent revision health HTTP {first}; after tag removal HTTP {removed}")
         except rollout.CloudError as error:
             self.record("M6", "UNMEASURED", str(error))
+        finally:
+            if claimed and PUBLIC in (self.state or {}).get("touched", []):
+                try:
+                    self.restore_one(PUBLIC)
+                except Exception as error:
+                    detail = str(error) if isinstance(error, (MeasurementError, rollout.CloudError)) else type(error).__name__
+                    self.record("M6", "FAIL", f"{PUBLIC}: cleanup residual: {detail}")
+                    raise MeasurementError(f"{PUBLIC}: cleanup residual: {detail}") from error
 
     def prepare(self):
         proof = self.claim(PROOF)
@@ -696,17 +717,22 @@ def main():
     previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
         if phase == "pin":
-            internal = driver.cloud.settle(INTERNAL)
+            probes = {name: driver.cloud.settle(name) for name in (INTERNAL, PUBLIC)}
             target = target_epoch()
-            needs_measurement = live_epoch(internal) != target
-            output(run="true" if needs_measurement else "false")
-            epoch_needs_measurement(internal, target, driver.owner)
-            for name in (PUBLIC, PROOF):
-                marker = annotations(driver.cloud.settle(name)).get(OWNER)
-                if marker and marker != driver.owner:
-                    raise MeasurementError(f"{name}: foreign measurement owner")
-            if not needs_measurement:
+            pending = {name: live_epoch(service) != target for name, service in probes.items()}
+            if not all(pending.values()):
+                output(run="false")
+                if any(pending.values()):
+                    print("Measurement skipped: partial probe epoch state; Terraform will reconcile it.")
+                else:
+                    print("Measurement skipped: both probe epochs have already been consumed.")
                 return
+            output(run="true")
+            for service in probes.values():
+                epoch_needs_measurement(service, target, driver.owner)
+            marker = annotations(driver.cloud.settle(PROOF)).get(OWNER)
+            if marker and marker != driver.owner:
+                raise MeasurementError(f"{PROOF}: foreign measurement owner")
             driver.run("pin")
         elif phase == "perturb":
             driver.run(phase, temp / "iyi-plan.json")

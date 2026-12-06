@@ -1037,3 +1037,41 @@ def test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch():
 
 
 test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch()
+
+
+def test_public_probe_rejects_other_service_fields_and_ambiguous_epochs():
+    before = {"name": "iyi-probe-public",
+              "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
+              "template": [{"containers": [{"image": "probe:test", "env": [
+                  {"name": "IYI_PROBE_EPOCH", "value": "1"}]}]}]}
+    after = copy.deepcopy(before)
+    after["template"][0]["containers"][0]["env"][0]["value"] = "2"
+    candidate = plan("google_cloud_run_v2_service", ["update"], after, existing=True)
+    resource = candidate["resource_changes"][0]
+    resource["address"] = 'google_cloud_run_v2_service.services["iyi-probe-public"]'
+    resource["change"]["before"] = before
+    resource["change"]["after_unknown"] = {}
+    assert not module.check(candidate)
+    for field, value in (("custom_audiences", ["https://other.invalid"]),
+                         ("iap_enabled", True), ("default_uri_disabled", True)):
+        changed = copy.deepcopy(candidate)
+        changed["resource_changes"][0]["change"]["after"][field] = value
+        assert module.check(changed), f"epoch update must reject changed {field}"
+        unknown = copy.deepcopy(candidate)
+        unknown["resource_changes"][0]["change"]["after_unknown"][field] = True
+        assert module.check(unknown), f"epoch update must reject unknown {field}"
+    absent = copy.deepcopy(candidate)
+    change = absent["resource_changes"][0]["change"]
+    for state in ("before", "after"):
+        change[state]["template"][0]["containers"][0]["env"] = []
+    change["after_unknown"]["template"] = [{"containers": [{"env": True}]}]
+    assert module.check(absent), "unknown environment cannot bypass epoch validation"
+    whitespace = copy.deepcopy(candidate)
+    whitespace["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"][0]["value"] = "   "
+    assert module.check(whitespace), "whitespace epoch cannot be consumed"
+    duplicate = copy.deepcopy(candidate)
+    duplicate["resource_changes"].append(copy.deepcopy(duplicate["resource_changes"][0]))
+    assert module.check(duplicate), "duplicate public probe rows must fail"
+
+
+test_public_probe_rejects_other_service_fields_and_ambiguous_epochs()

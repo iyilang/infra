@@ -205,7 +205,8 @@ def public_probe_epoch_errors(resource, change, after, allow_image_reference=Fal
         if len(indices) > 1:
             return None, None, None
         epoch = env[indices[0]].get("value") if indices else None
-        if indices and (not isinstance(epoch, str) or not epoch or env[indices[0]].get("value_source") not in (None, [])):
+        if indices and (not isinstance(epoch, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", epoch, re.ASCII) or
+                        env[indices[0]].get("value_source") not in (None, [])):
             return None, None, None
         container["env"] = [item for item in env if not isinstance(item, dict) or item.get("name") != "IYI_PROBE_EPOCH"]
         if allow_image_reference:
@@ -216,19 +217,23 @@ def public_probe_epoch_errors(resource, change, after, allow_image_reference=Fal
     new_epoch, new_template, index = normalized_template(after)
     if old_template is None or new_template is None:
         return ["invalid public probe template"]
+    unknown = change.get("after_unknown", {})
+    if not isinstance(unknown, dict) or unknown_at(unknown, "template", 0, "containers", 0, "env"):
+        return ["invalid or unknown public probe environment"]
     if old_epoch == new_epoch:
         return []
     errors = []
-    unknown = change.get("after_unknown", {})
-    if not isinstance(unknown, dict):
-        return ["invalid public probe unknown mask"]
     traffic, after_traffic = before.get("traffic"), after.get("traffic")
     if (not valid_traffic(traffic) or not valid_traffic(after_traffic) or len(traffic) != 1 or
             traffic[0].get("percent") != 100 or traffic[0].get("tag") or traffic != after_traffic or
             not known_traffic_mask(unknown.get("traffic", False), after_traffic)):
         errors.append("public probe epoch change must preserve known untagged traffic at 100 percent")
-    config_fields = ("name", "project", "location", "ingress", "invoker_iam_disabled",
-                     "labels", "annotations", "deletion_protection")
+    computed = {"conditions", "create_time", "creator", "delete_time", "effective_annotations",
+                "effective_labels", "etag", "expire_time", "generation", "last_modifier",
+                "latest_created_revision", "latest_ready_revision", "observed_generation",
+                "reconciling", "terminal_condition", "terraform_labels", "traffic_statuses",
+                "uid", "update_time", "uri", "urls"}
+    config_fields = (set(before) | set(after) | set(unknown)) - computed - {"template", "traffic", "scaling"}
     if (any(before.get(field) != after.get(field) or unknown_at(unknown, field) for field in config_fields) or
             before.get("scaling") != after.get("scaling") or
             any(unknown_at(unknown, "scaling", 0, field) for field in
@@ -507,7 +512,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         return errors + ["missing resource changes"]
     if not changes and not creation_only:
         errors.append("empty resource changes with managed prior state")
-    protected = {address for address, _ in TRY_SERVICES.values()}
+    protected = {address for address, _ in TRY_SERVICES.values()} | {'google_cloud_run_v2_service.services["iyi-probe-public"]'}
     addresses = Counter(resource.get("address") for resource in changes
                         if isinstance(resource, dict) and resource.get("mode") == "managed" and
                         isinstance(resource.get("address"), str) and resource["address"] in protected)

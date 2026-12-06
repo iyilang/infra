@@ -71,8 +71,8 @@ class FakeCloud:
             item = self.services[name]
             old = item["latestCreatedRevision"]
             item["latestCreatedRevision"] = item["latestReadyRevision"] = name + "-new"
-            item["traffic"] = [m.pinned(old)]
-            item["trafficStatuses"] = [{"revision": old, "percent": 100}]
+            serving = item["latestReadyRevision"] if item["traffic"][0]["type"] == m.LATEST else old
+            item["trafficStatuses"] = [{"revision": serving, "percent": 100}]
             item["etag"] = str(int(item["etag"]) + 1)
 
 
@@ -104,6 +104,8 @@ class PersistentCloud(FakeCloud):
 def plan(old):
     traffic = [{"type": m.REVISION, "revision": old, "percent": 100}]
     return {"resource_changes": [{"address": 'google_cloud_run_v2_service.services["iyi-probe-internal"]',
+                                  "mode": "managed", "type": "google_cloud_run_v2_service",
+                                  "name": "services", "index": m.INTERNAL,
                                   "change": {"actions": ["update"],
                                              "before": {"traffic": traffic, "template": [{"epoch": "0"}]},
                                              "after": {"traffic": copy.deepcopy(traffic), "template": [{"epoch": "1"}]},
@@ -220,6 +222,7 @@ class MeasureTests(unittest.TestCase):
 
     def test_restore_continues_after_one_service_fails(self):
         self.driver.run("pin")
+        self.raw_cloud.services[m.PUBLIC]["annotations"] = {m.OWNER: self.driver.owner}
         original = self.cloud.patch
         def refuse_public(name, fields, etag):
             if name == m.PUBLIC:
@@ -353,9 +356,11 @@ class MeasureTests(unittest.TestCase):
         self.flag('{"run":true}')
         (self.root / "terraform").mkdir()
         (self.root / "terraform/locals.tf").write_text(
-            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
-        self.raw_cloud.services[m.INTERNAL]["template"] = {
-            "containers": [{"env": [{"name": "IYI_PROBE_EPOCH", "value": "1"}]}]}
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n'
+            '  iyi-probe-public = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
+        for name in (m.INTERNAL, m.PUBLIC):
+            self.raw_cloud.services[name]["template"] = {
+                "containers": [{"env": [{"name": "IYI_PROBE_EPOCH", "value": "1"}]}]}
         with patch.object(m, "ROOT", self.root), patch.object(m, "Cloud", return_value=self.cloud), \
              patch.object(m.sys, "argv", ["measure", "pin"]), \
              patch.dict(os.environ, {"RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.root / "output")}):
@@ -367,7 +372,8 @@ class MeasureTests(unittest.TestCase):
         self.flag('{"run":true}')
         (self.root / "terraform").mkdir()
         (self.root / "terraform/locals.tf").write_text(
-            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n'
+            '  iyi-probe-public = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
         self.raw_cloud.services[m.PUBLIC]["annotations"] = {m.OWNER: "999-1"}
         with patch.object(m, "ROOT", self.root), patch.object(m, "Cloud", return_value=self.cloud), \
              patch.object(m.sys, "argv", ["measure", "pin"]), \
@@ -437,6 +443,7 @@ class MeasureTests(unittest.TestCase):
 
     def test_restore_rechecks_foreign_tag_after_a_conflict(self):
         self.driver.run("pin")
+        self.raw_cloud.services[m.PUBLIC]["annotations"] = {m.OWNER: self.driver.owner}
         original = self.raw_cloud.patch
         injected = False
 
@@ -490,7 +497,8 @@ class MeasureTests(unittest.TestCase):
         self.flag('{"run":true}')
         (self.root / "terraform").mkdir()
         (self.root / "terraform/locals.tf").write_text(
-            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n'
+            '  iyi-probe-public = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
         store = self.root / "cloud.json"
         store.write_text(json.dumps(self.raw_cloud.services))
         env = os.environ | {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
@@ -515,6 +523,7 @@ class MeasureTests(unittest.TestCase):
         item = service(m.INTERNAL)
         item["latestCreatedRevision"] = m.INTERNAL + "-new"
         item["latestReadyRevision"] = m.INTERNAL + "-old"
+        item["traffic"] = [m.pinned(m.INTERNAL + "-old")]
         passed, detail = m.observed_new_revision(m.INTERNAL + "-old", m.INTERNAL + "-old", item)
         self.assertTrue(passed)
         self.assertIn(m.INTERNAL + "-new", detail)
@@ -567,9 +576,13 @@ class MeasureTests(unittest.TestCase):
             with self.subTest(method=method):
                 self.driver.state = {"public_previous": m.PUBLIC + "-old", "public_latest": m.PUBLIC + "-old"}
                 with patch.object(self.raw_cloud, method, side_effect=m.rollout.CloudError("opaque", 403)):
-                    self.driver.measure_public()
+                    if method == "wait_operation":
+                        with self.assertRaises(m.MeasurementError):
+                            self.driver.measure_public()
+                    else:
+                        self.driver.measure_public()
                 value = json.loads(self.report.read_text())["M6"]
-                self.assertEqual(value["result"], "UNMEASURED")
+                self.assertEqual(value["result"], "FAIL" if method == "wait_operation" else "UNMEASURED")
                 self.assertIn(permission, value["detail"])
                 self.assertIn("403", value["detail"])
                 self.assertEqual(self.driver.restore(), [])
@@ -591,7 +604,7 @@ class MeasureTests(unittest.TestCase):
     def test_observer_refuses_a_foreign_public_owner(self):
         self.driver.run("pin")
         self.raw_cloud.apply_plan()
-        self.raw_cloud.services[m.PUBLIC]["annotations"][m.OWNER] = "999-1"
+        self.raw_cloud.services[m.PUBLIC]["annotations"] = {m.OWNER: "999-1"}
         with self.assertRaises(m.MeasurementError):
             self.driver.observe(m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
         result = json.loads(self.report.read_text())["M6"]
@@ -604,7 +617,8 @@ class MeasureTests(unittest.TestCase):
         public = self.raw_cloud.services[m.PUBLIC]
         public["latestCreatedRevision"] = public["latestReadyRevision"] = m.PUBLIC + "-new"
         fresh = m.Measurement(self.cloud, self.root / "new-state.json", self.root / "new-results.json")
-        fresh.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
+        with patch.dict(os.environ, {"IYI_MEASURE_PUBLIC_OLD": m.PUBLIC + "-old"}):
+            fresh.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
         with (patch.object(self.raw_cloud, "revisions", side_effect=AssertionError("revision API called")),
               patch.object(m, "probe_status", side_effect=[200, 404])):
             fresh.run("measure_public")
@@ -646,6 +660,118 @@ class MeasureTests(unittest.TestCase):
                                 text=True, capture_output=True, check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(token, result.stdout + result.stderr)
+
+    def test_public_probe_stays_latest_before_and_after_apply_and_tagging(self):
+        self.driver.run("pin")
+        self.assertEqual(self.raw_cloud.service(m.PUBLIC)["traffic"], [m.latest()])
+        self.raw_cloud.apply_plan()
+        self.assertEqual(self.raw_cloud.service(m.PUBLIC)["traffic"], [m.latest()])
+        self.driver.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
+        with patch.object(m, "probe_status", side_effect=[200, 404]):
+            self.driver.run("measure_public")
+        self.assertEqual(self.raw_cloud.service(m.PUBLIC)["traffic"], [m.latest()])
+        for name, fields in self.raw_cloud.calls:
+            if name == m.PUBLIC and "traffic" in fields:
+                self.assertEqual(fields["traffic"][0], m.latest())
+
+    def test_m1_rejects_latest_and_tagged_targets_even_when_old_gets_all_traffic(self):
+        item = service(m.INTERNAL)
+        item["latestCreatedRevision"] = m.INTERNAL + "-new"
+        for target in (m.latest(), m.pinned(m.INTERNAL + "-old", 100, "foreign")):
+            with self.subTest(target=target):
+                item["traffic"] = [target]
+                self.assertFalse(m.observed_new_revision(m.INTERNAL + "-old", m.INTERNAL + "-old", item)[0])
+
+    def test_partial_consumed_epochs_make_no_writes(self):
+        self.flag('{"run":true}')
+        (self.root / "terraform").mkdir()
+        (self.root / "terraform/locals.tf").write_text(
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "2" } }\n'
+            '  iyi-probe-public = { env = { IYI_PROBE_EPOCH = "2" } }\n}\n')
+        for internal_epoch, public_epoch in (("1", "2"), ("2", "1")):
+            with self.subTest(internal_epoch=internal_epoch, public_epoch=public_epoch):
+                (self.root / "output").unlink(missing_ok=True)
+                for name, epoch in ((m.INTERNAL, internal_epoch), (m.PUBLIC, public_epoch)):
+                    self.raw_cloud.services[name]["template"] = {
+                        "containers": [{"env": [{"name": "IYI_PROBE_EPOCH", "value": epoch}]}]}
+                stdout = io.StringIO()
+                with patch.object(m, "ROOT", self.root), patch.object(m, "Cloud", return_value=self.cloud), \
+                     patch.object(m.sys, "argv", ["measure", "pin"]), contextlib.redirect_stdout(stdout), \
+                     patch.dict(os.environ, {"RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.root / "output")}):
+                    m.main()
+                self.assertEqual((self.root / "output").read_text(), "run=false\n")
+                self.assertIn("partial", stdout.getvalue().lower())
+                self.assertEqual(self.raw_cloud.calls, [])
+
+    def test_m6_tag_removal_failure_is_a_residual_failure_before_return(self):
+        item = self.raw_cloud.services[m.PUBLIC]
+        item["latestCreatedRevision"] = item["latestReadyRevision"] = m.PUBLIC + "-new"
+        item["trafficStatuses"] = [{"revision": m.PUBLIC + "-new", "percent": 100}]
+        self.driver.state = {"touched": [], "public_previous": m.PUBLIC + "-old", "public_latest": m.PUBLIC + "-new"}
+        original = self.raw_cloud.patch
+        def deny_removal(name, fields, etag):
+            if (name == m.PUBLIC and "traffic" in fields and
+                    any(entry.get("tag") for entry in self.raw_cloud.services[name]["traffic"]) and
+                    not any(entry.get("tag") for entry in fields["traffic"])):
+                raise m.rollout.CloudError("denied", 403)
+            return original(name, fields, etag)
+        with patch.object(self.raw_cloud, "patch", side_effect=deny_removal), \
+             patch.object(m, "probe_status", return_value=200):
+            with self.assertRaises(m.MeasurementError) as error:
+                self.driver.measure_public()
+        self.assertIn(m.PUBLIC, str(error.exception))
+        result = json.loads(self.report.read_text())["M6"]
+        self.assertEqual(result["result"], "FAIL")
+        self.assertIn(m.PUBLIC, result["detail"])
+
+    def test_m6_requires_successful_tagged_and_removed_requests(self):
+        self.driver.run("pin")
+        self.raw_cloud.apply_plan()
+        self.driver.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
+        with patch.object(m, "probe_status", side_effect=[403, 404]) as request:
+            self.driver.run("measure_public")
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(json.loads(self.report.read_text())["M6"]["result"], "FAIL")
+
+    def test_perturb_rejects_a_non_probe_resource_with_probe_address(self):
+        candidate = plan(m.INTERNAL + "-old")
+        candidate["resource_changes"][0]["type"] = "google_cloud_run_v2_job"
+        self.assertFalse(m.plan_measurement(candidate, m.INTERNAL + "-old")[0])
+
+    def test_restore_verifies_own_tag_was_removed(self):
+        item = self.raw_cloud.services[m.PUBLIC]
+        item["traffic"].append(m.pinned(m.PUBLIC + "-old", 0, self.driver.tag))
+        item["trafficStatuses"].append({"revision": m.PUBLIC + "-old", "percent": 0, "tag": self.driver.tag})
+        original = self.raw_cloud.patch
+        def ignore_removal(name, fields, etag):
+            if name == m.PUBLIC and "traffic" in fields:
+                self.raw_cloud.calls.append((name, copy.deepcopy(fields)))
+                return "operation"
+            return original(name, fields, etag)
+        with patch.object(self.raw_cloud, "patch", side_effect=ignore_removal):
+            errors = self.driver.restore()
+        self.assertTrue(any(m.PUBLIC in error for error in errors))
+
+    def test_mismatched_probe_target_epochs_refuse_before_any_write(self):
+        self.flag('{"run":true}')
+        (self.root / "terraform").mkdir()
+        (self.root / "terraform/locals.tf").write_text(
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "2" } }\n'
+            '  iyi-probe-public = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
+        with patch.object(m, "ROOT", self.root), patch.object(m, "Cloud", return_value=self.cloud), \
+             patch.object(m.sys, "argv", ["measure", "pin"]), \
+             patch.dict(os.environ, {"RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.root / "output")}):
+            with self.assertRaisesRegex(m.MeasurementError, "epochs do not match"):
+                m.main()
+        self.assertEqual(self.raw_cloud.calls, [])
+
+    def test_restore_removes_own_public_tag_without_owner_marker(self):
+        item = self.raw_cloud.services[m.PUBLIC]
+        item["traffic"].append(m.pinned(m.PUBLIC + "-old", 0, self.driver.tag))
+        item["trafficStatuses"].append({"revision": m.PUBLIC + "-old", "percent": 0, "tag": self.driver.tag})
+        self.assertEqual(self.driver.restore(), [])
+        self.assertEqual(self.raw_cloud.service(m.PUBLIC)["traffic"], [m.latest()])
+        self.assertFalse(any(entry.get("tag") for entry in self.raw_cloud.service(m.PUBLIC)["trafficStatuses"]))
 
 
 ROOT = Path(__file__).resolve().parent.parent

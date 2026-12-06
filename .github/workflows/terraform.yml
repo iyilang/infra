@@ -257,6 +257,7 @@ jobs:
       measure_run: ${{ steps.measure_pin.outputs.run }}
       measure_old: ${{ steps.measure_pin.outputs.old }}
       measure_latest: ${{ steps.measure_pin.outputs.before_latest }}
+      measure_public_old: ${{ steps.measure_pin.outputs.public_old }}
       measure_plan_ok: ${{ steps.measure_perturb.outputs.plan_ok }}
       measure_tagged: ${{ steps.measure_perturb.outputs.tagged }}
       measure_pin_outcome: ${{ steps.measure_pin.outcome }}
@@ -672,6 +673,7 @@ jobs:
       IYI_MEASURE_EXPECT_RESULTS: ${{ needs.apply.result == 'success' && needs.apply.outputs.measure_reopen == 'success' && needs.apply.outputs.measure_pin_outcome == 'success' }}
       IYI_MEASURE_OLD: ${{ needs.apply.outputs.measure_old }}
       IYI_MEASURE_LATEST: ${{ needs.apply.outputs.measure_latest }}
+      IYI_MEASURE_PUBLIC_OLD: ${{ needs.apply.outputs.measure_public_old }}
       IYI_MEASURE_PLAN_OK: ${{ needs.apply.outputs.measure_plan_ok }}
       IYI_MEASURE_TAGGED: ${{ needs.apply.outputs.measure_tagged }}
     steps:

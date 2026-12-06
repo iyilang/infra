@@ -8,7 +8,10 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import signal
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -46,7 +49,8 @@ class FakeCloud:
         item = self.services[name]
         if item["etag"] != etag:
             raise m.rollout.CloudError("stale etag", 409)
-        item["etag"] = str(int(item["etag"]) + 1)
+        if not getattr(self, "keep_etag", False):
+            item["etag"] = str(int(item["etag"]) + 1)
         item.update(copy.deepcopy(fields))
         item["trafficStatuses"] = []
         for entry in item["traffic"]:
@@ -71,11 +75,37 @@ class FakeCloud:
         item["etag"] = str(int(item["etag"]) + 1)
 
 
+class PersistentCloud(FakeCloud):
+    def __init__(self, path, terminate):
+        super().__init__()
+        self.path = Path(path)
+        self.services = json.loads(self.path.read_text())
+        self.terminate = terminate
+        self.signaled = False
+
+    def service(self, name):
+        self.services = json.loads(self.path.read_text())
+        return super().service(name)
+
+    def patch(self, name, fields, etag):
+        self.services = json.loads(self.path.read_text())
+        if self.signaled and "annotations" in fields and m.OWNER not in fields["annotations"]:
+            (self.path.parent / "cleanup-attempt").write_text(name)
+            raise m.rollout.CloudError("cleanup unavailable", 503)
+        result = super().patch(name, fields, etag)
+        self.path.write_text(json.dumps(self.services))
+        if self.terminate and not self.signaled:
+            self.signaled = True
+            os.kill(os.getpid(), signal.SIGTERM)
+        return result
+
+
 def plan(old):
     traffic = [{"type": m.REVISION, "revision": old, "percent": 100}]
     return {"resource_changes": [{"address": 'google_cloud_run_v2_service.services["iyi-probe-internal"]',
-                                  "change": {"actions": ["update"], "before": {"traffic": traffic},
-                                             "after": {"traffic": copy.deepcopy(traffic)},
+                                  "change": {"actions": ["update"],
+                                             "before": {"traffic": traffic, "template": [{"epoch": "0"}]},
+                                             "after": {"traffic": copy.deepcopy(traffic), "template": [{"epoch": "1"}]},
                                              "after_unknown": {"traffic": [{"revision": False}]}}}]}
 
 
@@ -132,7 +162,7 @@ class MeasureTests(unittest.TestCase):
     def test_malformed_gate_refuses_every_mutating_phase(self):
         self.flag('{"run":true,"extra":false}')
         with patch.object(m, "ROOT", self.root), patch.object(m, "Cloud") as constructor:
-            for phase in ("pin", "perturb", "prepare", "measure"):
+            for phase in ("pin", "perturb", "observe", "measure_internal", "measure_public", "prepare", "measure"):
                 with self.subTest(phase=phase), patch.object(m.sys, "argv", ["measure", phase]):
                     with self.assertRaises(m.MeasurementError):
                         m.main()
@@ -151,7 +181,7 @@ class MeasureTests(unittest.TestCase):
         self.assert_restored()
 
     def test_allowlist_guards_all_service_reads_and_writes(self):
-        for name in ("iyi-try", "iyi-guides", "iyi-try-runner", "iyi-probe-internal/../iyi-try", ""):
+        for name in ("iyi-try", "iyi-guides", "iyi-docs", "iyi-try-runner", "iyi-probe-internal/../iyi-try", ""):
             for action in (lambda: self.cloud.service(name), lambda: self.cloud.settle(name),
                            lambda: self.cloud.revisions(name),
                            lambda: self.cloud.patch(name, {"traffic": [m.latest()]}, "1"),
@@ -207,8 +237,8 @@ class MeasureTests(unittest.TestCase):
         value = plan(m.INTERNAL + "-old")
         value["resource_changes"][0]["change"]["after_unknown"]["traffic"] = True
         plan_path.write_text(json.dumps(value), encoding="utf-8")
-        with self.assertRaises(m.MeasurementError):
-            self.driver.run("perturb", plan_path)
+        self.driver.run("perturb", plan_path)
+        self.assertEqual(self.driver.restore(), [])
         self.assert_restored()
         self.assertEqual(json.loads(self.report.read_text())["M1"]["result"], "FAIL")
 
@@ -251,6 +281,9 @@ class MeasureTests(unittest.TestCase):
 
         with patch.object(m.urllib.request, "build_opener", return_value=Opener()), \
              patch.object(subprocess, "run", side_effect=safe_subprocess):
+            self.driver.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "true")
+            self.driver.run("measure_internal")
+            self.driver.run("measure_public")
             service_url, tag_url = self.driver.run("prepare")
             self.assertTrue(service_url.endswith(".run.app"))
             self.assertTrue(tag_url.endswith(".run.app"))
@@ -306,6 +339,186 @@ class MeasureTests(unittest.TestCase):
         self.assertFalse(any(name == m.PROOF and fields.get("customAudiences")
                              for name, fields in self.raw_cloud.calls))
 
+    def test_consumed_epoch_refuses_an_unrelated_run(self):
+        item = service(m.INTERNAL)
+        item["template"] = {"containers": [{"env": [{"name": "IYI_PROBE_EPOCH", "value": "1"}]}]}
+        self.assertFalse(m.epoch_needs_measurement(item, "1", "123-1"))
+        self.assertTrue(m.epoch_needs_measurement(item, "2", "123-1"))
+        item["annotations"] = {"iyilang.dev/try-measure-owner": "999-1"}
+        with self.assertRaises(m.MeasurementError):
+            m.epoch_needs_measurement(item, "2", "123-1")
+
+    def test_consumed_epoch_makes_no_cloud_writes(self):
+        self.flag('{"run":true}')
+        (self.root / "terraform").mkdir()
+        (self.root / "terraform/locals.tf").write_text(
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
+        self.raw_cloud.services[m.INTERNAL]["template"] = {
+            "containers": [{"env": [{"name": "IYI_PROBE_EPOCH", "value": "1"}]}]}
+        with patch.object(m, "ROOT", self.root), patch.object(m, "Cloud", return_value=self.cloud), \
+             patch.object(m.sys, "argv", ["measure", "pin"]), \
+             patch.dict(os.environ, {"RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.root / "output")}):
+            m.main()
+        self.assertEqual(self.raw_cloud.calls, [])
+        self.assertEqual((self.root / "output").read_text(), "run=false\n")
+
+    def test_foreign_marker_refuses_writes_and_admits_cleanup_verdict(self):
+        self.flag('{"run":true}')
+        (self.root / "terraform").mkdir()
+        (self.root / "terraform/locals.tf").write_text(
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
+        self.raw_cloud.services[m.PUBLIC]["annotations"] = {m.OWNER: "999-1"}
+        with patch.object(m, "ROOT", self.root), patch.object(m, "Cloud", return_value=self.cloud), \
+             patch.object(m.sys, "argv", ["measure", "pin"]), \
+             patch.dict(os.environ, {"RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.root / "output")}):
+            with self.assertRaises(m.MeasurementError):
+                m.main()
+        self.assertEqual(self.raw_cloud.calls, [])
+        self.assertEqual((self.root / "output").read_text(), "run=true\n")
+
+    def test_m1_requires_a_template_change(self):
+        value = plan(m.INTERNAL + "-old")
+        change = value["resource_changes"][0]["change"]
+        change["after"]["template"] = copy.deepcopy(change["before"]["template"])
+        accepted, _ = m.plan_measurement(value, m.INTERNAL + "-old")
+        self.assertFalse(accepted)
+
+    def test_m1_rejects_a_revision_that_already_existed_before_apply(self):
+        item = service(m.INTERNAL)
+        item["latestCreatedRevision"] = item["latestReadyRevision"] = m.INTERNAL + "-new"
+        passed, _ = m.observed_new_revision(m.INTERNAL + "-old", m.INTERNAL + "-new", item)
+        self.assertFalse(passed)
+
+    def test_plan_rejection_does_not_abort_the_other_measurements(self):
+        self.driver.run("pin")
+        plan_path = self.root / "bad-plan.json"
+        value = plan(m.INTERNAL + "-old")
+        value["resource_changes"][0]["change"]["after_unknown"]["traffic"] = True
+        plan_path.write_text(json.dumps(value), encoding="utf-8")
+        self.driver.run("perturb", plan_path)
+        self.assertEqual(json.loads(self.report.read_text())["M1"]["result"], "FAIL")
+        self.assertEqual(json.loads(self.report.read_text())["M2"]["result"], "UNMEASURED")
+        self.raw_cloud.apply_plan()
+        self.driver.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "false", "false")
+        self.driver.run("measure_internal")
+        with patch.object(m, "probe_status", side_effect=[200, 404]):
+            self.driver.run("measure_public")
+        self.driver.run("prepare")
+        with patch.object(m, "http_status", side_effect=[401, 200, 403, 200, 200, 403]):
+            self.driver.run("measure", "service-token", "tag-token")
+        report = json.loads(self.report.read_text())
+        for name in ("M3", "M4", "M5", "M6"):
+            self.assertEqual(report[name]["result"], "PASS", (name, report[name]))
+        self.assertEqual(report["M1"]["result"], "FAIL")
+        self.assertEqual(report["M2"]["result"], "UNMEASURED")
+        self.assert_restored()
+
+
+    def test_fresh_runner_restores_without_a_local_journal(self):
+        self.driver.run("pin")
+        self.state.unlink()
+        self.report.unlink()
+        fresh = m.Measurement(self.cloud, self.state, self.report)
+        self.assertEqual(fresh.restore(), [])
+        self.assert_restored()
+
+    def test_fresh_restore_recognizes_its_orphaned_proof_audience(self):
+        _, tag_url = self.driver.run("prepare")
+        self.driver.update(m.PROOF, {"customAudiences": [tag_url]})
+        proof = self.raw_cloud.services[m.PROOF]
+        proof["traffic"] = [m.latest()]
+        proof["trafficStatuses"] = [{"revision": m.PROOF + "-old", "percent": 100}]
+        proof["annotations"].pop(m.OWNER)
+        self.state.unlink(missing_ok=True)
+        fresh = m.Measurement(self.cloud, self.state, self.report)
+        self.assertEqual(fresh.restore(), [])
+        self.assertEqual(self.raw_cloud.service(m.PROOF)["customAudiences"], [])
+
+    def test_restore_rechecks_foreign_tag_after_a_conflict(self):
+        self.driver.run("pin")
+        original = self.raw_cloud.patch
+        injected = False
+
+        def race(name, fields, etag):
+            nonlocal injected
+            if name == m.PUBLIC and not injected:
+                injected = True
+                item = self.raw_cloud.services[name]
+                item["etag"] = str(int(item["etag"]) + 1)
+                item["traffic"].append(m.pinned(name + "-older", 0, "foreign"))
+                item["trafficStatuses"].append({"revision": name + "-older", "percent": 0, "tag": "foreign"})
+                raise m.rollout.CloudError("conflict", 409)
+            return original(name, fields, etag)
+
+        with patch.object(self.raw_cloud, "patch", side_effect=race):
+            errors = self.driver.restore()
+        self.assertTrue(any(m.PUBLIC in error and "foreign tag" in error for error in errors))
+        self.assertTrue(any(item.get("tag") == "foreign" for item in self.raw_cloud.service(m.PUBLIC)["traffic"]))
+
+    def test_failed_verdict_names_measurement_and_residual_service(self):
+        self.driver.run("pin")
+        item = self.raw_cloud.services[m.PUBLIC]
+        item["traffic"].append(m.pinned(m.PUBLIC + "-older", 0, "foreign"))
+        item["trafficStatuses"].append({"revision": m.PUBLIC + "-older", "percent": 0, "tag": "foreign"})
+        self.driver.record("M3", False, "etag write was accepted")
+        with self.assertRaises(m.MeasurementError) as result:
+            self.driver.finish()
+        self.assertIn("M3", str(result.exception))
+        self.assertIn(m.PUBLIC + ": foreign tag", str(result.exception))
+        self.assertEqual(json.loads(self.report.read_text())["restore"]["result"], "FAIL")
+
+    def test_restore_is_bounded_when_cloud_stalls(self):
+        def slow(name):
+            time.sleep(1)
+            return self.raw_cloud.service(name)
+
+        started = time.monotonic()
+        with patch.object(self.cloud, "settle", side_effect=slow):
+            errors = self.driver.restore(timeout=0.05)
+        self.assertTrue(errors)
+        self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_m3_is_inconclusive_when_etag_does_not_rotate(self):
+        self.driver.run("pin")
+        with patch.object(self.cloud, "stale_write", side_effect=AssertionError("stale write must be skipped")):
+            self.raw_cloud.keep_etag = True
+            self.driver.measure_internal()
+        self.assertEqual(json.loads(self.report.read_text())["M3"]["result"], "INCONCLUSIVE")
+
+    def test_sigterm_then_fresh_process_restores_without_a_journal(self):
+        self.flag('{"run":true}')
+        (self.root / "terraform").mkdir()
+        (self.root / "terraform/locals.tf").write_text(
+            'locals {\n  iyi-probe-internal = { env = { IYI_PROBE_EPOCH = "1" } }\n}\n')
+        store = self.root / "cloud.json"
+        store.write_text(json.dumps(self.raw_cloud.services))
+        env = os.environ | {"GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+                            "RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(self.root / "output")}
+        child = subprocess.run([sys.executable, __file__, "__child__", "signal-pin", str(self.root)],
+                               env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(child.returncode, 0)
+        self.assertEqual((self.root / "cleanup-attempt").read_text(), m.INTERNAL)
+        stored = json.loads(store.read_text())
+        self.assertEqual(stored[m.INTERNAL].get("annotations", {}).get(m.OWNER), "123-1")
+        for path in (self.root / "iyi-try-measure-state.json", self.root / "iyi-try-measure-results.json"):
+            path.unlink(missing_ok=True)
+        fresh = subprocess.run([sys.executable, __file__, "__child__", "restore", str(self.root)],
+                               env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.raw_cloud.services = json.loads(store.read_text())
+        self.assert_restored()
+        for item in self.raw_cloud.services.values():
+            self.assertNotIn(m.OWNER, item.get("annotations", {}))
+
+    def test_workflow_isolates_measurement_from_release_recovery(self):
+        workflow = (ROOT / ".github/workflows/terraform.yml").read_text()
+        measure = workflow.split("\n  measure:\n", 1)
+        self.assertEqual(len(measure), 2, "measure must be a separate job")
+        self.assertIn("needs: [apply]", measure[1])
+        self.assertIn("Restore Try platform probes", measure[1])
+        self.assertIn("needs.apply.result == 'success' && 'iyi-terraform-apply' || format('iyi-measure-cleanup-{0}', github.run_id)", measure[1])
+        self.assertIn("needs.apply.outputs.measure_pin_outcome == 'success'", measure[1])
+
     def test_tokens_passed_as_arguments_are_refused(self):
         token = "token-argument-canary"
         result = subprocess.run(["python3", str(ROOT / "scripts/measure-try-platform.py"), "measure", token],
@@ -316,4 +529,16 @@ class MeasureTests(unittest.TestCase):
 
 ROOT = Path(__file__).resolve().parent.parent
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 4 and sys.argv[1] == "__child__":
+        _, _, mode, directory = sys.argv
+        m.ROOT = Path(directory)
+        wrapper = m.Cloud
+        m.Cloud = lambda: wrapper(PersistentCloud(m.ROOT / "cloud.json", mode == "signal-pin"))
+        sys.argv = ["measurement", "pin" if mode == "signal-pin" else "restore"]
+        try:
+            m.main()
+        except Exception as error:
+            print(type(error).__name__, file=sys.stderr)
+            raise SystemExit(3)
+    else:
+        unittest.main()

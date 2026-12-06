@@ -254,6 +254,14 @@ jobs:
       docs_enabled: ${{ steps.docs_audience.outputs.enabled }}
       docs_auth: ${{ steps.docs_proof_auth.outcome }}
       docs_proof: ${{ steps.docs_proof.outcome }}
+      measure_run: ${{ steps.measure_pin.outputs.run }}
+      measure_old: ${{ steps.measure_pin.outputs.old }}
+      measure_latest: ${{ steps.measure_pin.outputs.before_latest }}
+      measure_plan_ok: ${{ steps.measure_perturb.outputs.plan_ok }}
+      measure_tagged: ${{ steps.measure_perturb.outputs.tagged }}
+      measure_pin_outcome: ${{ steps.measure_pin.outcome }}
+      measure_perturb_outcome: ${{ steps.measure_perturb.outcome }}
+      measure_reopen: ${{ steps.measure_reopen.outcome }}
     permissions:
       contents: read
       id-token: write
@@ -456,12 +464,6 @@ jobs:
             exit 1
           fi
           printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
-      # A malformed or absent measurement flag cannot admit any measurement write.
-      - name: Read Try platform measurement gate
-        id: measure_gate
-        if: ${{ hashFiles('deploy/try-measure.json') != '' }}
-        continue-on-error: true
-        run: python3 scripts/measure-try-platform.py gate
       # Quarantine changes cloud IAM and must run on every admitted deployment.
       - name: Close Try and Guides to anonymous callers before deploy
         env:
@@ -471,8 +473,9 @@ jobs:
           bash scripts/try-quarantine.sh
       - name: Pin Try platform probes
         id: measure_pin
-        if: ${{ steps.measure_gate.outcome == 'success' && steps.measure_gate.outputs.run == 'true' }}
+        if: ${{ hashFiles('deploy/try-measure.json') != '' }}
         continue-on-error: true
+        timeout-minutes: 2
         run: python3 scripts/measure-try-platform.py pin
       # Plan, show, and policy check consume current cloud state and write the checked plan.
       - name: Create and check plan
@@ -498,8 +501,9 @@ jobs:
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
       - name: Perturb Try platform probes
         id: measure_perturb
-        if: ${{ steps.measure_gate.outputs.run == 'true' && steps.measure_pin.outcome == 'success' }}
+        if: ${{ steps.measure_pin.outputs.run == 'true' && steps.measure_pin.outcome == 'success' }}
         continue-on-error: true
+        timeout-minutes: 2
         run: python3 scripts/measure-try-platform.py perturb
       # Apply changes cloud infrastructure using this run's checked plan.
       - name: Apply checked plan
@@ -512,59 +516,6 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-apply.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1
           fi
-      - name: Measure Try platform and prepare proof
-        id: measure_prepare
-        if: ${{ steps.measure_gate.outputs.run == 'true' && steps.measure_perturb.outcome == 'success' }}
-        continue-on-error: true
-        run: python3 scripts/measure-try-platform.py prepare
-      - name: Mint tag audience measurement token
-        id: measure_tag_auth
-        if: ${{ steps.measure_gate.outputs.run == 'true' && steps.measure_prepare.outcome == 'success' }}
-        continue-on-error: true
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          project_id: ${{ vars.IYI_PROJECT_ID }}
-          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
-          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-          create_credentials_file: false
-          token_format: id_token
-          id_token_audience: ${{ steps.measure_prepare.outputs.tag }}
-          id_token_include_email: true
-      - name: Mint service audience measurement token
-        id: measure_service_auth
-        if: ${{ steps.measure_gate.outputs.run == 'true' && steps.measure_prepare.outcome == 'success' }}
-        continue-on-error: true
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          project_id: ${{ vars.IYI_PROJECT_ID }}
-          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
-          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-          create_credentials_file: false
-          token_format: id_token
-          id_token_audience: ${{ steps.measure_prepare.outputs.service }}
-          id_token_include_email: true
-      - name: Measure Try proof audiences
-        id: measure_proof
-        if: ${{ steps.measure_gate.outputs.run == 'true' && steps.measure_prepare.outcome == 'success' && steps.measure_tag_auth.outcome == 'success' && steps.measure_service_auth.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          IYI_MEASURE_TAG_TOKEN: ${{ steps.measure_tag_auth.outputs.id_token }}
-          IYI_MEASURE_SERVICE_TOKEN: ${{ steps.measure_service_auth.outputs.id_token }}
-        run: python3 scripts/measure-try-platform.py measure
-      - name: Restore Try platform probes
-        id: measure_restore
-        if: ${{ always() && steps.measure_gate.outputs.run == 'true' }}
-        continue-on-error: true
-        run: python3 scripts/measure-try-platform.py finish
-      - name: Upload Try platform measurements
-        if: ${{ always() && steps.measure_gate.outputs.run == 'true' }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: iyi-try-platform-measurements
-          path: ${{ runner.temp }}/iyi-try-measure-results.json
-          if-no-files-found: error
-          retention-days: 14
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -682,6 +633,7 @@ jobs:
         run: python3 scripts/provision-newsletter-db.py
       # Opening the services changes public IAM access.
       - name: Open Try and Guides to anonymous callers
+        id: measure_reopen
         if: ${{ success() && steps.public_gate.outputs.public == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
@@ -703,6 +655,117 @@ jobs:
       - name: Close Try after failed or cancelled release
         if: ${{ always() && (failure() || cancelled()) && steps.admit.outcome == 'success' && env.TF_VAR_try_accounts_ready == 'true' }}
         run: bash scripts/try-quarantine.sh
+
+  measure:
+    if: ${{ always() && github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.apply.outputs.measure_run == 'true' }}
+    needs: [apply]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: ${{ needs.apply.result == 'success' && 'iyi-terraform-apply' || format('iyi-measure-cleanup-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
+    env:
+      IYI_MEASURE_EXPECT_RESULTS: ${{ needs.apply.result == 'success' && needs.apply.outputs.measure_reopen == 'success' && needs.apply.outputs.measure_pin_outcome == 'success' }}
+      IYI_MEASURE_OLD: ${{ needs.apply.outputs.measure_old }}
+      IYI_MEASURE_LATEST: ${{ needs.apply.outputs.measure_latest }}
+      IYI_MEASURE_PLAN_OK: ${{ needs.apply.outputs.measure_plan_ok }}
+      IYI_MEASURE_TAGGED: ${{ needs.apply.outputs.measure_tagged }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        with:
+          version: '580.0.0'
+      - name: Observe and restore Try platform probes
+        id: measure_observe
+        if: ${{ always() }}
+        continue-on-error: true
+        run: |
+          if [[ "$IYI_MEASURE_EXPECT_RESULTS" == true ]]; then
+            python3 scripts/measure-try-platform.py observe
+          else
+            python3 scripts/measure-try-platform.py restore
+          fi
+      - name: Measure internal probe
+        id: measure_internal
+        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' }}
+        continue-on-error: true
+        run: python3 scripts/measure-try-platform.py measure_internal
+      - name: Measure public probe
+        id: measure_public
+        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' }}
+        continue-on-error: true
+        run: python3 scripts/measure-try-platform.py measure_public
+      - name: Prepare private proof measurement
+        id: measure_prepare
+        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' }}
+        continue-on-error: true
+        run: python3 scripts/measure-try-platform.py prepare
+      - name: Mint tag audience measurement token
+        id: measure_tag_auth
+        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' && steps.measure_prepare.outcome == 'success' }}
+        continue-on-error: true
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.measure_prepare.outputs.tag }}
+          id_token_include_email: true
+      - name: Mint service audience measurement token
+        id: measure_service_auth
+        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' && steps.measure_prepare.outcome == 'success' }}
+        continue-on-error: true
+        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.measure_prepare.outputs.service }}
+          id_token_include_email: true
+      - name: Measure Try proof audiences
+        id: measure_proof
+        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' && steps.measure_prepare.outcome == 'success' && steps.measure_tag_auth.outcome == 'success' && steps.measure_service_auth.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IYI_MEASURE_TAG_TOKEN: ${{ steps.measure_tag_auth.outputs.id_token }}
+          IYI_MEASURE_SERVICE_TOKEN: ${{ steps.measure_service_auth.outputs.id_token }}
+        run: python3 scripts/measure-try-platform.py measure
+      - name: Prepare Try platform measurement artifact
+        id: measure_report
+        if: ${{ always() }}
+        continue-on-error: true
+        run: python3 scripts/measure-try-platform.py report
+      - name: Upload Try platform measurements
+        id: measure_upload
+        if: ${{ always() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: iyi-try-platform-measurements
+          path: ${{ runner.temp }}/iyi-try-measure-results.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Restore Try platform probes
+        id: measure_restore
+        if: ${{ always() }}
+        env:
+          IYI_MEASURE_STEP_OUTCOMES: "pin:${{ needs.apply.outputs.measure_pin_outcome }},perturb:${{ needs.apply.outputs.measure_perturb_outcome }},observe:${{ steps.measure_observe.outcome }},internal:${{ steps.measure_internal.outcome }},public:${{ steps.measure_public.outcome }},prepare:${{ steps.measure_prepare.outcome }},tag-auth:${{ steps.measure_tag_auth.outcome }},service-auth:${{ steps.measure_service_auth.outcome }},proof:${{ steps.measure_proof.outcome }},report:${{ steps.measure_report.outcome }},artifact:${{ steps.measure_upload.outcome }}"
+        run: python3 scripts/measure-try-platform.py finish
 
   recover-failed-apply:
     if: ${{ always() && github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.validate.result != 'success' || needs.build.result != 'success' || needs.apply.result != 'success') }}

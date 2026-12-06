@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Measure Cloud Run behavior on the two probes and the private proof service."""
+"""Measure rollout behavior on non-production services.
+
+The epoch in terraform/locals.tf admits one measurement. Retry an incomplete
+run by changing IYI_PROBE_EPOCH in a follow-up PR while the flag is enabled.
+"""
+import copy
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import secrets
+import signal
 import sys
 import time
 import urllib.error
@@ -22,6 +28,7 @@ PUBLIC = "iyi-probe-public"
 PROOF = "iyi-try-proof"
 ALLOWED = frozenset((INTERNAL, PUBLIC, PROOF))
 PROBES = (INTERNAL, PUBLIC)
+OWNER = "iyilang.dev/try-measure-owner"
 REVISION = rollout.REV_TYPE
 LATEST = rollout.LATEST_TYPE
 URL = re.compile(r"https://[a-z0-9][a-z0-9.-]*\.run\.app\Z", re.ASCII)
@@ -53,6 +60,53 @@ def enabled(root=None):
     return value["run"]
 
 
+def target_epoch(root=None):
+    text = ((ROOT if root is None else root) / "terraform/locals.tf").read_text(encoding="utf-8")
+    definitions = re.findall(r"(?m)^\s*iyi-probe-internal\s*=\s*\{([^\n]*)$", text)
+    values = re.findall(r'\bIYI_PROBE_EPOCH\s*=\s*"([A-Za-z0-9._-]+)"', definitions[0]) if len(definitions) == 1 else []
+    if len(values) != 1:
+        raise MeasurementError("internal probe epoch is missing or ambiguous")
+    return values[0]
+
+
+def owner_id():
+    run = os.environ.get("GITHUB_RUN_ID", "0")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+    if not re.fullmatch(r"[0-9]+", run, re.ASCII) or not re.fullmatch(r"[0-9]+", attempt, re.ASCII):
+        raise MeasurementError("invalid run identity")
+    return f"{run}-{attempt}"
+
+
+def annotations(service):
+    value = service.get("annotations") or {}
+    if not isinstance(value, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in value.items()):
+        raise MeasurementError("invalid service annotations")
+    return value
+
+
+def live_epoch(service):
+    template = service.get("template") or {}
+    containers = template.get("containers", []) if isinstance(template, dict) else []
+    if not isinstance(containers, list):
+        raise MeasurementError("invalid probe template")
+    entries = []
+    for container in containers:
+        env = container.get("env", []) if isinstance(container, dict) else None
+        if not isinstance(env, list):
+            raise MeasurementError("invalid probe environment")
+        entries.extend(item for item in env if isinstance(item, dict) and item.get("name") == "IYI_PROBE_EPOCH")
+    if len(entries) > 1 or (entries and not isinstance(entries[0].get("value"), str)):
+        raise MeasurementError("probe epoch is ambiguous")
+    return entries[0]["value"] if entries else None
+
+
+def epoch_needs_measurement(service, target, owner):
+    marker = annotations(service).get(OWNER)
+    if marker and marker != owner:
+        raise MeasurementError("foreign measurement owner")
+    return live_epoch(service) != target
+
+
 def require_allowed(name):
     if name not in ALLOWED:
         raise MeasurementError("service is outside the measurement allowlist")
@@ -70,6 +124,7 @@ class Cloud:
     def settle(self, name):
         require_allowed(name)
         return self.cloud.settle(name)
+
     def revisions(self, name):
         require_allowed(name)
         if hasattr(self.cloud, "revisions"):
@@ -80,8 +135,7 @@ class Cloud:
             query = {"pageSize": "100"}
             if page:
                 query["pageToken"] = page
-            value, _ = self.cloud.json("GET", rollout.RUN_BASE + "/" + name +
-                                       "/revisions?" + urllib.parse.urlencode(query))
+            value, _ = self.cloud.json("GET", rollout.RUN_BASE + "/" + name + "/revisions?" + urllib.parse.urlencode(query))
             entries = value.get("revisions", [])
             if not isinstance(entries, list):
                 raise MeasurementError("invalid revision list")
@@ -98,10 +152,9 @@ class Cloud:
             if not isinstance(page, str):
                 raise MeasurementError("invalid revision page token")
 
-
     def patch(self, name, fields, etag):
         require_allowed(name)
-        if not fields or set(fields) - {"traffic", "customAudiences"}:
+        if not fields or set(fields) - {"traffic", "customAudiences", "annotations"}:
             raise MeasurementError("unsupported service mutation")
         return self.cloud.patch(name, fields, etag)
 
@@ -216,18 +269,30 @@ def plan_measurement(plan, old_revision):
     if len(matches) != 1:
         return False, "internal probe is absent or duplicated in the plan"
     change = matches[0].get("change") or {}
-    before = (change.get("before") or {}).get("traffic")
-    after = (change.get("after") or {}).get("traffic")
+    before_value, after_value = change.get("before") or {}, change.get("after") or {}
+    before, after = before_value.get("traffic"), after_value.get("traffic")
     unknown = (change.get("after_unknown") or {}).get("traffic", False)
     if (change.get("actions") != ["update"] or not isinstance(before, list) or len(before) != 1 or
-            before != after or not plan_known(unknown) or
+            not isinstance(before[0], dict) or before != after or not plan_known(unknown) or
             before[0].get("type") != REVISION or revision(before[0].get("revision")) != old_revision or
-            before[0].get("percent") != 100 or before[0].get("tag")):
-        return False, "plan did not preserve known pinned traffic during a template update"
-    return True, "plan preserves known pinned traffic during a template update"
+            before[0].get("percent") != 100 or before[0].get("tag") or
+            not before_value.get("template") or not after_value.get("template") or
+            before_value["template"] == after_value["template"]):
+        return False, "plan did not preserve known pinned traffic during a template change"
+    return True, "plan preserves known pinned traffic during a template change"
 
 
-def http_status(url, token=None):
+def observed_new_revision(old, before_latest, service):
+    created = revision(service.get("latestCreatedRevision"))
+    ready = revision(service.get("latestReadyRevision"))
+    entries = statuses(service)
+    old_percent = sum(item.get("percent", 0) for item in entries if revision(item.get("revision")) == old)
+    new_percent = sum(item.get("percent", 0) for item in entries if revision(item.get("revision")) == created)
+    passed = created != before_latest and created != old and ready == created and old_percent == 100 and new_percent == 0
+    return passed, f"new ready revision: {created != before_latest and ready == created}; old {old_percent}%, new {new_percent}%"
+
+
+def http_status(url, token=None, path="/health"):
     if not isinstance(url, str) or not URL.fullmatch(url):
         raise MeasurementError("invalid Cloud Run URL")
     headers = {"Cache-Control": "no-cache"}
@@ -235,7 +300,7 @@ def http_status(url, token=None):
         if not token or "\n" in token or "\r" in token:
             raise MeasurementError("missing identity token")
         headers["Authorization"] = "Bearer " + token
-    request = urllib.request.Request(url + "/health", headers=headers)
+    request = urllib.request.Request(url + path, headers=headers)
     opener = urllib.request.build_opener(rollout.NoRedirect())
     try:
         with opener.open(request, timeout=20) as response:
@@ -249,24 +314,22 @@ def http_status(url, token=None):
 
 
 def probe_status(url):
-    if not isinstance(url, str) or not URL.fullmatch(url):
-        raise MeasurementError("invalid probe URL")
-    request = urllib.request.Request(url + "/public/_probe/health", headers={"Cache-Control": "no-cache"})
-    opener = urllib.request.build_opener(rollout.NoRedirect())
-    try:
-        with opener.open(request, timeout=20) as response:
-            return response.status
-    except urllib.error.HTTPError as error:
-        code = error.code
-        error.close()
-        return code
-    except (OSError, TimeoutError, urllib.error.URLError):
-        return None
+    return http_status(url, path="/public/_probe/health")
 
 
 def mask(value):
     if os.environ.get("GITHUB_ACTIONS") == "true":
         print("::add-mask::" + value, flush=True)
+
+
+def output(**values):
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as target:
+            for key, value in values.items():
+                if "\n" in str(value) or "\r" in str(value):
+                    raise MeasurementError("invalid step output")
+                target.write(f"{key}={value}\n")
 
 
 def initial_report():
@@ -278,6 +341,9 @@ class Measurement:
         self.cloud = cloud
         self.state_path = Path(state_path)
         self.report_path = Path(report_path)
+        self.owner = owner_id()
+        self.tag = "m" + hashlib.sha256(self.owner.encode()).hexdigest()[:24]
+        self.probe_audience = "https://try-measure.invalid/" + self.owner
         self.state = None
         self.report = initial_report()
         if self.state_path.exists():
@@ -297,23 +363,45 @@ class Measurement:
         self.write_json(self.state_path, self.state)
 
     def record(self, name, passed, detail):
-        self.report[name] = {"result": "PASS" if passed else "FAIL", "detail": detail}
+        result = passed if isinstance(passed, str) else ("PASS" if passed else "FAIL")
+        self.report[name] = {"result": result, "detail": detail}
         self.write_json(self.report_path, self.report)
 
     def mark_touched(self, name):
         require_allowed(name)
-        if name not in self.state["touched"]:
+        if self.state is not None and name not in self.state.setdefault("touched", []):
             self.state["touched"].append(name)
             self.save_state()
 
+    def claim(self, name):
+        service = self.cloud.settle(name)
+        marker = annotations(service).get(OWNER)
+        if marker and marker != self.owner:
+            raise MeasurementError("foreign measurement owner")
+        if marker == self.owner:
+            return service
+        require_clean(service)
+        fields = dict(annotations(service))
+        fields[OWNER] = self.owner
+        self.mark_touched(name)
+        operation = self.cloud.patch(name, {"annotations": fields}, service.get("etag"))
+        self.cloud.wait_operation(operation)
+        service = self.cloud.settle(name)
+        if annotations(service).get(OWNER) != self.owner:
+            raise MeasurementError("ownership marker did not converge")
+        return service
+
     def update(self, name, fields):
         service = self.cloud.settle(name)
-        if not isinstance(service, dict) or not service.get("etag"):
-            raise MeasurementError("service etag unavailable")
+        if not isinstance(service, dict) or not service.get("etag") or annotations(service).get(OWNER) != self.owner:
+            raise MeasurementError("measurement ownership is absent")
+        self.check_owned_state(name, service)
         self.mark_touched(name)
         operation = self.cloud.patch(name, fields, service["etag"])
         self.cloud.wait_operation(operation)
         result = self.cloud.settle(name)
+        if annotations(result).get(OWNER) != self.owner:
+            raise MeasurementError("measurement ownership changed")
         if "traffic" in fields and not same_traffic(targets(result), fields["traffic"]):
             raise MeasurementError("traffic write did not converge")
         if "customAudiences" in fields and audiences(result) != fields["customAudiences"]:
@@ -324,16 +412,22 @@ class Measurement:
         if self.state_path.exists():
             raise MeasurementError("measurement state already exists")
         services = {name: self.cloud.settle(name) for name in (INTERNAL, PUBLIC, PROOF)}
+        for service in services.values():
+            marker = annotations(service).get(OWNER)
+            if marker and marker != self.owner:
+                raise MeasurementError("foreign measurement owner")
         revisions = {name: require_clean(service) for name, service in services.items()}
+        before_latest = revision(services[INTERNAL].get("latestCreatedRevision"))
         proof_url = services[PROOF].get("uri")
         if not isinstance(proof_url, str) or not URL.fullmatch(proof_url):
             raise MeasurementError("invalid proof URL")
-        tag = "m" + secrets.token_hex(12)
-        self.state = {"touched": [], "revisions": revisions, "proof_traffic": targets(services[PROOF]),
-                      "proof_url": proof_url, "tag": tag, "probe_audience": proof_url + "/measure"}
+        self.state = {"touched": [], "revisions": revisions, "before_latest": before_latest,
+                      "proof_url": proof_url, "tag": self.tag, "probe_audience": self.probe_audience}
         self.save_state()
         self.write_json(self.report_path, self.report)
+        output(run="true", old=revisions[INTERNAL], before_latest=before_latest)
         for name in PROBES:
+            self.claim(name)
             self.update(name, {"traffic": [pinned(revisions[name])]})
 
     def perturb(self, plan_path):
@@ -344,12 +438,14 @@ class Measurement:
         self.save_state()
         if not ok:
             self.record("M1", False, detail)
-            raise MeasurementError("internal probe plan is unsuitable")
-        tagged = self.update(INTERNAL, {"traffic": [pinned(old, 100, self.state["tag"])]})
+            output(plan_ok="false", tagged="false")
+            return
+        tagged = self.update(INTERNAL, {"traffic": [pinned(old, 100, self.tag)]})
         self.tagged_url(tagged, old, 100)
+        output(plan_ok="true", tagged="true")
 
     def tagged_url(self, service, expected_revision, expected_percent):
-        matches = [entry for entry in statuses(service) if entry.get("tag") == self.state["tag"]]
+        matches = [entry for entry in statuses(service) if entry.get("tag") == self.tag]
         if (len(matches) != 1 or revision(matches[0].get("revision")) != expected_revision or
                 matches[0].get("percent", 0) != expected_percent):
             raise MeasurementError("tag did not resolve to the expected revision and percentage")
@@ -359,56 +455,72 @@ class Measurement:
         mask(uri)
         return uri
 
-    def prepare(self):
-        old = self.state["revisions"][INTERNAL]
-        service = self.cloud.settle(INTERNAL)
-        created = revision(service.get("latestCreatedRevision"))
-        traffic = statuses(service)
-        old_percent = sum(entry.get("percent", 0) for entry in traffic if revision(entry.get("revision")) == old)
-        new_percent = sum(entry.get("percent", 0) for entry in traffic if revision(entry.get("revision")) == created)
-        ok = bool(self.state.get("plan_ok")) and created != old and old_percent == 100 and new_percent == 0
-        self.record("M1", ok, f"plan preserved pinned traffic; old revision {old_percent}%, new revision {new_percent}%" if created != old else "no new revision was created")
-        tag_removed = all(entry.get("tag") != self.state["tag"] for entry in traffic) and all(
-            entry.get("tag") != self.state["tag"] for entry in targets(service))
-        self.record("M2", tag_removed, "post-plan tag removed by apply" if tag_removed else "post-plan tag survived apply")
+    def observe(self, old, before_latest, plan_ok, tagged):
+        try:
+            if plan_ok == "false":
+                self.record("M1", False, "the saved plan did not preserve known pinned traffic during a template change")
+            elif plan_ok == "true":
+                service = self.cloud.settle(INTERNAL)
+                passed, detail = observed_new_revision(revision(old), revision(before_latest), service)
+                self.record("M1", passed, detail)
+            if tagged == "true":
+                service = self.cloud.settle(INTERNAL)
+                removed = all(item.get("tag") != self.tag for item in targets(service) + statuses(service))
+                self.record("M2", removed, "post-plan tag removed by apply" if removed else "post-plan tag survived apply")
+        finally:
+            errors = self.restore()
+            if errors:
+                raise MeasurementError("initial restore failed: " + "; ".join(errors))
 
+    def measure_internal(self):
+        service = self.claim(INTERNAL)
+        require_clean(service)
         stale_etag = service.get("etag")
         before = revision(service.get("latestCreatedRevision"))
-        service = self.update(INTERNAL, {"customAudiences": [self.state["probe_audience"]]})
+        service = self.update(INTERNAL, {"customAudiences": [self.probe_audience]})
         after = revision(service.get("latestCreatedRevision"))
         self.record("M4", before == after, "latestCreatedRevision unchanged" if before == after else "latestCreatedRevision changed")
-        rejected, detail = self.cloud.stale_write(INTERNAL, {"customAudiences": []}, stale_etag)
-        self.record("M3", rejected, detail)
+        if service.get("etag") == stale_etag:
+            self.record("M3", "INCONCLUSIVE", "etag did not rotate after the audience change")
+        else:
+            rejected, detail = self.cloud.stale_write(INTERNAL, {"customAudiences": []}, stale_etag)
+            self.record("M3", rejected, detail)
         self.update(INTERNAL, {"customAudiences": []})
 
-        old_public = self.state["revisions"][PUBLIC]
-        other = next((item for item in self.cloud.revisions(PUBLIC) if item != old_public), None)
+    def measure_public(self):
+        public = self.claim(PUBLIC)
+        old = require_clean(public)
+        other = next((item for item in self.cloud.revisions(PUBLIC) if item != old), None)
         if other is None:
             self.record("M6", False, "no other ready public probe revision exists")
-        else:
-            public = self.update(PUBLIC, {"traffic": [pinned(old_public), pinned(other, 0, self.state["tag"])]})
-            public_tag = self.tagged_url(public, other, 0)
-            first = probe_status(public_tag)
-            self.update(PUBLIC, {"traffic": [pinned(old_public)]})
+            return
+        public = self.update(PUBLIC, {"traffic": [pinned(old), pinned(other, 0, self.tag)]})
+        public_tag = self.tagged_url(public, other, 0)
+        first = probe_status(public_tag)
+        self.update(PUBLIC, {"traffic": [pinned(old)]})
+        removed = probe_status(public_tag)
+        for _ in range(5):
+            if removed == 404:
+                break
+            time.sleep(1)
             removed = probe_status(public_tag)
-            for _ in range(5):
-                if removed == 404:
-                    break
-                time.sleep(1)
-                removed = probe_status(public_tag)
-            self.record("M6", first == 200 and removed == 404, f"zero-percent revision health HTTP {first}; after tag removal HTTP {removed}")
+        self.record("M6", first == 200 and removed == 404, f"zero-percent revision health HTTP {first}; after tag removal HTTP {removed}")
 
-        proof = self.cloud.settle(PROOF)
-        require_clean(proof)
-        proof_rev = self.state["revisions"][PROOF]
-        if serving_revision(proof) != proof_rev:
-            raise MeasurementError("proof revision changed during measurement")
-        proof = self.update(PROOF, {"traffic": [pinned(proof_rev, 100, self.state["tag"])]})
+    def prepare(self):
+        proof = self.claim(PROOF)
+        proof_rev = require_clean(proof)
+        proof_url = proof.get("uri")
+        if not isinstance(proof_url, str) or not URL.fullmatch(proof_url):
+            raise MeasurementError("invalid proof URL")
+        traffic = copy.deepcopy(targets(proof))
+        traffic[0]["tag"] = self.tag
+        proof = self.update(PROOF, {"traffic": traffic})
         tag_url = self.tagged_url(proof, proof_rev, 100)
+        self.state = self.state or {"touched": []}
         self.state["proof_tag_url"] = tag_url
         self.save_state()
-        mask(self.state["proof_url"])
-        return self.state["proof_url"], tag_url
+        mask(proof_url)
+        return proof_url, tag_url
 
     def measure(self, service_token, tag_token):
         if not service_token or not tag_token:
@@ -420,54 +532,118 @@ class Measurement:
         passed = before[0] in (401, 403) and before[1:] == [200, 403] and after == [200, 200, 403]
         self.record("M5", passed, f"tag/service/anonymous HTTP before: {before}; after custom audience: {after}")
 
-    def restore(self):
-        if not self.state:
-            return []
-        errors = []
-        for name in reversed(self.state.get("touched", [])):
-            try:
-                require_allowed(name)
-                service = self.cloud.settle(name)
-                own_tag = self.state["tag"]
-                if any(entry.get("tag") not in (None, "", own_tag) for entry in targets(service) + statuses(service)):
-                    raise MeasurementError("foreign tag appeared")
-                allowed_audiences = ([], [self.state["probe_audience"]], [self.state.get("proof_tag_url")])
-                if audiences(service) not in allowed_audiences:
-                    raise MeasurementError("foreign audience appeared")
-                desired = self.state["proof_traffic"] if name == PROOF else [latest()]
-                fields = {}
-                if not same_traffic(targets(service), desired):
-                    fields["traffic"] = desired
-                if audiences(service):
-                    fields["customAudiences"] = []
-                if fields:
-                    service = self.update(name, fields)
-                if not same_traffic(targets(service), desired) or audiences(service):
-                    raise MeasurementError("restore did not converge")
-                if any(entry.get("tag") for entry in statuses(service)):
-                    raise MeasurementError("restore left a tag")
-                if name in PROBES and serving_revision(service) != revision(service.get("latestReadyRevision")):
-                    raise MeasurementError("LATEST is not serving the latest ready revision")
-            except Exception as error:
-                errors.append(f"{name}: {type(error).__name__}")
-        return errors
+    def owned_audience(self, name, service):
+        actual = audiences(service)
+        if not actual:
+            return False
+        if name == INTERNAL:
+            return actual == [self.probe_audience]
+        if name != PROOF:
+            return False
+        tagged_uri = next((item.get("uri") for item in statuses(service) if item.get("tag") == self.tag), None)
+        base = service.get("uri")
+        derived = "https://" + self.tag + "---" + base.removeprefix("https://") if isinstance(base, str) and URL.fullmatch(base) else None
+        return len(actual) == 1 and actual[0] in (tagged_uri, derived)
 
-    def finish(self):
+    def check_owned_state(self, name, service):
+        if any(item.get("tag") not in (None, "", self.tag) for item in targets(service) + statuses(service)):
+            raise MeasurementError("foreign tag")
+        if audiences(service) and not self.owned_audience(name, service):
+            raise MeasurementError("foreign audience")
+
+    def restore_one(self, name):
+        for attempt in range(3):
+            service = self.cloud.settle(name)
+            marker = annotations(service).get(OWNER)
+            if marker and marker != self.owner:
+                raise MeasurementError("foreign measurement owner")
+            self.check_owned_state(name, service)
+            tagged = any(item.get("tag") == self.tag for item in targets(service) + statuses(service))
+            if marker != self.owner and not tagged and not self.owned_audience(name, service):
+                return
+            current = targets(service)
+            if name in PROBES:
+                desired = [latest()]
+            else:
+                desired = []
+                for entry in current:
+                    item = copy.deepcopy(entry)
+                    if item.get("tag") == self.tag:
+                        item.pop("tag", None)
+                        if item.get("percent", 0) == 0:
+                            continue
+                    desired.append(item)
+            fields = {}
+            if not same_traffic(current, desired):
+                fields["traffic"] = desired
+            if audiences(service):
+                fields["customAudiences"] = []
+            if marker == self.owner:
+                remaining = dict(annotations(service))
+                remaining.pop(OWNER)
+                fields["annotations"] = remaining
+            if not fields:
+                return
+            try:
+                operation = self.cloud.patch(name, fields, service.get("etag"))
+                self.cloud.wait_operation(operation)
+            except rollout.CloudError as error:
+                if error.status in (409, 412) and attempt < 2:
+                    continue
+                raise
+            after = self.cloud.settle(name)
+            if annotations(after).get(OWNER) or audiences(after) or any(item.get("tag") for item in targets(after) + statuses(after)):
+                raise MeasurementError("restore did not converge")
+            if name in PROBES and (not same_traffic(targets(after), [latest()]) or
+                                   serving_revision(after) != revision(after.get("latestReadyRevision"))):
+                raise MeasurementError("LATEST is not serving the latest ready revision")
+            return
+        raise MeasurementError("restore conflicted")
+
+    def restore(self, timeout=45):
+        errors = []
+        deadline = time.monotonic() + timeout
+
+        def expire(signum, frame):
+            raise TimeoutError("cleanup deadline")
+
+        previous = signal.signal(signal.SIGALRM, expire)
+        signal.setitimer(signal.ITIMER_REAL, timeout)
+        try:
+            for name in (PROOF, PUBLIC, INTERNAL):
+                if time.monotonic() >= deadline:
+                    errors.append(f"{name}: cleanup deadline")
+                    continue
+                try:
+                    self.restore_one(name)
+                except Exception as error:
+                    detail = str(error) if isinstance(error, MeasurementError) else type(error).__name__
+                    errors.append(f"{name}: {detail}")
+            return errors
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def finish(self, expect_results=True):
         errors = self.restore()
-        detail = "; ".join(errors) if errors else (
-            "probes restored to LATEST; proof tags and audiences removed"
-            if self.state and self.state.get("touched") else "no measurement writes were started")
-        self.report["restore"] = {"result": "FAIL" if errors else "PASS", "detail": detail}
+        failures = [name for name in ("M1", "M2", "M3", "M4", "M5", "M6")
+                    if self.report[name]["result"] != "PASS"] if expect_results else []
+        for item in os.environ.get("IYI_MEASURE_STEP_OUTCOMES", "").split(","):
+            name, _, outcome = item.partition(":")
+            if outcome == "failure":
+                failures.append(name)
+        self.report["restore"] = {"result": "FAIL" if errors else "PASS",
+                                  "detail": "; ".join(errors) if errors else "no residual owned tags, audiences, or markers"}
         self.write_json(self.report_path, self.report)
         summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary:
-            with open(summary, "a", encoding="utf-8") as output:
-                output.write("## Try platform measurements\n\n| Measurement | Result | Observation |\n|---|---|---|\n")
+            with open(summary, "a", encoding="utf-8") as target:
+                target.write("## Try platform measurements\n\n| Measurement | Result | Observation |\n|---|---|---|\n")
                 for name in ("M1", "M2", "M3", "M4", "M5", "M6", "restore"):
                     result = self.report[name]
-                    output.write(f"| {name} | {result['result']} | {result['detail']} |\n")
-        if errors:
-            raise MeasurementError("one or more services could not be restored")
+                    target.write(f"| {name} | {result['result']} | {result['detail']} |\n")
+        if errors or failures:
+            raise MeasurementError(f"measurement verdict: failed {', '.join(failures) or 'none'}; residual {', '.join(errors) or 'none'}")
 
     def run(self, phase, *args):
         succeeded = False
@@ -479,40 +655,72 @@ class Measurement:
             if not succeeded or phase == "measure":
                 errors = self.restore()
                 if errors:
-                    raise MeasurementError("one or more services could not be restored")
+                    raise MeasurementError("cleanup failed: " + "; ".join(errors))
+
+
+def interrupted(signum, frame):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    raise InterruptedError(f"signal {signum}")
 
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("gate", "pin", "perturb", "prepare", "measure", "finish"):
+    phases = ("pin", "perturb", "observe", "measure_internal", "measure_public", "prepare", "measure", "restore", "finish", "report")
+    if len(sys.argv) != 2 or sys.argv[1] not in phases:
         raise MeasurementError("expected one measurement phase")
     phase = sys.argv[1]
-    if phase == "gate":
-        active = enabled()
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            output.write(f"run={'true' if active else 'false'}\n")
-        return
-    # Cleanup must remain possible if the gate becomes unreadable after a write.
-    if phase != "finish" and not enabled():
+    if phase not in ("restore", "finish", "report") and not enabled():
         raise MeasurementError("measurement gate is disabled")
     temp = Path(os.environ["RUNNER_TEMP"])
     driver = Measurement(Cloud(), temp / "iyi-try-measure-state.json", temp / "iyi-try-measure-results.json")
-    if phase == "perturb":
-        driver.run(phase, temp / "iyi-plan.json")
-    elif phase == "prepare":
-        service_url, tag_url = driver.run(phase)
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            output.write(f"service={service_url}\ntag={tag_url}\n")
-    elif phase == "measure":
-        driver.run(phase, os.environ.get("IYI_MEASURE_SERVICE_TOKEN"), os.environ.get("IYI_MEASURE_TAG_TOKEN"))
-    elif phase == "finish":
-        driver.finish()
-    else:
-        driver.run(phase)
+    previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        if phase == "pin":
+            internal = driver.cloud.settle(INTERNAL)
+            target = target_epoch()
+            needs_measurement = live_epoch(internal) != target
+            output(run="true" if needs_measurement else "false")
+            epoch_needs_measurement(internal, target, driver.owner)
+            for name in (PUBLIC, PROOF):
+                marker = annotations(driver.cloud.settle(name)).get(OWNER)
+                if marker and marker != driver.owner:
+                    raise MeasurementError(f"{name}: foreign measurement owner")
+            if not needs_measurement:
+                return
+            driver.run("pin")
+        elif phase == "perturb":
+            driver.run(phase, temp / "iyi-plan.json")
+        elif phase == "observe":
+            driver.run(phase, os.environ.get("IYI_MEASURE_OLD", ""), os.environ.get("IYI_MEASURE_LATEST", ""),
+                       os.environ.get("IYI_MEASURE_PLAN_OK", ""), os.environ.get("IYI_MEASURE_TAGGED", ""))
+        elif phase == "prepare":
+            service_url, tag_url = driver.run(phase)
+            output(service=service_url, tag=tag_url)
+        elif phase == "measure":
+            driver.run(phase, os.environ.get("IYI_MEASURE_SERVICE_TOKEN"), os.environ.get("IYI_MEASURE_TAG_TOKEN"))
+        elif phase == "restore":
+            errors = driver.restore()
+            if errors:
+                raise MeasurementError("cleanup failed: " + "; ".join(errors))
+        elif phase == "finish":
+            driver.finish(os.environ.get("IYI_MEASURE_EXPECT_RESULTS") == "true")
+        elif phase == "report":
+            driver.write_json(driver.report_path, driver.report)
+        else:
+            driver.run(phase)
+    except BaseException:
+        errors = driver.restore()
+        if errors:
+            print("cleanup residual: " + "; ".join(errors), file=sys.stderr)
+        raise
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as error:
-        print(f"measurement failed: {type(error).__name__}", file=sys.stderr)
+        print(f"measurement failed: {error}", file=sys.stderr)
         sys.exit(1)

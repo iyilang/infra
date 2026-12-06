@@ -110,7 +110,89 @@ def recovery_image_changed(resource, allow_unresolved_tag=False):
     return allow_unresolved_tag and re.fullmatch(tag, after) is not None
 
 
-def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False):
+def check_docs_service(resource, after, change, public):
+    """Reject changes that expose the baked store or weaken its runtime boundary."""
+    errors = []
+    unknown = change.get("after_unknown", {})
+    address = 'google_cloud_run_v2_service.services["iyi-docs"]'
+    if (resource.get("address") != address or after.get("name") != "iyi-docs" or
+            after.get("project") != "iyi-lang" or after.get("location") != "us-central1" or
+            after.get("ingress") != "INGRESS_TRAFFIC_ALL"):
+        errors.append("unexpected docs service identity")
+    if (not isinstance(unknown, dict) or
+            any(unknown.get(field, False) is not False for field in
+                ("name", "project", "location", "ingress", "invoker_iam_disabled")) or
+            after.get("invoker_iam_disabled") is not public):
+        errors.append("docs invoker setting must match the committed public gate")
+    try:
+        scaling = after["scaling"]
+        template = after["template"]
+        if (not isinstance(scaling, list) or len(scaling) != 1 or
+                scaling[0].get("min_instance_count") != 0 or scaling[0].get("max_instance_count") != 2):
+            errors.append("docs must scale from zero to two instances")
+        if not isinstance(template, list) or len(template) != 1:
+            raise ValueError("invalid template")
+        template = template[0]
+        if template.get("service_account") != "iyi-docs@iyi-lang.iam.gserviceaccount.com":
+            errors.append("docs must use the iyi-docs runtime account")
+        if template.get("volumes") not in (None, []):
+            errors.append("docs must not mount volumes")
+        if template.get("max_instance_request_concurrency") != 20:
+            errors.append("docs concurrency must be 20")
+        containers = template["containers"]
+        if not isinstance(containers, list) or len(containers) != 1:
+            raise ValueError("invalid containers")
+        container = containers[0]
+        if container.get("volume_mounts") not in (None, []):
+            errors.append("docs must not mount volumes")
+        if container["resources"][0]["limits"].get("memory") != "512Mi":
+            errors.append("docs memory must be 512Mi")
+        env = container.get("env", [])
+        for key, value in (("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/app/docs-store")):
+            matches = [item for item in env if item.get("name") == key]
+            if len(matches) != 1 or matches[0].get("value") != value or matches[0].get("value_source") not in (None, []):
+                errors.append("docs environment must select production and the private store")
+        unknown_template = unknown.get("template", [])
+        if unknown_template:
+            if not isinstance(unknown_template, list) or len(unknown_template) != 1:
+                raise ValueError("unknown template")
+            unknown_template = unknown_template[0]
+            if (unknown_template.get("service_account", False) is not False or
+                    unknown_template.get("max_instance_request_concurrency", False) is not False or
+                    unknown_template.get("volumes") not in (None, False, [])):
+                raise ValueError("unknown template safety field")
+            unknown_containers = unknown_template.get("containers", [])
+            if unknown_containers:
+                if not isinstance(unknown_containers, list) or len(unknown_containers) != 1:
+                    raise ValueError("unknown containers")
+                unknown_container = unknown_containers[0]
+                if unknown_container.get("volume_mounts") not in (None, False, []):
+                    raise ValueError("unknown volume mounts")
+                unknown_resources = unknown_container.get("resources", [])
+                if unknown_resources:
+                    if not isinstance(unknown_resources, list) or len(unknown_resources) != 1:
+                        raise ValueError("unknown resources")
+                    unknown_limits = unknown_resources[0].get("limits", {})
+                    if not isinstance(unknown_limits, dict) or unknown_limits.get("memory", False) is not False:
+                        raise ValueError("unknown memory limit")
+                unknown_env = unknown_container.get("env", [])
+                if unknown_env:
+                    if not isinstance(unknown_env, list) or any(
+                            entry.get("name", False) is not False or entry.get("value", False) is not False
+                            for entry in unknown_env):
+                        raise ValueError("unknown environment")
+        unknown_scaling = unknown.get("scaling", [])
+        if unknown_scaling:
+            if not isinstance(unknown_scaling, list) or len(unknown_scaling) != 1 or any(
+                    unknown_scaling[0].get(field, False) is not False
+                    for field in ("min_instance_count", "max_instance_count")):
+                raise ValueError("unknown scaling")
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+        errors.append("invalid or unknown docs service template")
+    return errors
+
+
+def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False, docs_public=None):
     if database_provision is None:
         with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(encoding="utf-8") as source:
             rollout = json.load(source)
@@ -120,6 +202,17 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         database_provision = rollout["database_provision"]
         if rollout["database_ready"] and not database_provision:
             return ["newsletter ready without provisioning"]
+    if docs_public is None:
+        try:
+            with (Path(__file__).resolve().parent.parent / "deploy/docs.json").open(encoding="utf-8") as source:
+                rollout = json.load(source)
+            if not isinstance(rollout, dict) or set(rollout) != {"public"} or type(rollout["public"]) is not bool:
+                return ["invalid docs rollout flags"]
+            docs_public = rollout["public"]
+        except (OSError, ValueError):
+            return ["invalid docs rollout flags"]
+    if type(docs_public) is not bool:
+        return ["invalid docs rollout flags"]
     if not isinstance(plan, dict):
         return ["invalid plan"]
     try:
@@ -127,6 +220,11 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
     except ValueError:
         return ["invalid prior state"]
     errors = []
+    if docs_public:
+        variables = plan.get("variables")
+        readiness = variables.get("docs_accounts_ready") if isinstance(variables, dict) else None
+        if not isinstance(readiness, dict) or readiness.get("value") is not True:
+            errors.append("public docs require bootstrapped accounts")
     if plan.get("errored") is True or plan.get("complete") is False:
         errors.append("plan is incomplete or errored")
     changes = plan.get("resource_changes")
@@ -180,6 +278,9 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                         after.get("invoker_iam_disabled") is not False or
                         not isinstance(unknown, dict) or unknown.get("invoker_iam_disabled", False) is not False):
                     errors.append("Try and Guides must require invoker IAM")
+            if kind == "google_cloud_run_v2_service" and (
+                    address == 'google_cloud_run_v2_service.services["iyi-docs"]' or after.get("name") == "iyi-docs"):
+                errors.extend(check_docs_service(resource, after, change, docs_public))
             if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-try-runner":
                 scaling = after.get("scaling")
                 template = after.get("template")
@@ -200,7 +301,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             allowed_invoker = (
                 (name == "iyi-try-runner" and
                  after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
-                (name in ("iyi-try", "iyi-guides") and
+                (name in ("iyi-try", "iyi-guides", "iyi-docs") and
                  after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
             )
             unknown = change.get("after_unknown", {})
@@ -208,6 +309,14 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                     not isinstance(unknown, dict) or unknown.get("location", False) is not False or
                     after.get("role") != "roles/run.invoker" or not allowed_invoker):
                 errors.append("unexpected Cloud Run invoker grant")
+            docs_grant_address = 'google_cloud_run_v2_service_iam_member.docs_proof_invoker["iyi-docs"]'
+            if resource.get("address") == docs_grant_address or name == "iyi-docs":
+                if (resource.get("address") != docs_grant_address or name != "iyi-docs" or
+                        not isinstance(unknown, dict) or any(
+                            unknown.get(field, False) is not False
+                            for field in ("name", "project", "location", "role", "member")
+                        )):
+                    errors.append("unexpected docs proof invoker grant")
         if kind == "google_cloud_run_v2_service" and after.get("name") == "iyi-newsletter":
             try:
                 for container in after["template"][0]["containers"]:
@@ -223,8 +332,18 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             except (KeyError, IndexError, TypeError):
                 errors.append("invalid newsletter service template")
         if kind == "google_firebase_hosting_site":
-            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter", "iyi-try", "iyi-guides"}:
+            if after.get("site_id") not in {"iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter", "iyi-try", "iyi-guides", "iyi-docs"}:
                 errors.append("unexpected Hosting site")
+            docs_site_address = 'google_firebase_hosting_site.sites["iyi-docs"]'
+            if resource.get("address") == docs_site_address or after.get("site_id") == "iyi-docs":
+                unknown = change.get("after_unknown", {})
+                if (resource.get("address") != docs_site_address or after.get("site_id") != "iyi-docs" or
+                        after.get("project") != "iyi-lang" or after.get("deletion_policy") != "PREVENT" or
+                        not isinstance(unknown, dict) or any(
+                            unknown.get(field, False) is not False
+                            for field in ("site_id", "project", "deletion_policy")
+                        )):
+                    errors.append("unexpected docs Hosting site")
         if kind == "google_firebase_hosting_custom_domain":
             site = after.get("site_id")
             unknown = change.get("after_unknown", {})

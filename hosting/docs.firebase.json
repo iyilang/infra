@@ -1,0 +1,13 @@
+{
+  "hosting": {
+    "site": "iyi-docs",
+    "public": "empty",
+    "headers": [
+      {"source": "/", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]},
+      {"source": "**", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]}
+    ],
+    "rewrites": [
+      {"source": "**", "run": {"serviceId": "iyi-docs", "region": "us-central1"}}
+    ]
+  }
+}

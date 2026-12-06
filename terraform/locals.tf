@@ -1,5 +1,6 @@
 locals {
-  sites = toset(concat(["iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"], var.try_accounts_ready ? ["iyi-try", "iyi-guides"] : []))
+  docs_public = jsondecode(file("${path.module}/../deploy/docs.json")).public
+  sites       = toset(concat(["iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"], var.try_accounts_ready ? ["iyi-try", "iyi-guides"] : [], var.docs_accounts_ready ? ["iyi-docs"] : []))
 
   # Only explicitly supplied, nonempty images are deployed.
   service_definitions = {
@@ -7,6 +8,7 @@ locals {
     iyi-sum        = { site = "iyi-sum", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-sum-reader", args = ["sum"], env = {} }
     iyi-packs      = { site = "iyi-packs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-packs", args = [], env = { PACKS_URL = lookup(var.public_base_urls, "iyi-packs", google_firebase_hosting_site.sites["iyi-packs"].default_url), IYI_WEB_ENV = "production" } }
     iyi-newsletter = { site = "iyi-newsletter", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-newsletter", args = [], env = { BASE_URL = lookup(var.public_base_urls, "iyi-newsletter", google_firebase_hosting_site.sites["iyi-newsletter"].default_url), IYI_WEB_ENV = "production" } }
+    iyi-docs       = { site = "iyi-docs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-docs", args = [], env = { IYI_WEB_ENV = "production", DOCS_DIR = "/app/docs-store" } }
     iyi-try = { site = "iyi-try", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-try", args = [], env = {
       RUNNER_URL           = var.try_accounts_ready ? google_cloud_run_v2_service.try_runner["iyi-try-runner"].uri : ""
       RUNNER_AUTH          = "metadata"
@@ -28,7 +30,7 @@ locals {
 
   enabled_services = {
     for name, service in local.service_definitions : name => service
-    if try(length(trimspace(var.service_images[name])) > 0, false) && (var.try_accounts_ready || !contains(["iyi-try", "iyi-guides"], name))
+    if try(length(trimspace(var.service_images[name])) > 0, false) && (var.try_accounts_ready || !contains(["iyi-try", "iyi-guides"], name)) && (var.docs_accounts_ready || name != "iyi-docs")
   }
 
   job_definitions = {

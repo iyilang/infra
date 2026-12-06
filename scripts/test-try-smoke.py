@@ -22,29 +22,35 @@ with tempfile.TemporaryDirectory() as directory:
     (tmp / "manifest").write_text(manifest)
     (tmp / "hostile").write_text(hostile)
     (bin_dir / "gcloud").write_text('''#!/bin/bash
+if [[ "${TEST_FORBID_GCLOUD:-}" == true ]]; then echo 'unexpected gcloud call' >&2; exit 1; fi
 if [[ "$*" == *iyi-try-runner* ]]; then echo https://runner-test.run.app; else echo https://front-test.run.app; fi
 ''')
     (bin_dir / "curl").write_text('''#!/usr/bin/env python3
 import json, os, pathlib, re, sys
 args = sys.argv[1:]
-if '--config' in args:
+if os.environ.get('TEST_FORBID_AUTH') == 'true':
+    assert args[0] == '--disable', 'direct requests must disable curl config'
+    assert '--config' not in args and not any('authorization:' in arg.lower() for arg in args)
+elif '--config' in args:
     assert 'local-fake-token' in sys.stdin.read()
 url = next((x for x in args if x.startswith('https://')), '')
 def arg(name): return args[args.index(name) + 1] if name in args else None
 status = '200'
-headers = 'HTTP/2 200\\r\\nX-Robots-Tag: noindex, nofollow\\r\\n\\r\\n'
-if 'runner-test.run.app' in url: status, body = '403', ''
+headers = ('HTTP/2 200\\r\\n' +
+           ('' if os.environ.get('NO_NOINDEX') == 'true' else 'X-Robots-Tag: noindex, nofollow\\r\\n') + '\\r\\n')
+if 'runner-test.run.app' in url or 'runner-candidate.run.app' in url: status, body = '403', ''
 elif url.endswith('/hostile.iyi'): body = 'puts 1\\n'
 elif url.endswith('/expect-confined.txt'): body = pathlib.Path(os.environ['TEST_MANIFEST']).read_text()
-elif url.startswith('https://iyi-guides--preview.web.app/'):
+elif url.startswith(('https://iyi-guides--preview.web.app/', 'https://guides-candidate.run.app/')):
     if url.endswith('/health'): body = 'ok'
     elif url.endswith('/installing.md') or (url.endswith('/installing') and 'Accept: text/markdown' in args):
         body = '# Installing\\n'
     elif url.endswith('/installing'):
         body = ('<!doctype html><link href="/assets/site.0123456789ab.css">'
                 if os.environ.get('GUIDES_NO_ASSET') != 'true' else '<!doctype html>')
-        headers = ('HTTP/2 200\\r\\nX-Robots-Tag: noindex, nofollow\\r\\nCache-Control: ' +
-                   os.environ.get('GUIDES_HTML_CACHE', 'public, max-age=300, s-maxage=600') + '\\r\\n\\r\\n')
+        headers = ('HTTP/2 200\\r\\n' +
+                   ('' if os.environ.get('NO_NOINDEX') == 'true' else 'X-Robots-Tag: noindex, nofollow\\r\\n') +
+                   'Cache-Control: ' + os.environ.get('GUIDES_HTML_CACHE', 'public, max-age=300, s-maxage=600') + '\\r\\n\\r\\n')
         if os.environ.get('GUIDES_HTML_DUPLICATE') == 'true':
             headers = headers.replace('\\r\\n\\r\\n', '\\r\\nCache-Control: no-store\\r\\n\\r\\n')
     elif url.endswith('/assets/site.0123456789ab.css'):
@@ -54,7 +60,8 @@ elif url.startswith('https://iyi-guides--preview.web.app/'):
     elif url.endswith('/guides.json'): body = json.dumps({'parts': [{'chapters': [{'slug': 'installing'}]}]})
     elif url.endswith('/api/v1/versions'): body = json.dumps({'versions': [{'version': '0.22.0'}]})
     elif url.endswith('/search?q=install'):
-        assert '--config' in args and 'Accept: application/json;q=0' in args
+        assert 'Accept: application/json;q=0' in args
+        if url.startswith('https://iyi-guides--preview.web.app/'): assert '--config' in args
         status = os.environ.get('GUIDES_SEARCH_STATUS', '200')
         content_type = os.environ.get('GUIDES_SEARCH_TYPE', 'text/html; charset=utf-8')
         headers = f'HTTP/2 {status}\\r\\nContent-Type: {content_type}\\r\\n\\r\\n'
@@ -75,7 +82,7 @@ elif url.endswith('/api/v1/run'):
     body = json.dumps({'phase': 'run', 'exit_code': 0, 'timed_out': False, 'stdout_truncated': False, 'stdout': out})
 elif url.endswith('/api/v1/limits'):
     forged = any('Fastly-Client-IP:' in x for x in args)
-    direct = 'front-test.run.app' in url
+    direct = 'front-test.run.app' in url or 'try-candidate.run.app' in url
     spoofed = ((forged and not direct and os.environ.get('SPOOF') == 'true') or
                (direct and os.environ.get('DIRECT_SPOOF') == 'true') or
                (not forged and not direct and os.environ.get('NORMAL_SPOOF') == 'true'))
@@ -219,4 +226,80 @@ p.write_text(str(int(p.read_text()) + int(sys.argv[1])))
     result, seen = guides_probe()
     assert result.returncode == 0 and seen.get(search) == 1 and "Guides search q=0: HTTP 200 text/html" in result.stdout, (
         "an authenticated q=0 search must return HTML exactly once", result.stdout, result.stderr, seen)
+    assert seen.get("GET https://iyi-guides--preview.web.app/api/v1/versions") == 1, (
+        "private preview must continue to check the same-origin API", seen)
+
+    direct_env = env | {
+        "TF_VAR_service_images": json.dumps({"iyi-try": "front", "iyi-guides": "guides", "iyi-packs": "packs"}),
+        "TF_VAR_try_daily_runner_seconds": "36000",
+        "IYI_TRY_PROOF_MODE": "direct", "IYI_TRY_SMOKE_SECTIONS": "try",
+        "IYI_TRY_PROOF_TOKEN": "", "IYI_GUIDES_PROOF_TOKEN": "",
+        "IYI_TRY_PROOF_URL": "https://try-candidate.run.app",
+        "IYI_TRY_DIRECT_URL": "https://try-candidate.run.app",
+        "IYI_TRY_RUNNER_REFUSE_URLS": "https://runner-test.run.app\nhttps://runner-candidate.run.app",
+        "IYI_GUIDES_PROOF_URL": "https://guides-candidate.run.app",
+        "IYI_GUIDES_API_URL": "https://try-live.run.app",
+        "TEST_FORBID_AUTH": "true", "TEST_FORBID_GCLOUD": "true", "NO_NOINDEX": "true",
+        "IYI_TRY_PROOF_DEADLINE": "1000120", "IYI_TRY_PROOF_INTERVAL": "5",
+    }
+
+    def direct_probe(**extra):
+        counts.write_text("{}")
+        clock.write_text("1000000")
+        result = subprocess.run(["bash", str(script)], cwd=root, env=direct_env | extra,
+                                capture_output=True, text=True)
+        assert "local-fake-token" not in result.stdout + result.stderr
+        return result, json.loads(counts.read_text())
+
+    result, seen = direct_probe()
+    assert result.returncode == 0, (result.stdout, result.stderr, seen)
+    assert "TRY-IP-001 Candidate normal:" in result.stdout and "TRY-IP-001 Hosting normal:" not in result.stdout
+    assert seen["GET https://try-candidate.run.app/health"] == 1
+    assert seen["GET https://try-candidate.run.app/api/v1/limits"] == 3
+    assert seen["POST https://runner-test.run.app/execute"] == 1
+    assert seen["POST https://runner-candidate.run.app/execute"] == 1
+    assert not any("guides-candidate.run.app" in key or "try-live.run.app" in key or "iyi-packs" in key
+                   for key in seen), seen
+
+    tagged_runner = "POST https://runner-candidate.run.app/execute"
+    result, seen = direct_probe(TEST_RESPONSE_PLAN=json.dumps({tagged_runner: [200]}))
+    assert result.returncode != 0 and seen[tagged_runner] == 1 and "not 403" in result.stderr, (
+        "a publicly callable runner tag must fail", result.stdout, result.stderr, seen)
+
+    direct_run = "POST https://try-candidate.run.app/api/v1/run"
+    for status in (404, 502, 503):
+        result, seen = direct_probe(TEST_RESPONSE_PLAN=json.dumps({direct_run: [status, 200]}))
+        assert result.returncode != 0 and seen[direct_run] == 1 and clock.read_text() == "1000000", (
+            "a direct proof POST must not retry", status, result.stdout, result.stderr, seen)
+
+    result, seen = direct_probe(IYI_TRY_SMOKE_SECTIONS="guides")
+    assert result.returncode == 0, (result.stdout, result.stderr, seen)
+    assert seen["GET https://guides-candidate.run.app/health"] == 1
+    assert seen["GET https://try-live.run.app/api/v1/versions"] == 1
+    assert not any("try-candidate.run.app" in key or "runner-" in key or "iyi-packs" in key or
+                   "guides-candidate.run.app/api/" in key for key in seen), seen
+
+    for invalid in (
+        {"IYI_TRY_PROOF_TOKEN": "local-fake-token"},
+        {"IYI_GUIDES_PROOF_TOKEN": "local-fake-token"},
+        {"IYI_TRY_PROOF_MODE": "true"},
+        {"IYI_TRY_PROOF_MODE": "false"},
+        {"IYI_TRY_SMOKE_SECTIONS": ""},
+        {"IYI_TRY_SMOKE_SECTIONS": "try guides"},
+        {"IYI_TRY_SMOKE_SECTIONS": "invalid"},
+        {"TF_VAR_try_accounts_ready": "false"},
+        {"TF_VAR_try_daily_runner_seconds": ""},
+        {"TF_VAR_service_images": json.dumps({"iyi-guides": "guides"})},
+        {"IYI_TRY_PROOF_URL": ""},
+        {"IYI_TRY_DIRECT_URL": "https://front-test.run.app"},
+        {"IYI_TRY_RUNNER_REFUSE_URLS": ""},
+        {"IYI_TRY_RUNNER_REFUSE_URLS": "https://runner-test.run.app http://runner-candidate.run.app"},
+        {"IYI_TRY_SMOKE_SECTIONS": "guides", "IYI_GUIDES_API_URL": ""},
+        {"IYI_TRY_SMOKE_SECTIONS": "guides", "IYI_GUIDES_API_URL": "https://guides-candidate.run.app"},
+        {"IYI_TRY_SMOKE_SECTIONS": "guides", "IYI_GUIDES_PROOF_URL": "https://evil.example"},
+    ):
+        result, seen = direct_probe(**invalid)
+        assert result.returncode != 0 and not seen, (
+            "invalid direct proof configuration must fail before HTTP", invalid, result.stdout, result.stderr, seen)
+
 print("Try and Guides smoke reject spoofed headers, runner leaks, and q=0 JSON.")

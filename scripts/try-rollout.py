@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin and recover Try releases. Promotion is owned by a later slice."""
+"""Stage, release, and recover Try and Guides revisions."""
 import argparse
 import copy
 import datetime
@@ -27,7 +27,8 @@ UNPIN_PREFIX = "try-release/unpin/"
 SERVICES = ("iyi-try-runner", "iyi-try", "iyi-guides")
 FRONTS = ("iyi-try", "iyi-guides")
 PROOF = "iyi-try-proof"
-TRY_MEMBER = "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com"
+TRY_SERVICE_ACCOUNT = "iyi-try@iyi-lang.iam.gserviceaccount.com"
+TRY_MEMBER = "serviceAccount:" + TRY_SERVICE_ACCOUNT
 DEPLOYER_MEMBER = "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"
 REV_TYPE = "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"
 LATEST_TYPE = "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST"
@@ -233,10 +234,17 @@ class Cloud:
         return value
 
     def patch(self, name, fields, etag):
+        allowed = {"traffic"}
+        if name == SERVICES[0]:
+            allowed.add("customAudiences")
+        if name == PROOF:
+            allowed.add("template")
+        if name not in SERVICES + (PROOF,) or not fields or set(fields) - allowed:
+            raise Refused("Cloud Run write is outside the release allowlist")
         if not etag:
             raise Refused("service etag unavailable")
         query = urllib.parse.urlencode({"updateMask": ",".join(fields)})
-        operation, _ = self.json("PATCH", RUN_BASE + "/" + name + "?" + query, {"etag": etag, **fields})
+        operation, _ = self.json("PATCH", RUN_BASE + "/" + name + "?" + query, fields)
         op = operation.get("name")
         if not isinstance(op, str) or not op.startswith(f"projects/{PROJECT}/locations/{REGION}/operations/"):
             raise CloudError("invalid Cloud Run operation")
@@ -272,7 +280,6 @@ def settled(service):
 def ready(service):
     terminal = service.get("terminalCondition")
     return (settled(service) and bool(service.get("uri")) and bool(service.get("latestReadyRevision")) and
-            short_revision(service.get("latestReadyRevision")) == short_revision(service.get("latestCreatedRevision")) and
             (terminal is None or (isinstance(terminal, dict) and terminal.get("state") == "CONDITION_SUCCEEDED")))
 
 
@@ -384,8 +391,11 @@ def image_of(template):
     return image
 
 
-def revision_target(revision):
-    return {"type": REV_TYPE, "revision": revision, "percent": 100}
+def revision_target(revision, percent=100, tag=None):
+    result = {"type": REV_TYPE, "revision": revision, "percent": percent}
+    if tag:
+        result["tag"] = tag
+    return result
 
 
 def latest_target():
@@ -395,13 +405,23 @@ def latest_target():
 def desired_fields(service, fields):
     for key, value in fields.items():
         if key == "traffic":
-            if service.get("traffic") != value:
+            def normalise(target):
+                return (target.get("type"), short_revision(target.get("revision")),
+                        target.get("percent", 0), target.get("tag") or None)
+            actual = service.get("traffic")
+            if not isinstance(actual, list) or sorted(map(normalise, actual), key=str) != sorted(map(normalise, value), key=str):
                 return False
             if value == [latest_target()]:
                 latest = short_revision(service.get("latestReadyRevision"))
-                if not latest or signature(service) != [(latest, 100, None)]:
-                    return False
-            elif signature(service) != [(value[0]["revision"], 100, None)]:
+                expected = [(latest, 100, None)]
+            else:
+                expected = [(short_revision(target.get("revision")), target.get("percent", 0),
+                             target.get("tag") or None) for target in value]
+            observed = [item for item in signature(service) if item[1] or item[2]]
+            if sorted(observed, key=str) != sorted(expected, key=str):
+                return False
+        elif key == "template":
+            if template_of(service) != template_of({"template": value}):
                 return False
         elif service.get(key, []) != value:
             return False
@@ -516,14 +536,43 @@ class Rollout:
         return event
 
     def patch(self, name, fields, step, expected):
+        allowed = {"traffic"}
+        if name == SERVICES[0]:
+            allowed.add("customAudiences")
+        if name == PROOF:
+            allowed.add("template")
+        if name not in SERVICES + (PROOF,) or not fields or set(fields) - allowed:
+            raise Refused("Cloud Run write is outside the release allowlist")
         service = self.cloud.settle(name)
         etag = expected.get("etag")
-        if not etag or service.get("etag") != etag:
-            raise Contention("Cloud Run service changed before mutation")
+        if not etag:
+            raise Contention("Cloud Run service etag is unavailable")
+        for key in ("etag", "generation", "traffic", "trafficStatuses", "template", "customAudiences"):
+            if service.get(key) != expected.get(key):
+                raise Contention("Cloud Run service changed before mutation")
+        if desired_fields(service, fields):
+            return service
+        policy = self.cloud.iam(name)
         event = self.intent(step, name, fields, etag)
-        operation = self.cloud.patch(name, fields, etag)
-        self.cloud.wait_operation(operation)
-        updated = self.cloud.settle(name)
+        # Cloud Run does not enforce etags as a CAS. The main concurrency group
+        # is the writer lock; re-read IAM and service after saving the intent.
+        if self.cloud.iam(name) != policy:
+            raise Contention("Cloud Run IAM changed after mutation intent")
+        fresh = self.cloud.settle(name)
+        for key in ("etag", "generation", "traffic", "trafficStatuses", "template", "customAudiences"):
+            if fresh.get(key) != service.get(key):
+                raise Contention("Cloud Run service changed after mutation intent")
+        try:
+            operation = self.cloud.patch(name, fields, etag)
+            self.cloud.wait_operation(operation)
+        except CloudError as error:
+            if error.status is not None:
+                raise
+            updated = self.cloud.settle(name)
+            if not desired_fields(updated, fields):
+                raise
+        else:
+            updated = self.cloud.settle(name)
         if not desired_fields(updated, fields):
             raise Refused("Cloud Run write did not reach desired state")
         event["status"] = "done"
@@ -582,6 +631,371 @@ class Rollout:
                 raise Contention("serving revision changed before pin")
             if not desired_fields(service, {"traffic": [revision_target(target)]}):
                 self.patch(name, {"traffic": [revision_target(target)]}, "pin", service)
+
+    def service_url(self, name):
+        service = self.cloud.settle(name)
+        uri = service.get("uri", "")
+        parsed = urllib.parse.urlsplit(uri)
+        if (parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".run.app") or
+                parsed.username or parsed.password or parsed.port or parsed.path not in ("", "/") or
+                parsed.query or parsed.fragment):
+            raise Refused("Cloud Run service URL is invalid")
+        return uri.rstrip("/")
+
+    def candidate_tag(self, name):
+        item = self.record["services"][name]
+        candidate = item.get("candidate")
+        if not isinstance(candidate, dict) or not TAG_RE.fullmatch(str(candidate.get("tag", ""))):
+            raise Refused("candidate tag is missing")
+        service = self.cloud.settle(name)
+        self.validate_rollback(name, service, item)
+        wanted = [revision_target(item["previous"]["revision"]),
+                  revision_target(candidate["revision"], 0, candidate["tag"])]
+        if not desired_fields(service, {"traffic": wanted}):
+            raise Refused("candidate tag no longer routes to the recorded revision")
+        matches = [entry for entry in status_entries(service)
+                   if entry.get("tag") == candidate["tag"] and
+                   short_revision(entry.get("revision")) == candidate["revision"] and
+                   entry.get("percent", 0) == 0]
+        if len(matches) != 1:
+            raise Refused("candidate tag has no unique traffic status")
+        uri = matches[0].get("uri", "")
+        pattern = rf"https://{re.escape(candidate['tag'])}---{re.escape(name)}-[a-z0-9.-]+\.run\.app/?"
+        if not isinstance(uri, str) or not re.fullmatch(pattern, uri):
+            raise Refused("candidate tag URL is invalid")
+        mask(candidate["tag"])
+        mask(uri)
+        if candidate.get("tag_uri") not in (None, uri):
+            raise Refused("candidate tag URL changed")
+        return service, uri
+
+    def require_policies(self):
+        for name in FRONTS:
+            service = self.cloud.settle(name)
+            if front_state(service, self.cloud.iam(name)) != "OPEN_SINGLE":
+                raise Refused("frontend is not public and ready")
+        runner = self.cloud.settle(SERVICES[0])
+        if not private_service(runner, self.cloud.iam(SERVICES[0]), TRY_MEMBER):
+            raise Refused("runner is not private to Try")
+        proof = self.cloud.settle(PROOF)
+        if not private_service(proof, self.cloud.iam(PROOF), DEPLOYER_MEMBER):
+            raise Refused("proof service is not private to the deployer")
+        if proof.get("customAudiences", []) or any(tag for _, _, tag in signature(proof)):
+            raise Refused("proof service has an unexpected audience or tag")
+
+    def stage_proof(self):
+        runner = self.record["services"][SERVICES[0]]["candidate"]
+        if not runner or not runner.get("tag_uri"):
+            raise Refused("runner candidate URL is unavailable")
+        self.require_policies()
+        proof = self.cloud.settle(PROOF)
+        previous_front = self.record["services"]["iyi-try"]["previous"]
+        template = copy.deepcopy(previous_front["template"])
+        template["serviceAccount"] = TRY_SERVICE_ACCOUNT
+        template["scaling"] = {"maxInstanceCount": 1}
+        containers = template.get("containers")
+        if not isinstance(containers, list) or len(containers) != 1:
+            raise Refused("proof template has invalid containers")
+        env = containers[0].setdefault("env", [])
+        if not isinstance(env, list) or any(not isinstance(entry, dict) for entry in env):
+            raise Refused("proof template has invalid environment")
+        env[:] = [entry for entry in env if entry.get("name") != "RUNNER_URL"]
+        env.append({"name": "RUNNER_URL", "value": runner["tag_uri"]})
+        if image_of(template) != previous_front["image"]:
+            raise Refused("proof image is not the previous Try image")
+        self.record["proof"].update(image=previous_front["image"], template=copy.deepcopy(template), status="intent")
+        self.save()
+        if not desired_fields(proof, {"template": template}):
+            proof = self.patch(PROOF, {"template": template}, "proof-template", proof)
+        revision = short_revision(proof.get("latestCreatedRevision"))
+        if not revision:
+            raise Refused("proof revision is unavailable")
+        self.record["proof"].update(revision=revision, status="created")
+        self.save()
+        if not desired_fields(proof, {"traffic": [revision_target(revision)]}):
+            proof = self.patch(PROOF, {"traffic": [revision_target(revision)]}, "proof-route", proof)
+        if (serving(proof) != revision or image_of(template_of(proof)) != previous_front["image"] or
+                not exact_invoker(self.cloud.iam(PROOF), DEPLOYER_MEMBER)):
+            raise Refused("proof revision did not reach the private service")
+        self.record["proof"]["status"] = "staged"
+        self.save()
+
+    def stage(self):
+        if not self.ready:
+            return
+        record = self.own_active()
+        if record.get("state") != "planned":
+            raise Refused("release is not planned")
+
+        # Record every post-apply revision before any check can refuse, so even
+        # an unexpected Terraform traffic move remains recoverable.
+        observed = {}
+        for name in SERVICES:
+            service = self.cloud.service(name)
+            if not isinstance(service, dict):
+                raise Refused("service disappeared during apply")
+            item = record["services"][name]
+            previous = item["previous"]["revision"]
+            created = short_revision(service.get("latestCreatedRevision"))
+            targets = [(revision, percent) for revision, percent, _ in signature(service) if percent]
+            live = targets[0][0] if len(targets) == 1 and targets[0][1] == 100 else None
+            item["observed"] = {"latest_created": created, "serving": live,
+                                "moved_by_apply": bool(created and created != previous and live == created)}
+            candidate = item.get("candidate")
+            if created and created != previous:
+                if candidate and candidate.get("revision") != created:
+                    self.save()
+                    raise Refused("candidate revision changed after recording")
+                if not candidate:
+                    item["candidate"] = {"revision": created, "image": None, "template": None,
+                                         "tag": None, "tag_uri": None}
+            observed[name] = service
+            self.save()
+
+        if not self.enabled or not self.gate_value():
+            raise Refused("zero-downtime release is not enabled")
+        try:
+            images = json.loads(self.env["TF_VAR_service_images"])
+        except (KeyError, ValueError):
+            raise Refused("service image map unavailable") from None
+        if not isinstance(images, dict):
+            raise Refused("service image map is invalid")
+
+        for name in SERVICES:
+            service = observed[name]
+            item = record["services"][name]
+            previous = item["previous"]
+            created = item["observed"]["latest_created"]
+            if not created or not settled(service):
+                raise Refused("post-apply service has not settled")
+            template = template_of(service)
+            image = image_of(template)
+            candidate = item.get("candidate")
+            if candidate:
+                candidate["template"], candidate["image"] = template, image
+                self.save()
+            if item["observed"]["serving"] != previous["revision"]:
+                raise Refused("serving revision changed during apply")
+            if image != images.get(name):
+                raise Refused("candidate image differs from the resolved digest")
+            if not candidate:
+                if template != previous["template"]:
+                    raise Refused("template changed without a new revision")
+                item["status"] = "skipped"
+                self.save()
+                continue
+            if template == previous["template"]:
+                if created not in item["incidental"]:
+                    item["incidental"].append(created)
+                item["candidate"] = None
+                item["status"] = "skipped"
+                self.save()
+                continue
+            self.validate_rollback(name, service, item)
+
+        self.require_policies()
+        for name in SERVICES:
+            item = record["services"][name]
+            candidate = item.get("candidate")
+            if not candidate:
+                continue
+            if not candidate.get("tag"):
+                candidate["tag"] = "t" + secrets.token_hex(12)
+                mask(candidate["tag"])
+                self.save()
+            service = self.cloud.settle(name)
+            self.validate_rollback(name, service, item)
+            targets = [revision_target(item["previous"]["revision"]),
+                       revision_target(candidate["revision"], 0, candidate["tag"])]
+            if not desired_fields(service, {"traffic": targets}):
+                service = self.patch(name, {"traffic": targets}, "tag", service)
+            _, uri = self.candidate_tag(name)
+            candidate["tag_uri"] = uri
+            item["status"] = "staged"
+            self.save()
+            if name == SERVICES[0]:
+                audience = record.get("runner_audience")
+                if audience and audience.get("value") != uri:
+                    raise Refused("runner audience changed")
+                record["runner_audience"] = {"value": uri, "status": "intent"}
+                self.save()
+                current = self.cloud.settle(name)
+                if current.get("customAudiences", []) not in ([], [uri]):
+                    raise Refused("unexpected runner audience")
+                before = short_revision(current.get("latestCreatedRevision"))
+                if current.get("customAudiences", []) != [uri]:
+                    current = self.patch(name, {"customAudiences": [uri]}, "audience", current)
+                after = short_revision(current.get("latestCreatedRevision"))
+                if after != before:
+                    if after and after not in item["incidental"]:
+                        item["incidental"].append(after)
+                        self.save()
+                    raise Refused("runner audience unexpectedly created a revision")
+                record["runner_audience"]["status"] = "added"
+                self.save()
+        if record["services"][SERVICES[0]]["candidate"]:
+            self.stage_proof()
+        record["state"] = "staged"
+        self.save()
+
+    def run_helper(self, script, args, extra, timeout):
+        env = dict(self.env)
+        env.update(extra)
+        if script != "try-compat-proof.sh":
+            env.pop("IYI_TRY_COMPAT_TOKEN", None)
+        try:
+            subprocess.run(["bash", str(self.root / "scripts" / script), *args],
+                           cwd=self.root, env=env, check=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            raise Refused(script + " failed") from None
+
+    def check_compat_binding(self, uri):
+        proof = self.cloud.settle(PROOF)
+        recorded = self.record["proof"]
+        template = template_of(proof)
+        containers = template.get("containers", [])
+        env = containers[0].get("env", []) if len(containers) == 1 else []
+        runner_urls = [entry.get("value") for entry in env
+                       if isinstance(entry, dict) and entry.get("name") == "RUNNER_URL"]
+        if (recorded.get("status") != "staged" or serving(proof) != recorded.get("revision") or
+                short_revision(proof.get("latestCreatedRevision")) != recorded.get("revision") or
+                template != recorded.get("template") or runner_urls != [uri] or
+                template.get("serviceAccount") != TRY_SERVICE_ACCOUNT or
+                image_of(template) != self.record["services"]["iyi-try"]["previous"]["image"] or
+                not exact_invoker(self.cloud.iam(PROOF), DEPLOYER_MEMBER)):
+            raise Refused("old-front compatibility proof is not bound to the runner candidate")
+
+    def prove_candidate(self, name, uri):
+        runner = self.service_url(SERVICES[0])
+        front = self.service_url("iyi-try")
+        if name == SERVICES[0]:
+            self.check_compat_binding(uri)
+            if not self.env.get("IYI_TRY_COMPAT_TOKEN"):
+                raise Refused("compatibility identity is unavailable")
+            self.run_helper("try-compat-proof.sh", [], {
+                "IYI_TRY_PROOF_SERVICE_URL": self.service_url(PROOF),
+                "IYI_TRY_RUNNER_TAG_URL": uri,
+            }, 330)
+            self.check_compat_binding(uri)
+        else:
+            extra = {"IYI_TRY_PROOF_MODE": "direct", "IYI_TRY_PROOF_TOKEN": "",
+                     "IYI_GUIDES_PROOF_TOKEN": "", "IYI_TRY_SMOKE_SECTIONS": "try" if name == "iyi-try" else "guides",
+                     "IYI_TRY_DIRECT_URL": uri if name == "iyi-try" else front,
+                     "IYI_TRY_RUNNER_REFUSE_URLS": runner, "IYI_GUIDES_API_URL": front}
+            extra["IYI_TRY_PROOF_URL" if name == "iyi-try" else "IYI_GUIDES_PROOF_URL"] = uri
+            self.run_helper("smoke.sh", [], extra, 330)
+        self.candidate_tag(name)
+
+    def release(self, name):
+        if not self.ready:
+            return
+        if name not in SERVICES:
+            raise Refused("unknown release service")
+        record = self.own_active()
+        if record.get("state") not in ("staged", "releasing") or not self.enabled or not self.gate_value():
+            raise Refused("release is not staged")
+        self.require_policies()
+        for prior in SERVICES[:SERVICES.index(name)]:
+            item = record["services"][prior]
+            if item["status"] not in ("smoked", "skipped"):
+                raise Refused("release is out of order")
+            chosen = item.get("candidate") or item["previous"]
+            previous_service = self.cloud.settle(prior)
+            if (not desired_fields(previous_service, {"traffic": [revision_target(chosen["revision"])]}) or
+                    (prior == SERVICES[0] and previous_service.get("customAudiences", []))):
+                raise Refused("earlier release changed after its smoke")
+        item = record["services"][name]
+        candidate = item.get("candidate")
+        if not candidate:
+            if item.get("status") != "skipped" or not desired_fields(
+                    self.cloud.settle(name), {"traffic": [revision_target(item["previous"]["revision"])]}):
+                raise Refused("unchanged service was not safely skipped")
+            return
+        if item.get("status") not in ("staged", "proven", "promoted", "smoked"):
+            raise Refused("service has not been staged")
+        record["state"] = "releasing"
+        self.save()
+        if item["status"] == "staged":
+            _, uri = self.candidate_tag(name)
+            self.prove_candidate(name, uri)
+            item["status"] = "proven"
+            self.save()
+        if item["status"] == "proven":
+            service = self.cloud.settle(name)
+            final = {"traffic": [revision_target(candidate["revision"])]}
+            if not desired_fields(service, final):
+                self.candidate_tag(name)
+                if name == SERVICES[0]:
+                    audience = record.get("runner_audience")
+                    expected = audience.get("value") if isinstance(audience, dict) else None
+                    if not expected or service.get("customAudiences", []) not in ([], [expected]):
+                        raise Refused("unexpected runner audience")
+                    if service.get("customAudiences", []):
+                        service = self.patch(name, {"customAudiences": []}, "remove-audience", service)
+                    audience["status"] = "removed"
+                    self.save()
+                    if service.get("customAudiences", []):
+                        raise Refused("runner audience remains")
+                    self.candidate_tag(name)
+                service = self.patch(name, final, "promote", service)
+            elif not any(event.get("service") == name and event.get("step") == "promote"
+                         for event in record["events"]):
+                raise Refused("promotion occurred without a saved intent")
+            if name == SERVICES[0] and service.get("customAudiences", []):
+                raise Refused("runner was promoted with an audience")
+            if not desired_fields(service, final):
+                raise Refused("candidate was not promoted")
+            item["status"] = "promoted"
+            self.save()
+        if item["status"] == "promoted":
+            self.run_helper("try-live-smoke.sh", [name], {
+                "IYI_TRY_DIRECT_URL": self.service_url("iyi-try"),
+                "IYI_TRY_RUNNER_URL": self.service_url(SERVICES[0]),
+                "IYI_GUIDES_API_URL": self.service_url("iyi-try"),
+                "IYI_GUIDES_DIRECT_URL": self.service_url("iyi-guides"),
+            }, 210)
+            if not desired_fields(self.cloud.settle(name), {"traffic": [revision_target(candidate["revision"])]}):
+                raise Refused("promoted traffic changed during smoke")
+            item["status"] = "smoked"
+            self.save()
+        if item["status"] == "smoked" and not desired_fields(
+                self.cloud.settle(name), {"traffic": [revision_target(candidate["revision"])]}):
+            raise Refused("smoked service no longer serves its candidate")
+
+    def commit(self):
+        if not self.ready:
+            return
+        record = self.own_active()
+        if record.get("state") == "committed":
+            self.bookkeeping()
+            return
+        if record.get("state") not in ("staged", "releasing"):
+            raise Refused("release cannot be committed")
+        self.require_policies()
+        for name in SERVICES:
+            item = record["services"][name]
+            if item.get("status") not in ("smoked", "skipped"):
+                raise Refused("a service has not passed its own release")
+            if (item.get("status") == "skipped") != (item.get("candidate") is None):
+                raise Refused("service outcome contradicts its candidate")
+            chosen = item.get("candidate") or item["previous"]
+            service = self.cloud.settle(name)
+            if not desired_fields(service, {"traffic": [revision_target(chosen["revision"])]}):
+                raise Refused("service does not have one untagged serving revision")
+            if any(tag for _, _, tag in signature(service)):
+                raise Refused("a release tag remains")
+            if name == SERVICES[0] and service.get("customAudiences", []):
+                raise Refused("runner audience remains")
+        target = {"schema": CURRENT_SCHEMA, "kind": "committed", "tx": record["tx"], "sha": record["sha"],
+                  "services": {}}
+        for name in SERVICES:
+            item = record["services"][name]
+            chosen = item.get("candidate") or item["previous"]
+            target["services"][name] = {key: copy.deepcopy(chosen[key]) for key in ("revision", "image", "template")}
+        record["current_after"] = target
+        record["state"] = "committed"
+        self.save()
+        self.bookkeeping()
 
     def history(self, outcome):
         name = "try-release/history/" + self.record["tx"] + ".json"
@@ -659,8 +1073,9 @@ class Rollout:
                 self.validate_rollback(name, service, self.record["services"][name])
                 services[name] = service
             proof = self.cloud.service(PROOF)
-            if proof is None or not private_service(proof, self.cloud.iam(PROOF), DEPLOYER_MEMBER):
-                raise Refused("proof service is not private and ready")
+            if (proof is None or proof.get("invokerIamDisabled", False) is not False or
+                    not exact_invoker(self.cloud.iam(PROOF), DEPLOYER_MEMBER)):
+                raise Refused("proof service is not private")
             if any(tag for _, _, tag in signature(proof)) or proof.get("customAudiences", []):
                 raise Refused("unknown proof service state")
         except (Refused, CloudError) as error:
@@ -826,12 +1241,30 @@ class Rollout:
             if not service.get("etag") or service["etag"] != expected_etags[service_name]:
                 raise Contention("Cloud Run service changed since unpin preflight")
             self.validate_unpin_service(service_name, service, active)
+            policy = self.cloud.iam(service_name)
             step = {"service": service_name, "fields": fields, "etag_before": service["etag"], "status": "intent"}
             pending["steps"].append(step)
             generation = self.write_cas(name, pending, generation)
-            operation = self.cloud.patch(service_name, fields, service["etag"])
-            self.cloud.wait_operation(operation)
-            updated = self.cloud.settle(service_name)
+            if any(x not in ("CLOSED", "ABSENT") for x in self.fronts()):
+                raise Refused("front opened after unpin intent")
+            if self.cloud.iam(service_name) != policy:
+                raise Contention("Cloud Run IAM changed after unpin intent")
+            fresh = self.cloud.settle(service_name)
+            for key in ("etag", "traffic", "trafficStatuses", "template", "customAudiences"):
+                if fresh.get(key) != service.get(key):
+                    raise Contention("Cloud Run service changed after unpin intent")
+            self.validate_unpin_service(service_name, fresh, active)
+            try:
+                operation = self.cloud.patch(service_name, fields, fresh["etag"])
+                self.cloud.wait_operation(operation)
+            except CloudError as error:
+                if error.status is not None:
+                    raise
+                updated = self.cloud.settle(service_name)
+                if not desired_fields(updated, fields):
+                    raise
+            else:
+                updated = self.cloud.settle(service_name)
             if not desired_fields(updated, fields):
                 raise Refused("unpin write did not reach desired state")
             expected_etags[service_name] = updated.get("etag")
@@ -868,8 +1301,10 @@ class Rollout:
 def main(argv=None, *, cloud=None, env=None, root=None):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("classify", "begin", "unpin"):
+    for name in ("classify", "begin", "unpin", "stage", "commit"):
         sub.add_parser(name)
+    release = sub.add_parser("release")
+    release.add_argument("service", choices=SERVICES)
     reconcile = sub.add_parser("reconcile")
     reconcile.add_argument("--verdict")
     recovery = sub.add_parser("recover")
@@ -895,6 +1330,12 @@ def main(argv=None, *, cloud=None, env=None, root=None):
             rollout.begin()
         elif args.command == "unpin":
             rollout.unpin()
+        elif args.command == "stage":
+            rollout.stage()
+        elif args.command == "release":
+            rollout.release(args.service)
+        elif args.command == "commit":
+            rollout.commit()
         elif args.command in ("recover", "reconcile"):
             result = rollout.recover(args.job) if args.command == "recover" else rollout.reconcile()
             if args.verdict:

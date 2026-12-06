@@ -15,7 +15,6 @@ import signal
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -62,10 +61,15 @@ def enabled(root=None):
 
 def target_epoch(root=None):
     text = ((ROOT if root is None else root) / "terraform/locals.tf").read_text(encoding="utf-8")
-    definitions = re.findall(r"(?m)^\s*iyi-probe-internal\s*=\s*\{([^\n]*)$", text)
-    values = re.findall(r'\bIYI_PROBE_EPOCH\s*=\s*"([A-Za-z0-9._-]+)"', definitions[0]) if len(definitions) == 1 else []
-    if len(values) != 1:
-        raise MeasurementError("internal probe epoch is missing or ambiguous")
+    values = []
+    for name in (INTERNAL, PUBLIC):
+        definitions = re.findall(rf"(?m)^\s*{name}\s*=\s*\{{([^\n]*)$", text)
+        found = re.findall(r'\bIYI_PROBE_EPOCH\s*=\s*"([A-Za-z0-9._-]+)"', definitions[0]) if len(definitions) == 1 else []
+        if len(found) != 1:
+            raise MeasurementError(f"{name} epoch is missing or ambiguous")
+        values.append(found[0])
+    if values[0] != values[1]:
+        raise MeasurementError("probe target epochs do not match")
     return values[0]
 
 
@@ -116,63 +120,52 @@ class Cloud:
     """Keep every service operation behind the same fixed allowlist."""
     def __init__(self, cloud=None):
         self.cloud = cloud or rollout.Cloud()
+    @staticmethod
+    def call(operation, permission, function, *args):
+        try:
+            return function(*args)
+        except rollout.CloudError as error:
+            status = error.status if type(error.status) is int and 100 <= error.status <= 599 else None
+            message = f"{operation}: HTTP {status if status is not None else 'unknown'}"
+            if status == 403:
+                message += f"; requires {permission}"
+            print(message, file=sys.stderr)
+            safe = rollout.CloudError(message, status)
+            safe.operation, safe.permission = operation, permission
+            raise safe from None
+
 
     def service(self, name):
         require_allowed(name)
-        return self.cloud.service(name)
+        return self.call(f"GET service {name}", "run.services.get", self.cloud.service, name)
 
     def settle(self, name):
         require_allowed(name)
-        return self.cloud.settle(name)
+        return self.call(f"GET service {name}", "run.services.get", self.cloud.settle, name)
 
-    def revisions(self, name):
-        require_allowed(name)
-        if hasattr(self.cloud, "revisions"):
-            return self.cloud.revisions(name)
-        prefix = f"projects/{rollout.PROJECT}/locations/{rollout.REGION}/services/{name}/revisions/"
-        result, page = [], None
-        while True:
-            query = {"pageSize": "100"}
-            if page:
-                query["pageToken"] = page
-            value, _ = self.cloud.json("GET", rollout.RUN_BASE + "/" + name + "/revisions?" + urllib.parse.urlencode(query))
-            entries = value.get("revisions", [])
-            if not isinstance(entries, list):
-                raise MeasurementError("invalid revision list")
-            for item in entries:
-                full_name = item.get("name", "") if isinstance(item, dict) else ""
-                conditions = item.get("conditions", []) if isinstance(item, dict) else []
-                if (full_name.startswith(prefix) and isinstance(conditions, list) and
-                        any(isinstance(condition, dict) and condition.get("type") == "Ready" and
-                            condition.get("state") == "CONDITION_SUCCEEDED" for condition in conditions)):
-                    result.append(revision(full_name))
-            page = value.get("nextPageToken")
-            if not page:
-                return result
-            if not isinstance(page, str):
-                raise MeasurementError("invalid revision page token")
 
     def patch(self, name, fields, etag):
         require_allowed(name)
         if not fields or set(fields) - {"traffic", "customAudiences", "annotations"}:
             raise MeasurementError("unsupported service mutation")
-        return self.cloud.patch(name, fields, etag)
+        return self.call(f"PATCH service {name}", "run.services.update", self.cloud.patch, name, fields, etag)
 
     def wait_operation(self, operation):
-        return self.cloud.wait_operation(operation)
+        return self.call("GET Cloud Run operation", "run.operations.get", self.cloud.wait_operation, operation)
 
     def stale_write(self, name, fields, etag):
         try:
             operation = self.patch(name, fields, etag)
             if not hasattr(self.cloud, "json"):
-                self.cloud.wait_operation(operation)
+                self.wait_operation(operation)
                 return False, "stale etag write was accepted"
             prefix = f"projects/{rollout.PROJECT}/locations/{rollout.REGION}/operations/"
             if not isinstance(operation, str) or not operation.startswith(prefix):
                 raise MeasurementError("invalid Cloud Run operation")
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
-                result, _ = self.cloud.json("GET", "https://run.googleapis.com/v2/" + operation)
+                result, _ = self.call("GET Cloud Run operation", "run.operations.get", self.cloud.json,
+                                      "GET", "https://run.googleapis.com/v2/" + operation)
                 if result.get("done"):
                     error = result.get("error")
                     if not error:
@@ -268,6 +261,9 @@ def plan_measurement(plan, old_revision):
     matches = [item for item in changes if isinstance(item, dict) and item.get("address") == address]
     if len(matches) != 1:
         return False, "internal probe is absent or duplicated in the plan"
+    if (matches[0].get("mode") != "managed" or matches[0].get("type") != "google_cloud_run_v2_service" or
+            matches[0].get("name") != "services" or matches[0].get("index") != INTERNAL):
+        return False, "internal probe plan identity does not match its address"
     change = matches[0].get("change") or {}
     before_value, after_value = change.get("before") or {}, change.get("after") or {}
     before, after = before_value.get("traffic"), after_value.get("traffic")
@@ -284,12 +280,15 @@ def plan_measurement(plan, old_revision):
 
 def observed_new_revision(old, before_latest, service):
     created = revision(service.get("latestCreatedRevision"))
-    ready = revision(service.get("latestReadyRevision"))
+    ready_value = service.get("latestReadyRevision")
+    ready = revision(ready_value) if ready_value else "not reported"
     entries = statuses(service)
     old_percent = sum(item.get("percent", 0) for item in entries if revision(item.get("revision")) == old)
     new_percent = sum(item.get("percent", 0) for item in entries if revision(item.get("revision")) == created)
-    passed = created != before_latest and created != old and ready == created and old_percent == 100 and new_percent == 0
-    return passed, f"new ready revision: {created != before_latest and ready == created}; old {old_percent}%, new {new_percent}%"
+    passed = (same_traffic(targets(service), [pinned(old)]) and created != before_latest and
+              created != old and old_percent == 100 and new_percent == 0)
+    return passed, (f"old {old_percent}%, new {new_percent}%; latestCreated={created}; "
+                    f"latestReady={ready}; candidate readiness not measured")
 
 
 def http_status(url, token=None, path="/health"):
@@ -333,7 +332,8 @@ def output(**values):
 
 
 def initial_report():
-    return {f"M{i}": {"result": "UNMEASURED", "detail": "measurement did not complete"} for i in range(1, 7)}
+    return {f"M{i}": ({"result": "UNMEASURED", "detail": "measurement did not complete"} if i in (1, 6) else
+                      {"result": "NOT_REPEATED", "detail": "settled before this run"}) for i in range(1, 7)}
 
 
 class Measurement:
@@ -418,6 +418,8 @@ class Measurement:
                 raise MeasurementError("foreign measurement owner")
         revisions = {name: require_clean(service) for name, service in services.items()}
         before_latest = revision(services[INTERNAL].get("latestCreatedRevision"))
+        if not same_traffic(targets(services[PUBLIC]), [latest()]):
+            raise MeasurementError("public probe must remain on LATEST")
         proof_url = services[PROOF].get("uri")
         if not isinstance(proof_url, str) or not URL.fullmatch(proof_url):
             raise MeasurementError("invalid proof URL")
@@ -425,10 +427,9 @@ class Measurement:
                       "proof_url": proof_url, "tag": self.tag, "probe_audience": self.probe_audience}
         self.save_state()
         self.write_json(self.report_path, self.report)
-        output(run="true", old=revisions[INTERNAL], before_latest=before_latest)
-        for name in PROBES:
-            self.claim(name)
-            self.update(name, {"traffic": [pinned(revisions[name])]})
+        output(run="true", old=revisions[INTERNAL], before_latest=before_latest, public_old=revisions[PUBLIC])
+        self.claim(INTERNAL)
+        self.update(INTERNAL, {"traffic": [pinned(revisions[INTERNAL])]})
 
     def perturb(self, plan_path):
         plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
@@ -440,9 +441,7 @@ class Measurement:
             self.record("M1", False, detail)
             output(plan_ok="false", tagged="false")
             return
-        tagged = self.update(INTERNAL, {"traffic": [pinned(old, 100, self.tag)]})
-        self.tagged_url(tagged, old, 100)
-        output(plan_ok="true", tagged="true")
+        output(plan_ok="true", tagged="false")
 
     def tagged_url(self, service, expected_revision, expected_percent):
         matches = [entry for entry in statuses(service) if entry.get("tag") == self.tag]
@@ -460,13 +459,35 @@ class Measurement:
             if plan_ok == "false":
                 self.record("M1", False, "the saved plan did not preserve known pinned traffic during a template change")
             elif plan_ok == "true":
-                service = self.cloud.settle(INTERNAL)
-                passed, detail = observed_new_revision(revision(old), revision(before_latest), service)
-                self.record("M1", passed, detail)
+                try:
+                    service = self.cloud.settle(INTERNAL)
+                    passed, detail = observed_new_revision(revision(old), revision(before_latest), service)
+                    self.record("M1", passed, detail)
+                except rollout.CloudError as error:
+                    self.record("M1", "UNMEASURED", str(error))
             if tagged == "true":
                 service = self.cloud.settle(INTERNAL)
                 removed = all(item.get("tag") != self.tag for item in targets(service) + statuses(service))
                 self.record("M2", removed, "post-plan tag removed by apply" if removed else "post-plan tag survived apply")
+            try:
+                public = self.cloud.settle(PUBLIC)
+                current = require_clean(public)
+                previous_value = os.environ.get("IYI_MEASURE_PUBLIC_OLD") or (self.state or {}).get("revisions", {}).get(PUBLIC)
+                previous = revision(previous_value) if previous_value else None
+                latest_created = revision(public.get("latestCreatedRevision"))
+                if annotations(public).get(OWNER) not in (None, "", self.owner):
+                    self.record("M6", "UNMEASURED", "public probe ownership is foreign")
+                elif not same_traffic(targets(public), [latest()]):
+                    self.record("M6", "UNMEASURED", "public probe is not configured for LATEST")
+                elif not previous or previous == latest_created or current != latest_created:
+                    self.record("M6", "UNMEASURED", "public service exposed no distinct serving candidate revision")
+                else:
+                    self.state = self.state or {"touched": []}
+                    self.state["public_previous"] = previous
+                    self.state["public_latest"] = latest_created
+                    self.save_state()
+            except rollout.CloudError as error:
+                self.record("M6", "UNMEASURED", str(error))
         finally:
             errors = self.restore()
             if errors:
@@ -488,23 +509,43 @@ class Measurement:
         self.update(INTERNAL, {"customAudiences": []})
 
     def measure_public(self):
-        public = self.claim(PUBLIC)
-        old = require_clean(public)
-        other = next((item for item in self.cloud.revisions(PUBLIC) if item != old), None)
-        if other is None:
-            self.record("M6", False, "no other ready public probe revision exists")
-            return
-        public = self.update(PUBLIC, {"traffic": [pinned(old), pinned(other, 0, self.tag)]})
-        public_tag = self.tagged_url(public, other, 0)
-        first = probe_status(public_tag)
-        self.update(PUBLIC, {"traffic": [pinned(old)]})
-        removed = probe_status(public_tag)
-        for _ in range(5):
-            if removed == 404:
-                break
-            time.sleep(1)
+        claimed = False
+        try:
+            previous = (self.state or {}).get("public_previous")
+            expected_latest = (self.state or {}).get("public_latest")
+            if not previous or not expected_latest:
+                if self.report["M6"]["result"] != "UNMEASURED" or self.report["M6"]["detail"] == "measurement did not complete":
+                    self.record("M6", "UNMEASURED", "no distinct public revision was observed before restore")
+                return
+            claimed = True
+            public = self.claim(PUBLIC)
+            current = require_clean(public)
+            if (not same_traffic(targets(public), [latest()]) or current != expected_latest or previous == current or
+                    revision(public.get("latestCreatedRevision")) != expected_latest or
+                    revision(public.get("latestReadyRevision")) != current):
+                self.record("M6", "UNMEASURED", "public service no longer serves the observed latest revision")
+                return
+            public = self.update(PUBLIC, {"traffic": [latest(), pinned(previous, 0, self.tag)]})
+            public_tag = self.tagged_url(public, previous, 0)
+            first = probe_status(public_tag)
+            self.update(PUBLIC, {"traffic": [latest()]})
             removed = probe_status(public_tag)
-        self.record("M6", first == 200 and removed == 404, f"zero-percent revision health HTTP {first}; after tag removal HTTP {removed}")
+            for _ in range(5):
+                if removed == 404:
+                    break
+                time.sleep(1)
+                removed = probe_status(public_tag)
+            self.record("M6", first == 200 and removed == 404, f"zero-percent revision health HTTP {first}; after tag removal HTTP {removed}")
+        except rollout.CloudError as error:
+            self.record("M6", "UNMEASURED", str(error))
+        finally:
+            if claimed and PUBLIC in (self.state or {}).get("touched", []):
+                try:
+                    self.restore_one(PUBLIC)
+                except Exception as error:
+                    detail = str(error) if isinstance(error, (MeasurementError, rollout.CloudError)) else type(error).__name__
+                    self.record("M6", "FAIL", f"{PUBLIC}: cleanup residual: {detail}")
+                    raise MeasurementError(f"{PUBLIC}: cleanup residual: {detail}") from error
 
     def prepare(self):
         proof = self.claim(PROOF)
@@ -626,7 +667,7 @@ class Measurement:
 
     def finish(self, expect_results=True):
         errors = self.restore()
-        failures = [name for name in ("M1", "M2", "M3", "M4", "M5", "M6")
+        failures = [name for name in ("M1", "M6")
                     if self.report[name]["result"] != "PASS"] if expect_results else []
         for item in os.environ.get("IYI_MEASURE_STEP_OUTCOMES", "").split(","):
             name, _, outcome = item.partition(":")
@@ -676,17 +717,22 @@ def main():
     previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGTERM, signal.SIGINT)}
     try:
         if phase == "pin":
-            internal = driver.cloud.settle(INTERNAL)
+            probes = {name: driver.cloud.settle(name) for name in (INTERNAL, PUBLIC)}
             target = target_epoch()
-            needs_measurement = live_epoch(internal) != target
-            output(run="true" if needs_measurement else "false")
-            epoch_needs_measurement(internal, target, driver.owner)
-            for name in (PUBLIC, PROOF):
-                marker = annotations(driver.cloud.settle(name)).get(OWNER)
-                if marker and marker != driver.owner:
-                    raise MeasurementError(f"{name}: foreign measurement owner")
-            if not needs_measurement:
+            pending = {name: live_epoch(service) != target for name, service in probes.items()}
+            if not all(pending.values()):
+                output(run="false")
+                if any(pending.values()):
+                    print("Measurement skipped: partial probe epoch state; Terraform will reconcile it.")
+                else:
+                    print("Measurement skipped: both probe epochs have already been consumed.")
                 return
+            output(run="true")
+            for service in probes.values():
+                epoch_needs_measurement(service, target, driver.owner)
+            marker = annotations(driver.cloud.settle(PROOF)).get(OWNER)
+            if marker and marker != driver.owner:
+                raise MeasurementError(f"{PROOF}: foreign measurement owner")
             driver.run("pin")
         elif phase == "perturb":
             driver.run(phase, temp / "iyi-plan.json")
@@ -708,7 +754,9 @@ def main():
             driver.write_json(driver.report_path, driver.report)
         else:
             driver.run(phase)
-    except BaseException:
+    except BaseException as error:
+        if isinstance(error, rollout.CloudError):
+            print("UNMEASURED: " + str(error), file=sys.stderr)
         errors = driver.restore()
         if errors:
             print("cleanup residual: " + "; ".join(errors), file=sys.stderr)

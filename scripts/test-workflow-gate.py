@@ -371,7 +371,7 @@ def token_argv_safe(body):
 
 
 def token_argv_replay(body):
-    proof = step(body, "Measure Try proof audiences")
+    proof = step(body, "Measure public probe")
     match = re.search(r"(?m)^        run: (.+)$", proof)
     if not match:
         return False
@@ -393,16 +393,13 @@ def measurement_contract(body, measurement):
     if any(position < 0 for position in positions) or positions != sorted(positions):
         return False
     pin, perturb = (step(body, name) for name in ("Pin Try platform probes", "Perturb Try platform probes"))
-    names = ("Observe and restore Try platform probes", "Measure internal probe", "Measure public probe",
-             "Prepare private proof measurement", "Mint tag audience measurement token",
-             "Mint service audience measurement token", "Measure Try proof audiences",
+    names = ("Observe and restore Try platform probes", "Measure public probe",
              "Prepare Try platform measurement artifact", "Upload Try platform measurements",
              "Restore Try platform probes")
     positions = [measurement.find(f"      - name: {name}\n") for name in names]
     if any(position < 0 for position in positions) or positions != sorted(positions):
         return False
-    observe, internal, public, prepare, tag_auth, service_auth, proof, report, upload, restore = (
-        step(measurement, name) for name in names)
+    observe, public, report, upload, restore = (step(measurement, name) for name in names)
     return all((
         body.count("scripts/measure-try-platform.py") == 2,
         "if: ${{ hashFiles('deploy/try-measure.json') != '' }}" in pin,
@@ -410,6 +407,8 @@ def measurement_contract(body, measurement):
         all("continue-on-error: true" in part and "timeout-minutes: 2" in part for part in (pin, perturb)),
         "id: measure_reopen" in step(body, "Open Try and Guides to anonymous callers"),
         "needs: [apply]" in measurement and "needs.apply.outputs.measure_run == 'true'" in measurement,
+        "measure_public_old: ${{ steps.measure_pin.outputs.public_old }}" in body,
+        "IYI_MEASURE_PUBLIC_OLD: ${{ needs.apply.outputs.measure_public_old }}" in measurement,
         "timeout-minutes: 20" in measurement,
         "needs.apply.result == 'success' && needs.apply.outputs.measure_reopen == 'success'" in measurement,
         "needs.apply.outputs.measure_pin_outcome == 'success'" in measurement,
@@ -417,18 +416,13 @@ def measurement_contract(body, measurement):
         "id-token: write" in measurement,
         "python3 scripts/measure-try-platform.py observe" in observe and
         "python3 scripts/measure-try-platform.py restore" in observe and "if: ${{ always() }}" in observe,
-        all("env.IYI_MEASURE_EXPECT_RESULTS == 'true'" in part and "always()" in part
-            for part in (internal, public, prepare, tag_auth, service_auth, proof)),
-        all("continue-on-error: true" in part for part in
-            (observe, internal, public, prepare, tag_auth, service_auth, proof, report, upload)),
-        "id_token_audience: ${{ steps.measure_prepare.outputs.tag }}" in tag_auth,
-        "id_token_audience: ${{ steps.measure_prepare.outputs.service }}" in service_auth,
-        "IYI_MEASURE_TAG_TOKEN: ${{ steps.measure_tag_auth.outputs.id_token }}" in proof,
-        "IYI_MEASURE_SERVICE_TOKEN: ${{ steps.measure_service_auth.outputs.id_token }}" in proof,
+        "env.IYI_MEASURE_EXPECT_RESULTS == 'true'" in public and "always()" in public,
+        all("continue-on-error: true" in part for part in (observe, public, report, upload)),
+        all(name not in measurement for name in ("Measure internal probe", "Prepare private proof measurement",
+                                                  "Measure Try proof audiences")),
         "path: ${{ runner.temp }}/iyi-try-measure-results.json" in upload,
         all(f"steps.{name}.outcome" in restore for name in
-            ("measure_observe", "measure_internal", "measure_public", "measure_prepare",
-             "measure_tag_auth", "measure_service_auth", "measure_proof", "measure_report", "measure_upload")),
+            ("measure_observe", "measure_public", "measure_report", "measure_upload")),
         all(name in restore for name in ("needs.apply.outputs.measure_pin_outcome",
                                          "needs.apply.outputs.measure_perturb_outcome")),
         "if: ${{ always() }}" in restore and "continue-on-error: true" not in restore,
@@ -443,22 +437,25 @@ for target, old, new in (
     ("apply", "hashFiles('deploy/try-measure.json') != ''", "true"),
     ("apply", "steps.measure_pin.outcome == 'success'", "true"),
     ("apply", "timeout-minutes: 2", "timeout-minutes: 30"),
+    ("apply", "measure_public_old: ${{ steps.measure_pin.outputs.public_old }}",
+     "measure_public_old: missing"),
+    ("measure", "IYI_MEASURE_PUBLIC_OLD: ${{ needs.apply.outputs.measure_public_old }}",
+     "IYI_MEASURE_PUBLIC_OLD: missing"),
     ("measure", "timeout-minutes: 20", "timeout-minutes: 90"),
     ("measure", "needs.apply.outputs.measure_run == 'true'", "true"),
-    ("measure", "id_token_audience: ${{ steps.measure_prepare.outputs.tag }}", "id_token_audience: wrong"),
-    ("measure", "internal:${{ steps.measure_internal.outcome }}", "internal:success"),
+    ("measure", "public:${{ steps.measure_public.outcome }}", "public:success"),
     ("measure", "if: ${{ always() }}\n        env:\n          IYI_MEASURE_STEP_OUTCOMES:",
      "if: ${{ success() }}\n        env:\n          IYI_MEASURE_STEP_OUTCOMES:"),
-    ("measure", "run: python3 scripts/measure-try-platform.py measure\n",
-     'run: python3 scripts/measure-try-platform.py measure "$IYI_MEASURE_TAG_TOKEN"\n'),
+    ("measure", "run: python3 scripts/measure-try-platform.py measure_public\n",
+     'run: python3 scripts/measure-try-platform.py measure_public "$IYI_MEASURE_TAG_TOKEN"\n'),
 ):
     original = apply if target == "apply" else measurement
     mutant = original.replace(old, new, 1)
     require(mutant != original and not measurement_contract(mutant if target == "apply" else apply,
                                                             mutant if target == "measure" else measurement),
             f"measurement workflow must reject {old}")
-token_mutant = measurement.replace("run: python3 scripts/measure-try-platform.py measure\n",
-                                   'run: python3 scripts/measure-try-platform.py measure "$IYI_MEASURE_TAG_TOKEN"\n', 1)
+token_mutant = measurement.replace("run: python3 scripts/measure-try-platform.py measure_public\n",
+                                   'run: python3 scripts/measure-try-platform.py measure_public "$IYI_MEASURE_TAG_TOKEN"\n', 1)
 require(token_argv_replay(measurement) and not token_argv_replay(token_mutant),
         "workflow replay must reject a token expanded into process arguments")
 
@@ -921,8 +918,7 @@ require(scenarios_hold(workflow), "Docs and Try workflow failure isolation repla
 
 def replay_measure(body, failing=(), *, expect="true"):
     failed, outcomes, ran = False, {}, []
-    produced = ("measure_observe", "measure_internal", "measure_public", "measure_prepare",
-                "measure_tag_auth", "measure_service_auth", "measure_proof", "measure_report", "measure_upload")
+    produced = ("measure_observe", "measure_public", "measure_report", "measure_upload")
     mapped = re.findall(r":\$\{\{ steps\.([a-z_]+)\.outcome \}\}", step(body, "Restore Try platform probes"))
     blocks = re.findall(r"(?ms)^      - (.*?)(?=^      - |\Z)", body.split("\n    steps:\n", 1)[1])
     for block in blocks:
@@ -951,20 +947,19 @@ def replay_measure(body, failing=(), *, expect="true"):
 for failure in ("measure_pin", "measure_perturb"):
     outcome, ran, _ = replay_apply(apply, (failure,))
     require(outcome == "success" and OPEN in ran, f"measurement preparation affected the release: {failure}")
-for failure in ("measure_observe", "measure_internal", "measure_public", "measure_prepare",
-                "measure_tag_auth", "measure_service_auth", "measure_proof", "measure_restore"):
+for failure in ("measure_observe", "measure_public", "measure_restore"):
     release, _ = replay(workflow)
     result, ran = replay_measure(measurement, (failure,))
     require(release == OK and result == "failure" and "Restore Try platform probes" in ran,
             f"measurement failure must be red without closing or recovering Try: {failure}")
-missing_verdict = measurement.replace("internal:${{ steps.measure_internal.outcome }}", "internal:success", 1)
-mutant_result, _ = replay_measure(missing_verdict, ("measure_internal",))
+missing_verdict = measurement.replace("public:${{ steps.measure_public.outcome }}", "public:success", 1)
+mutant_result, _ = replay_measure(missing_verdict, ("measure_public",))
 require(mutant_result == "success" and not measurement_contract(apply, missing_verdict),
         "replay must expose a missing measurement failure in the final verdict")
 outcome, ran, _ = replay_apply(apply, ("Apply checked plan",))
 result, measured = replay_measure(measurement, expect="false")
 require(outcome == "failure" and OPEN not in ran and result == "success" and
-        "Restore Try platform probes" in measured and "Measure internal probe" not in measured,
+        "Restore Try platform probes" in measured and "Measure public probe" not in measured,
         "failed apply must run cleanup without measuring before reopen")
 for failed, kwargs in ((("measure_pin",), {}), ((), {"measure": "false"}), ((), {"measure_file": ""})):
     outcome, ran, outputs = replay_apply(apply, failed, **kwargs)

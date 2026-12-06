@@ -25,7 +25,7 @@ locals {
       ROBOTS      = "noindex"
     } }
     iyi-probe-public   = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-probe", args = [], env = {} }
-    iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe", args = [], env = {} }
+    iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe", args = [], env = { IYI_PROBE_EPOCH = "1" } }
   }
 
   enabled_services = {

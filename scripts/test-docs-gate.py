@@ -61,7 +61,7 @@ def proof_contract(body):
             "IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}" in proof and
             "run: bash scripts/docs-private-proof.sh" in proof and
             "IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}" in deploy and
-            body.count("continue-on-error: true") == 3 and
+            len(re.findall(r"(?ms)^      - (?:name: [^\n]*Docs[^\n]*|uses: [^\n]*\n        id: docs_[^\n]*)(?:(?!^      - ).)*?^        continue-on-error: true$", body)) == 3 and
             "continue-on-error: true" in audience and "continue-on-error: true" in auth.group(1) and
             "id: docs_proof\n" in proof and "continue-on-error: true" in proof and
             OUTPUTS in body.split("\n    steps:\n", 1)[0])

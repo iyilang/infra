@@ -145,6 +145,42 @@ def single_block(value):
     return {}
 
 
+def valid_traffic(traffic):
+    if not isinstance(traffic, list):
+        return False
+    for target in traffic:
+        if not isinstance(target, dict) or target.get("type") not in (
+                "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION"):
+            return False
+        percent = target.get("percent")
+        if percent is not None and (type(percent) is not int or not 0 <= percent <= 100):
+            return False
+        revision = target.get("revision")
+        if revision is not None and not isinstance(revision, str):
+            return False
+        if target["type"] == "TRAFFIC_TARGET_ALLOCATION_TYPE_REVISION" and (
+                not isinstance(revision, str) or not revision.strip()):
+            return False
+        if target.get("tag") is not None and not isinstance(target["tag"], str):
+            return False
+    return True
+
+
+def known_traffic_mask(mask, traffic):
+    if mask is False or mask is None:
+        return True
+    if not isinstance(mask, list) or (mask and len(mask) != len(traffic)):
+        return False
+    fields = {"type", "percent", "revision", "tag"}
+    for target in mask:
+        if target is False or target is None:
+            continue
+        if (not isinstance(target, dict) or
+                any(field not in fields or value is not False for field, value in target.items())):
+            return False
+    return True
+
+
 def try_service_errors(resource, change, after, traffic_mode):
     """Keep revision routing and the private proof boundary safe at plan time."""
     before = change.get("before")
@@ -197,21 +233,26 @@ def try_service_errors(resource, change, after, traffic_mode):
         if (type(concurrency) is not int or concurrency != 1 or
                 unknown_at(unknown, "template", "max_instance_request_concurrency")):
             errors.append("runner must have concurrency one")
-    if name == "iyi-try-proof" and change.get("actions") == ["create"]:
+    actions = change.get("actions")
+    if actions == ["create"] and before is not None:
+        errors.append("Try service create must not have a prior resource")
+    if name == "iyi-try-proof" and actions == ["create"]:
         container = single_block(template.get("containers"))
         env = container.get("env")
         matches = [i for i, item in enumerate(env) if isinstance(item, dict) and item.get("name") == "RUNNER_URL"] if isinstance(env, list) else []
         if (len(matches) != 1 or env[matches[0]].get("value") != "" or
+                env[matches[0]].get("value_source") not in (None, []) or
                 unknown_at(unknown, "template", "containers", "env", "name") or
-                (matches and unknown_at(unknown, "template", "containers", "env", matches[0], "value"))):
-            errors.append("initial proof service must have an empty RUNNER_URL")
+                (matches and any(unknown_at(unknown, "template", "containers", "env", matches[0], field)
+                                 for field in ("value", "value_source")))):
+            errors.append("initial proof service must have a literal empty RUNNER_URL")
 
-    if name != "iyi-try-proof" and change.get("actions") in (["update"], ["no-op"]):
+    if name != "iyi-try-proof" and actions in (["update"], ["no-op"]):
         traffic = before.get("traffic") if isinstance(before, dict) else None
         after_traffic = after.get("traffic")
-        if (not isinstance(traffic, list) or not isinstance(after_traffic, list) or
-                json.dumps(traffic, sort_keys=True) != json.dumps(after_traffic, sort_keys=True) or
-                unknown_at(unknown, "traffic")):
+        if (not valid_traffic(traffic) or not valid_traffic(after_traffic) or
+                not known_traffic_mask(unknown.get("traffic", False), after_traffic) or
+                json.dumps(traffic, sort_keys=True) != json.dumps(after_traffic, sort_keys=True)):
             errors.append("Terraform must not change Try traffic")
         if traffic_mode == "pinned":
             target = traffic[0] if isinstance(traffic, list) and len(traffic) == 1 else None
@@ -396,11 +437,21 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         readiness = variables.get("docs_accounts_ready") if isinstance(variables, dict) else None
         if not isinstance(readiness, dict) or readiness.get("value") is not True:
             errors.append("public docs require bootstrapped accounts")
+    if any(field in plan and type(plan[field]) is not bool for field in ("errored", "complete")):
+        errors.append("invalid plan bookkeeping")
     if plan.get("errored") is True or plan.get("complete") is False:
         errors.append("plan is incomplete or errored")
     changes = plan.get("resource_changes")
     if not isinstance(changes, list):
         return errors + ["missing resource changes"]
+    if not changes and not creation_only:
+        errors.append("empty resource changes with managed prior state")
+    protected = {address for address, _ in TRY_SERVICES.values()}
+    addresses = Counter(resource.get("address") for resource in changes
+                        if isinstance(resource, dict) and resource.get("mode") == "managed" and
+                        isinstance(resource.get("address"), str) and resource["address"] in protected)
+    if any(count > 1 for count in addresses.values()):
+        errors.append("duplicate protected Try service")
     recoveries = sum(is_tainted_runner_replacement(resource) for resource in changes)
     if recoveries > 1:
         errors.append("multiple runner recoveries are forbidden")
@@ -635,6 +686,24 @@ def summary(plan, errors):
 
 def main():
     import argparse
+    import math
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("invalid JSON constant")
+
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("non-finite JSON number")
+        return result
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--try-traffic", choices=("any", "pinned"), default="any")
@@ -642,7 +711,10 @@ def main():
     args = parser.parse_args()
     try:
         with open(args.plan_json, encoding="utf-8") as source:
-            plan = json.load(source)
+            plan = json.load(source, object_pairs_hook=unique_object,
+                             parse_constant=invalid_constant, parse_float=finite_float)
+        if not isinstance(plan, dict):
+            raise ValueError("invalid plan")
         errors = check(plan, recovery_allow_tag=os.environ.get("GITHUB_EVENT_NAME") == "pull_request",
                        try_traffic=args.try_traffic)
         print(summary(plan, errors))

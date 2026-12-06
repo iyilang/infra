@@ -1,6 +1,6 @@
 mock_provider "google" {
   mock_data "google_service_account" {
-    defaults = { email = "iyi-try@iyi-lang.iam.gserviceaccount.com" }
+    defaults = { email = "other-runtime@iyi-lang.iam.gserviceaccount.com" }
   }
 }
 mock_provider "google-beta" {}
@@ -17,6 +17,11 @@ variables {
 
 run "release_resources" {
   command = plan
+
+  override_data {
+    target = data.google_service_account.runtime["iyi-try"]
+    values = { email = "iyi-try@iyi-lang.iam.gserviceaccount.com" }
+  }
 
   override_data {
     target = data.google_service_account.runtime["iyi-guides"]
@@ -43,7 +48,8 @@ run "release_resources" {
       one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).service_account == "iyi-try@iyi-lang.iam.gserviceaccount.com" &&
       one(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).scaling).max_instance_count == 1 &&
       one(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).containers).image == var.service_images["iyi-try"] &&
-      one([for env in one(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).containers).env : env.value if env.name == "RUNNER_URL"]) == ""
+      one([for env in one(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).containers).env : env.value if env.name == "RUNNER_URL"]) == "" &&
+      length(one([for env in one(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).containers).env : env.value_source if env.name == "RUNNER_URL"])) == 0
     )
     error_message = "The initial proof revision must use the Try account and image, max one instance, and an empty runner URL."
   }
@@ -140,5 +146,39 @@ run "blank_runner_image" {
   assert {
     condition     = length(google_cloud_run_v2_service.try_proof) == 0
     error_message = "A blank runner image must not create the proof service."
+  }
+}
+
+run "seed_proof_driver_state" {
+  command   = apply
+  state_key = "proof-driver"
+
+  module {
+    source = "./tests/fixtures/try_proof_driver"
+  }
+}
+
+run "proof_driver_state_preserved" {
+  command   = plan
+  state_key = "proof-driver"
+
+  override_data {
+    target = data.google_service_account.runtime["iyi-try"]
+    values = { email = "iyi-try@iyi-lang.iam.gserviceaccount.com" }
+  }
+
+  assert {
+    condition = (
+      one(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).containers).image == "us-central1-docker.pkg.dev/iyi-lang/iyi/try:previous" &&
+      one([for env in one(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].template).containers).env : env.value if env.name == "RUNNER_URL"]) == "https://driver.example" &&
+      try(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].traffic).revision, "") == "iyi-try-proof-00001" &&
+      try(one(google_cloud_run_v2_service.try_proof["iyi-try-proof"].traffic).tag, "") == "driver"
+    )
+    error_message = "Terraform must preserve the proof driver's template and traffic."
+  }
+
+  assert {
+    condition     = google_cloud_run_v2_service.try_proof["iyi-try-proof"].invoker_iam_disabled == false
+    error_message = "The plan must correct invoker IAM enforcement drift."
   }
 }

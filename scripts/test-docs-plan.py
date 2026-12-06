@@ -39,3 +39,20 @@ assert gate.check(before, docs_public=False) == ["invalid or unknown docs servic
 print("Readiness-true mocked first-create plan passes the plan policy; unknown Docs environment values are refused.")
 print("Docs creates: " + ", ".join(sorted(docs_creates)))
 print("Other mock creates: " + (", ".join(sorted(creates - docs_creates)) or "none"))
+
+
+def test_try_release_mock_plan():
+    result = subprocess.run(
+        ["terraform", "-chdir=terraform", "test", "-filter=tests/try_release.tftest.hcl", "-json", "-verbose", "-no-color"],
+        cwd=ROOT, capture_output=True, text=True)
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    assert result.returncode == 0, [e.get("@message") for e in events if e.get("type") in ("diagnostic", "test_run")] or result.stderr
+    plans = [event["test_plan"] for event in events
+             if event.get("type") == "test_plan" and event.get("@testrun") == "release_resources"]
+    assert len(plans) == 1, "expected exactly one initial Try release plan"
+    errors = gate.check(plans[0])
+    assert not errors, ("mock Try release plan rejected", errors)
+    print("The initial Try release mock plan passes the plan gate.")
+
+
+test_try_release_mock_plan()

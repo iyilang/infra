@@ -103,7 +103,7 @@ def validation_stoop_contract(body):
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py",
-            "test-try-rollout.py", "test-try-recover.py",
+            "test-try-rollout.py", "test-measure-try-platform.py", "test-try-recover.py",
         )],
         "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh",
     ]
@@ -354,6 +354,61 @@ proof_positions = [apply.find(phrase) for phrase in proof_order]
 require(all(position >= 0 for position in proof_positions) and proof_positions == sorted(proof_positions),
         "Try must be quarantined, privately deployed and proven before other Hosting deploys")
 require(public_release_contract(apply), "public gate, success conditions, or proof order is unsafe")
+
+def measurement_contract(body):
+    names = (
+        "Read Try platform measurement gate", "Pin Try platform probes",
+        "Create and check plan", "Perturb Try platform probes", "Apply checked plan",
+        "Measure Try platform and prepare proof", "Mint tag audience measurement token",
+        "Mint service audience measurement token", "Measure Try proof audiences",
+        "Restore Try platform probes", "Upload Try platform measurements",
+        "Prove private Try previews",
+    )
+    positions = [body.find(f"      - name: {name}\n") for name in names]
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        return False
+    measured = [step(body, name) for name in names if name not in (
+        "Create and check plan", "Apply checked plan", "Prove private Try previews")]
+    if not all(part and "continue-on-error: true" in part for part in measured):
+        return False
+    gate, pin, perturb, prepare, tag_auth, service_auth, proof, restore, upload = measured
+    checks = (
+        "if: ${{ hashFiles('deploy/try-measure.json') != '' }}" in gate,
+        "run: python3 scripts/measure-try-platform.py gate" in gate,
+        "steps.measure_gate.outcome == 'success'" in pin,
+        all("steps.measure_gate.outputs.run == 'true'" in part for part in measured[1:]),
+        "steps.measure_pin.outcome == 'success'" in perturb,
+        "steps.measure_perturb.outcome == 'success'" in prepare,
+        "steps.measure_prepare.outcome == 'success'" in tag_auth and
+        "steps.measure_prepare.outcome == 'success'" in service_auth,
+        "id_token_audience: ${{ steps.measure_prepare.outputs.tag }}" in tag_auth,
+        "id_token_audience: ${{ steps.measure_prepare.outputs.service }}" in service_auth,
+        "create_credentials_file: false" in tag_auth and "create_credentials_file: false" in service_auth,
+        "IYI_MEASURE_TAG_TOKEN: ${{ steps.measure_tag_auth.outputs.id_token }}" in proof,
+        "IYI_MEASURE_SERVICE_TOKEN: ${{ steps.measure_service_auth.outputs.id_token }}" in proof,
+        "steps.measure_tag_auth.outcome == 'success'" in proof and
+        "steps.measure_service_auth.outcome == 'success'" in proof,
+        "if: ${{ always() && steps.measure_gate.outputs.run == 'true' }}" in restore,
+        "if: ${{ always() && steps.measure_gate.outputs.run == 'true' }}" in upload,
+        "run: python3 scripts/measure-try-platform.py finish" in restore,
+        "path: ${{ runner.temp }}/iyi-try-measure-results.json" in upload,
+    )
+    return all(checks)
+
+
+require(measurement_contract(apply), "measurement steps must be gated, ordered, and always restore")
+for old, new in (
+    ("hashFiles('deploy/try-measure.json') != ''", "true"),
+    ("steps.measure_pin.outcome == 'success'", "true"),
+    ("steps.measure_perturb.outcome == 'success'", "true"),
+    ("id_token_audience: ${{ steps.measure_prepare.outputs.tag }}", "id_token_audience: wrong"),
+    ("if: ${{ always() && steps.measure_gate.outputs.run == 'true' }}",
+     "if: ${{ steps.measure_gate.outputs.run == 'true' }}"),
+    ("        id: measure_pin\n        if: ${{ steps.measure_gate.outcome == 'success' && steps.measure_gate.outputs.run == 'true' }}\n        continue-on-error: true\n",
+     "        id: measure_pin\n        if: ${{ steps.measure_gate.outcome == 'success' && steps.measure_gate.outputs.run == 'true' }}\n"),
+):
+    mutant = apply.replace(old, new, 1)
+    require(mutant != apply and not measurement_contract(mutant), f"measurement workflow must reject {old}")
 
 # Exercise the actual workflow step with both valid gate states and bad inputs.
 gate_step = step(apply, "Read the Try and Guides public gate")
@@ -672,7 +727,7 @@ for values, expected in (
 
 
 STATUS = re.compile(r"\b(?:success|failure|cancelled|always)\(\)")
-REFERENCE = re.compile(r"\b(?:success|failure|cancelled|always)\(\)|\b(?:env|steps|github|needs)\.[A-Za-z0-9_.-]+|\b[A-Za-z]+\(")
+REFERENCE = re.compile(r"\bhashFiles\('deploy/try-measure\.json'\)|\b(?:success|failure|cancelled|always)\(\)|\b(?:env|steps|github|needs)\.[A-Za-z0-9_.-]+|\b[A-Za-z]+\(")
 
 
 def step_condition(expression, values):
@@ -711,13 +766,15 @@ def step_condition(expression, values):
 
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true",
-                 try_ready="true", outputs_on_failure=()):
+                 try_ready="true", outputs_on_failure=(), measure="true", measure_file="present"):
     """Replay actual YAML step guards and outcome masking with injected step results."""
     failed, outcomes, outputs, ran = False, {}, {}, []
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
         "public_gate": {"public": public},
         "docs_gate": {"public": "false"},
+        "measure_gate": {"run": measure},
+        "measure_prepare": {"tag": "https://tag.example.run.app", "service": "https://service.example.run.app"},
         "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
         "docs_proof_auth": {"id_token": "fake-token"},
     }
@@ -732,6 +789,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         values = {"success()": not failed, "failure()": failed, "cancelled()": False, "always()": True}
         values.update({f"env.{key}": value for key, value in env.items()})
         values.update({f"steps.{key}.outcome": value for key, value in outcomes.items()})
+        values["hashFiles('deploy/try-measure.json')"] = measure_file
         for key, items in produced.items():
             values.setdefault(f"steps.{key}.outcome", "skipped")
             for item in items:
@@ -808,6 +866,21 @@ def scenarios_hold(text):
 
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
+
+# Measurement failures must not stop the deployment, and cleanup also runs if apply fails.
+for failure in ("measure_pin", "measure_perturb", "measure_prepare", "measure_tag_auth",
+                "measure_service_auth", "measure_proof"):
+    outcome, ran, _ = replay_apply(apply, (failure,))
+    require(outcome == "success" and "Restore Try platform probes" in ran and
+            "Upload Try platform measurements" in ran, f"measurement failure was not contained: {failure}")
+outcome, ran, _ = replay_apply(apply, ("Apply checked plan",))
+require(outcome == "failure" and "Restore Try platform probes" in ran and
+        "Upload Try platform measurements" in ran, "failed apply must still restore and publish measurements")
+for failed, kwargs in ((("measure_gate",), {}), ((), {"measure": "false"}), ((), {"measure_file": ""})):
+    outcome, ran, _ = replay_apply(apply, failed, **kwargs)
+    require(outcome == "success" and "Pin Try platform probes" not in ran and
+            "Perturb Try platform probes" not in ran and "Measure Try proof audiences" not in ran,
+            "missing, false, or malformed measurement gate must not mutate a service")
 state, output = replay(workflow, ("docs_proof_auth",), outputs_on_failure=("docs_proof_auth",))
 require(state == DOCS_FAILED and output["docs_auth"] == "failure" and output["docs_proof"] == "success",
         "an auth failure remains fatal to Docs even if it wrote a token and the proof succeeded")

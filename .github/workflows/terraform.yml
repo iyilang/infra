@@ -696,55 +696,11 @@ jobs:
           else
             python3 scripts/measure-try-platform.py restore
           fi
-      - name: Measure internal probe
-        id: measure_internal
-        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' }}
-        continue-on-error: true
-        run: python3 scripts/measure-try-platform.py measure_internal
       - name: Measure public probe
         id: measure_public
         if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' }}
         continue-on-error: true
         run: python3 scripts/measure-try-platform.py measure_public
-      - name: Prepare private proof measurement
-        id: measure_prepare
-        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' }}
-        continue-on-error: true
-        run: python3 scripts/measure-try-platform.py prepare
-      - name: Mint tag audience measurement token
-        id: measure_tag_auth
-        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' && steps.measure_prepare.outcome == 'success' }}
-        continue-on-error: true
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          project_id: ${{ vars.IYI_PROJECT_ID }}
-          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
-          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-          create_credentials_file: false
-          token_format: id_token
-          id_token_audience: ${{ steps.measure_prepare.outputs.tag }}
-          id_token_include_email: true
-      - name: Mint service audience measurement token
-        id: measure_service_auth
-        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' && steps.measure_prepare.outcome == 'success' }}
-        continue-on-error: true
-        uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          project_id: ${{ vars.IYI_PROJECT_ID }}
-          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
-          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-          create_credentials_file: false
-          token_format: id_token
-          id_token_audience: ${{ steps.measure_prepare.outputs.service }}
-          id_token_include_email: true
-      - name: Measure Try proof audiences
-        id: measure_proof
-        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' && steps.measure_prepare.outcome == 'success' && steps.measure_tag_auth.outcome == 'success' && steps.measure_service_auth.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          IYI_MEASURE_TAG_TOKEN: ${{ steps.measure_tag_auth.outputs.id_token }}
-          IYI_MEASURE_SERVICE_TOKEN: ${{ steps.measure_service_auth.outputs.id_token }}
-        run: python3 scripts/measure-try-platform.py measure
       - name: Prepare Try platform measurement artifact
         id: measure_report
         if: ${{ always() }}
@@ -764,7 +720,7 @@ jobs:
         id: measure_restore
         if: ${{ always() }}
         env:
-          IYI_MEASURE_STEP_OUTCOMES: "pin:${{ needs.apply.outputs.measure_pin_outcome }},perturb:${{ needs.apply.outputs.measure_perturb_outcome }},observe:${{ steps.measure_observe.outcome }},internal:${{ steps.measure_internal.outcome }},public:${{ steps.measure_public.outcome }},prepare:${{ steps.measure_prepare.outcome }},tag-auth:${{ steps.measure_tag_auth.outcome }},service-auth:${{ steps.measure_service_auth.outcome }},proof:${{ steps.measure_proof.outcome }},report:${{ steps.measure_report.outcome }},artifact:${{ steps.measure_upload.outcome }}"
+          IYI_MEASURE_STEP_OUTCOMES: "pin:${{ needs.apply.outputs.measure_pin_outcome }},perturb:${{ needs.apply.outputs.measure_perturb_outcome }},observe:${{ steps.measure_observe.outcome }},public:${{ steps.measure_public.outcome }},report:${{ steps.measure_report.outcome }},artifact:${{ steps.measure_upload.outcome }}"
         run: python3 scripts/measure-try-platform.py finish
 
   recover-failed-apply:

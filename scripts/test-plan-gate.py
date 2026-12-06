@@ -976,3 +976,64 @@ def test_duplicate_proof_invokers():
 test_review_cli_regressions()
 test_proof_independent_cap()
 test_duplicate_proof_invokers()
+
+
+def test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch():
+    before = {"name": "iyi-probe-public",
+              "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
+              "template": [{"containers": [{"image": "probe:test", "env": [
+                  {"name": "IYI_PROBE_EPOCH", "value": "1"},
+                  {"name": "PUBLIC_BASE_URL", "value": "https://iyi-probe.web.app"}]}]}]}
+    after = copy.deepcopy(before)
+    after["template"][0]["containers"][0]["env"][0]["value"] = "2"
+    candidate = plan("google_cloud_run_v2_service", ["update"], after, existing=True)
+    resource = candidate["resource_changes"][0]
+    resource["address"] = 'google_cloud_run_v2_service.services["iyi-probe-public"]'
+    resource["change"]["before"] = before
+    resource["change"]["after_unknown"] = {"traffic": False}
+    assert not module.check(candidate), "public probe epoch-only update must pass"
+    first_epoch = copy.deepcopy(candidate)
+    first_epoch["resource_changes"][0]["change"]["before"]["template"][0]["containers"][0]["env"].pop(0)
+    assert not module.check(first_epoch), "adding the first public probe epoch must pass"
+    computed_scaling = copy.deepcopy(candidate)
+    computed_change = computed_scaling["resource_changes"][0]["change"]
+    computed_change["before"]["scaling"] = computed_change["after"]["scaling"] = [{"min_instance_count": 0, "max_instance_count": 1}]
+    computed_change["after_unknown"]["scaling"] = [{"manual_instance_count": True}]
+    assert not module.check(computed_scaling), "computed manual count must not hide known min/max scaling"
+    computed_change["after_unknown"]["scaling"][0]["max_instance_count"] = True
+    assert module.check(computed_scaling), "unknown maximum scaling must fail"
+    moved = copy.deepcopy(candidate)
+    moved["resource_changes"][0]["change"]["after"]["traffic"][0]["percent"] = 0
+    assert module.check(moved), "public probe traffic changes must fail"
+    unknown = copy.deepcopy(candidate)
+    unknown["resource_changes"][0]["change"]["after_unknown"]["traffic"] = True
+    assert module.check(unknown), "unknown public probe traffic must fail"
+    unrelated = copy.deepcopy(candidate)
+    unrelated["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["env"][1]["value"] = "changed"
+    assert module.check(unrelated), "public probe epoch update must not change another template environment value"
+    ingress = copy.deepcopy(candidate)
+    ingress["resource_changes"][0]["change"]["after"]["ingress"] = "INGRESS_TRAFFIC_INTERNAL_ONLY"
+    assert module.check(ingress), "public probe epoch update must not change service ingress"
+    image = copy.deepcopy(candidate)
+    image["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]["image"] = "different:test"
+    assert module.check(image), "the apply plan must not combine the epoch with an image change"
+    assert not module.check(image, public_probe_allow_image_reference=True), "an advisory PR plan may contain an image reference"
+    with tempfile.TemporaryDirectory() as directory:
+        plan_path = Path(directory) / "public-probe-plan.json"
+        plan_path.write_text(json.dumps(image), encoding="utf-8")
+        for event, expected in (("push", 1), ("pull_request", 0)):
+            result = subprocess.run(["python3", str(path), str(plan_path)],
+                                    env=os.environ | {"GITHUB_EVENT_NAME": event},
+                                    capture_output=True, text=True)
+            assert result.returncode == expected, (event, result.returncode, result.stdout, result.stderr)
+    unknown_epoch = copy.deepcopy(candidate)
+    unknown_epoch["resource_changes"][0]["change"]["after_unknown"]["template"] = [
+        {"containers": [{"env": [{"value": True}, False]}]}]
+    assert module.check(unknown_epoch), "an unknown public probe epoch must fail"
+    unknown_other = copy.deepcopy(candidate)
+    unknown_other["resource_changes"][0]["change"]["after_unknown"]["template"] = [
+        {"containers": [{"env": [False, {"value": True}]}]}]
+    assert module.check(unknown_other), "an unknown non-epoch environment value must fail"
+
+
+test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch()

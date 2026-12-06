@@ -181,6 +181,66 @@ def known_traffic_mask(mask, traffic):
     return True
 
 
+def public_probe_epoch_errors(resource, change, after, allow_image_reference=False):
+    address = 'google_cloud_run_v2_service.services["iyi-probe-public"]'
+    if resource.get("address") != address and after.get("name") != "iyi-probe-public":
+        return []
+    if change.get("actions") not in (["update"], ["no-op"]):
+        return []
+    if resource.get("address") != address or after.get("name") != "iyi-probe-public":
+        return ["invalid public probe identity"]
+    before = change.get("before")
+    if not isinstance(before, dict):
+        return ["public probe update lacks prior state"]
+
+    def normalized_template(value):
+        template = copy.deepcopy(value.get("template"))
+        block = single_block(template)
+        containers = block.get("containers")
+        container = single_block(containers)
+        env = container.get("env", [])
+        if not block or not container or not isinstance(env, list):
+            return None, None, None
+        indices = [i for i, item in enumerate(env) if isinstance(item, dict) and item.get("name") == "IYI_PROBE_EPOCH"]
+        if len(indices) > 1:
+            return None, None, None
+        epoch = env[indices[0]].get("value") if indices else None
+        if indices and (not isinstance(epoch, str) or not epoch or env[indices[0]].get("value_source") not in (None, [])):
+            return None, None, None
+        container["env"] = [item for item in env if not isinstance(item, dict) or item.get("name") != "IYI_PROBE_EPOCH"]
+        if allow_image_reference:
+            container.pop("image", None)
+        return epoch, template, indices[0] if indices else None
+
+    old_epoch, old_template, _ = normalized_template(before)
+    new_epoch, new_template, index = normalized_template(after)
+    if old_template is None or new_template is None:
+        return ["invalid public probe template"]
+    if old_epoch == new_epoch:
+        return []
+    errors = []
+    unknown = change.get("after_unknown", {})
+    if not isinstance(unknown, dict):
+        return ["invalid public probe unknown mask"]
+    traffic, after_traffic = before.get("traffic"), after.get("traffic")
+    if (not valid_traffic(traffic) or not valid_traffic(after_traffic) or len(traffic) != 1 or
+            traffic[0].get("percent") != 100 or traffic[0].get("tag") or traffic != after_traffic or
+            not known_traffic_mask(unknown.get("traffic", False), after_traffic)):
+        errors.append("public probe epoch change must preserve known untagged traffic at 100 percent")
+    config_fields = ("name", "project", "location", "ingress", "invoker_iam_disabled",
+                     "labels", "annotations", "deletion_protection")
+    if (any(before.get(field) != after.get(field) or unknown_at(unknown, field) for field in config_fields) or
+            before.get("scaling") != after.get("scaling") or
+            any(unknown_at(unknown, "scaling", 0, field) for field in
+                ("min_instance_count", "max_instance_count", "scaling_mode"))):
+        errors.append("public probe epoch change must not alter other service configuration")
+    if (not new_epoch or index is None or
+            unknown_at(unknown, "template", 0, "containers", 0, "env") or
+            old_template != new_template):
+        errors.append("public probe template change must only update its epoch")
+    return errors
+
+
 def try_service_errors(resource, change, after, traffic_mode):
     """Keep revision routing and the private proof boundary safe at plan time."""
     before = change.get("before")
@@ -402,7 +462,8 @@ def check_docs_service(resource, after, change, public):
     return errors
 
 
-def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False, docs_public=None, try_traffic="any"):
+def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False,
+          public_probe_allow_image_reference=False, docs_public=None, try_traffic="any"):
     if try_traffic not in ("any", "pinned"):
         return ["invalid Try traffic mode"]
     if database_provision is None:
@@ -490,6 +551,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 errors.append("Cloud Run resource outside the iyi namespace")
             if kind == "google_cloud_run_v2_service":
                 errors.extend(try_service_errors(resource, change, after, try_traffic))
+                errors.extend(public_probe_epoch_errors(resource, change, after, public_probe_allow_image_reference))
                 if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
                         after.get("name") == "iyi-docs"):
                     errors.extend(check_docs_service(resource, after, change, docs_public))
@@ -715,7 +777,8 @@ def main():
                              parse_constant=invalid_constant, parse_float=finite_float)
         if not isinstance(plan, dict):
             raise ValueError("invalid plan")
-        errors = check(plan, recovery_allow_tag=os.environ.get("GITHUB_EVENT_NAME") == "pull_request",
+        is_pr = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        errors = check(plan, recovery_allow_tag=is_pr, public_probe_allow_image_reference=is_pr,
                        try_traffic=args.try_traffic)
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):

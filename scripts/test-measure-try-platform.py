@@ -67,12 +67,13 @@ class FakeCloud:
             raise RuntimeError("lost operation response")
 
     def apply_plan(self):
-        item = self.services[m.INTERNAL]
-        old = item["latestCreatedRevision"]
-        item["latestCreatedRevision"] = item["latestReadyRevision"] = m.INTERNAL + "-new"
-        item["traffic"] = [m.pinned(old)]
-        item["trafficStatuses"] = [{"revision": old, "percent": 100}]
-        item["etag"] = str(int(item["etag"]) + 1)
+        for name in (m.INTERNAL, m.PUBLIC):
+            item = self.services[name]
+            old = item["latestCreatedRevision"]
+            item["latestCreatedRevision"] = item["latestReadyRevision"] = name + "-new"
+            item["traffic"] = [m.pinned(old)]
+            item["trafficStatuses"] = [{"revision": old, "percent": 100}]
+            item["etag"] = str(int(item["etag"]) + 1)
 
 
 class PersistentCloud(FakeCloud):
@@ -183,7 +184,6 @@ class MeasureTests(unittest.TestCase):
     def test_allowlist_guards_all_service_reads_and_writes(self):
         for name in ("iyi-try", "iyi-guides", "iyi-docs", "iyi-try-runner", "iyi-probe-internal/../iyi-try", ""):
             for action in (lambda: self.cloud.service(name), lambda: self.cloud.settle(name),
-                           lambda: self.cloud.revisions(name),
                            lambda: self.cloud.patch(name, {"traffic": [m.latest()]}, "1"),
                            lambda: self.cloud.stale_write(name, {"customAudiences": []}, "1")):
                 with self.subTest(name=name), self.assertRaises(m.MeasurementError):
@@ -281,7 +281,7 @@ class MeasureTests(unittest.TestCase):
 
         with patch.object(m.urllib.request, "build_opener", return_value=Opener()), \
              patch.object(subprocess, "run", side_effect=safe_subprocess):
-            self.driver.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "true")
+            self.driver.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
             self.driver.run("measure_internal")
             self.driver.run("measure_public")
             service_url, tag_url = self.driver.run("prepare")
@@ -293,16 +293,17 @@ class MeasureTests(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
             self.driver.finish()
         report = json.loads(self.report.read_text())
-        for name in ("M1", "M2", "M3", "M4", "M5", "M6", "restore"):
+        for name in ("M1", "M3", "M4", "M5", "M6", "restore"):
             self.assertEqual(report[name]["result"], "PASS", (name, report[name]))
             self.assertIn("| " + name + " | PASS |", summary.read_text())
+        self.assertEqual(report["M2"]["result"], "NOT_REPEATED")
         self.assertEqual({name for name, _ in self.raw_cloud.calls}, set(m.ALLOWED))
         tagged_public = [fields["traffic"] for name, fields in self.raw_cloud.calls
                          if name == m.PUBLIC and "traffic" in fields and
                          any(target.get("tag") for target in fields["traffic"])]
         self.assertEqual(len(tagged_public), 1)
         tagged = next(target for target in tagged_public[0] if target.get("tag"))
-        self.assertEqual((tagged["revision"], tagged["percent"]), (m.PUBLIC + "-older", 0))
+        self.assertEqual((tagged["revision"], tagged["percent"]), (m.PUBLIC + "-old", 0))
         self.assertTrue(any(auth == "Bearer " + tag_token for _, auth in seen))
         for path in (self.state, self.report, summary):
             self.assertNotIn(tag_token, path.read_text())
@@ -397,7 +398,7 @@ class MeasureTests(unittest.TestCase):
         plan_path.write_text(json.dumps(value), encoding="utf-8")
         self.driver.run("perturb", plan_path)
         self.assertEqual(json.loads(self.report.read_text())["M1"]["result"], "FAIL")
-        self.assertEqual(json.loads(self.report.read_text())["M2"]["result"], "UNMEASURED")
+        self.assertEqual(json.loads(self.report.read_text())["M2"]["result"], "NOT_REPEATED")
         self.raw_cloud.apply_plan()
         self.driver.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "false", "false")
         self.driver.run("measure_internal")
@@ -410,7 +411,7 @@ class MeasureTests(unittest.TestCase):
         for name in ("M3", "M4", "M5", "M6"):
             self.assertEqual(report[name]["result"], "PASS", (name, report[name]))
         self.assertEqual(report["M1"]["result"], "FAIL")
-        self.assertEqual(report["M2"]["result"], "UNMEASURED")
+        self.assertEqual(report["M2"]["result"], "NOT_REPEATED")
         self.assert_restored()
 
 
@@ -460,10 +461,10 @@ class MeasureTests(unittest.TestCase):
         item = self.raw_cloud.services[m.PUBLIC]
         item["traffic"].append(m.pinned(m.PUBLIC + "-older", 0, "foreign"))
         item["trafficStatuses"].append({"revision": m.PUBLIC + "-older", "percent": 0, "tag": "foreign"})
-        self.driver.record("M3", False, "etag write was accepted")
+        self.driver.record("M1", False, "pin changed")
         with self.assertRaises(m.MeasurementError) as result:
             self.driver.finish()
-        self.assertIn("M3", str(result.exception))
+        self.assertIn("M1", str(result.exception))
         self.assertIn(m.PUBLIC + ": foreign tag", str(result.exception))
         self.assertEqual(json.loads(self.report.read_text())["restore"]["result"], "FAIL")
 
@@ -509,6 +510,126 @@ class MeasureTests(unittest.TestCase):
         self.assert_restored()
         for item in self.raw_cloud.services.values():
             self.assertNotIn(m.OWNER, item.get("annotations", {}))
+
+    def test_m1_pin_survival_does_not_depend_on_service_latest_ready(self):
+        item = service(m.INTERNAL)
+        item["latestCreatedRevision"] = m.INTERNAL + "-new"
+        item["latestReadyRevision"] = m.INTERNAL + "-old"
+        passed, detail = m.observed_new_revision(m.INTERNAL + "-old", m.INTERNAL + "-old", item)
+        self.assertTrue(passed)
+        self.assertIn(m.INTERNAL + "-new", detail)
+        self.assertIn(m.INTERNAL + "-old", detail)
+        self.assertIn("readiness not measured", detail)
+
+    def test_cloud_error_reports_safe_operation_status_and_permission(self):
+        secret = "bearer-body-sensitive-canary"
+        with patch.object(self.raw_cloud, "settle", side_effect=m.rollout.CloudError(secret, 403)):
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                with self.assertRaises(m.rollout.CloudError) as error:
+                    self.cloud.settle(m.PUBLIC)
+        text = str(error.exception) + stderr.getvalue()
+        self.assertIn("GET", text)
+        self.assertIn(m.PUBLIC, text)
+        self.assertIn("403", text)
+        self.assertIn("run.services.get", text)
+        self.assertNotIn(secret, text)
+
+    def test_all_cloud_error_paths_redact_response_text(self):
+        secret = "response-body-sensitive-canary"
+        cases = (
+            ("service", lambda: self.cloud.service(m.PUBLIC), "GET service", "run.services.get"),
+            ("patch", lambda: self.cloud.patch(m.PUBLIC, {"traffic": [m.latest()]}, "1"), "PATCH service", "run.services.update"),
+            ("wait_operation", lambda: self.cloud.wait_operation("operation"), "GET Cloud Run operation", "run.operations.get"),
+        )
+        for method, invoke, operation, permission in cases:
+            with self.subTest(method=method), patch.object(self.raw_cloud, method, side_effect=m.rollout.CloudError(secret, 403)):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), self.assertRaises(m.rollout.CloudError) as result:
+                    invoke()
+                text = str(result.exception) + stderr.getvalue()
+                self.assertIn(operation, text)
+                self.assertIn("403", text)
+                self.assertIn(permission, text)
+                self.assertNotIn(secret, text)
+
+    def test_missing_public_read_permission_is_unmeasured(self):
+        self.driver.state = {"public_previous": m.PUBLIC + "-old", "public_latest": m.PUBLIC + "-new"}
+        with patch.object(self.raw_cloud, "settle", side_effect=m.rollout.CloudError("opaque", 403)):
+            self.driver.measure_public()
+        value = json.loads(self.report.read_text())["M6"]
+        self.assertEqual(value["result"], "UNMEASURED")
+        self.assertIn("run.services.get", value["detail"])
+        self.assertIn("403", value["detail"])
+
+    def test_missing_public_write_or_operation_permission_is_unmeasured(self):
+        for method, permission in (("patch", "run.services.update"), ("wait_operation", "run.operations.get")):
+            with self.subTest(method=method):
+                self.driver.state = {"public_previous": m.PUBLIC + "-old", "public_latest": m.PUBLIC + "-old"}
+                with patch.object(self.raw_cloud, method, side_effect=m.rollout.CloudError("opaque", 403)):
+                    self.driver.measure_public()
+                value = json.loads(self.report.read_text())["M6"]
+                self.assertEqual(value["result"], "UNMEASURED")
+                self.assertIn(permission, value["detail"])
+                self.assertIn("403", value["detail"])
+                self.assertEqual(self.driver.restore(), [])
+
+    def test_observer_records_missing_internal_permission_before_cleanup(self):
+        original = self.raw_cloud.settle
+        def restricted(name):
+            if name == m.INTERNAL:
+                raise m.rollout.CloudError("private-body-canary", 403)
+            return original(name)
+        with patch.object(self.raw_cloud, "settle", side_effect=restricted):
+            with self.assertRaises(m.MeasurementError):
+                self.driver.observe(m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
+        result = json.loads(self.report.read_text())["M1"]
+        self.assertEqual(result["result"], "UNMEASURED")
+        self.assertIn("run.services.get", result["detail"])
+        self.assertNotIn("private-body-canary", result["detail"])
+
+    def test_observer_refuses_a_foreign_public_owner(self):
+        self.driver.run("pin")
+        self.raw_cloud.apply_plan()
+        self.raw_cloud.services[m.PUBLIC]["annotations"][m.OWNER] = "999-1"
+        with self.assertRaises(m.MeasurementError):
+            self.driver.observe(m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
+        result = json.loads(self.report.read_text())["M6"]
+        self.assertEqual(result["result"], "UNMEASURED")
+        self.assertIn("ownership", result["detail"])
+
+    def test_m6_uses_only_public_service_revision_fields(self):
+        self.driver.run("pin")
+        self.raw_cloud.apply_plan()
+        public = self.raw_cloud.services[m.PUBLIC]
+        public["latestCreatedRevision"] = public["latestReadyRevision"] = m.PUBLIC + "-new"
+        fresh = m.Measurement(self.cloud, self.root / "new-state.json", self.root / "new-results.json")
+        fresh.run("observe", m.INTERNAL + "-old", m.INTERNAL + "-old", "true", "false")
+        with (patch.object(self.raw_cloud, "revisions", side_effect=AssertionError("revision API called")),
+              patch.object(m, "probe_status", side_effect=[200, 404])):
+            fresh.run("measure_public")
+        self.assertEqual(json.loads(fresh.report_path.read_text())["M6"]["result"], "PASS")
+        public_tags = [fields["traffic"] for name, fields in self.raw_cloud.calls
+                       if name == m.PUBLIC and "traffic" in fields and
+                       any(target.get("tag") for target in fields["traffic"])]
+        tagged = next(target for target in public_tags[-1] if target.get("tag"))
+        self.assertEqual((tagged["revision"], tagged["percent"]), (m.PUBLIC + "-old", 0))
+        self.assertEqual(self.raw_cloud.service(m.PUBLIC)["trafficStatuses"][0]["revision"], m.PUBLIC + "-new")
+
+    def test_settled_post_plan_tag_does_not_repeat_a_cloud_write(self):
+        self.driver.run("pin")
+        plan_path = self.root / "plan.json"
+        plan_path.write_text(json.dumps(plan(m.INTERNAL + "-old")), encoding="utf-8")
+        previous_calls = len(self.raw_cloud.calls)
+        self.driver.run("perturb", plan_path)
+        self.assertEqual(len(self.raw_cloud.calls), previous_calls)
+        self.assertEqual(self.driver.restore(), [])
+
+    def test_settled_measurements_do_not_repeat_cloud_writes(self):
+        workflow = (ROOT / ".github/workflows/terraform.yml").read_text()
+        measure = workflow.split("\n  measure:\n", 1)[1].split("\n  recover-failed-apply:\n", 1)[0]
+        for name in ("Measure internal probe", "Prepare private proof measurement", "Measure Try proof audiences"):
+            self.assertNotIn(name, measure)
 
     def test_workflow_isolates_measurement_from_release_recovery(self):
         workflow = (ROOT / ".github/workflows/terraform.yml").read_text()

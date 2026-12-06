@@ -24,8 +24,8 @@ locals {
       IYI_WEB_ENV = "production"
       ROBOTS      = "noindex"
     } }
-    iyi-probe-public   = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-probe", args = [], env = {} }
-    iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe", args = [], env = { IYI_PROBE_EPOCH = "1" } }
+    iyi-probe-public   = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-probe", args = [], env = { IYI_PROBE_EPOCH = "2" } }
+    iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe", args = [], env = { IYI_PROBE_EPOCH = "2" } }
   }
 
   enabled_services = {

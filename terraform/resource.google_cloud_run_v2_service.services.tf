@@ -18,6 +18,13 @@ resource "google_cloud_run_v2_service" "services" {
     max_instance_request_concurrency = each.key == "iyi-docs" ? 20 : null
     timeout                          = "60s"
 
+    dynamic "scaling" {
+      for_each = contains(["iyi-try", "iyi-guides"], each.key) ? [1] : []
+      content {
+        max_instance_count = each.value.max_instances
+      }
+    }
+
     dynamic "volumes" {
       for_each = contains(keys(local.service_database), each.key) ? [1] : []
       content {

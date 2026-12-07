@@ -94,15 +94,18 @@ if [[ "$closed_context" == true ]]; then
   exit 0
 fi
 
-# With both flags enabled, an empty mode means this run started no transaction.
-# Reconciliation owns any interrupted earlier transaction.
-if [[ -z "$mode" ]]; then
+# With both flags enabled and no mode, classification never wrote one. In-job, nothing this run
+# started can exist: reconciliation owns any earlier interrupted transaction, so this is a
+# GCS-free no-op. Standalone recovery cannot see the mode its apply job lost, so it asks the
+# driver: an owned record rolls back, a missing record is a no-op, and an unreadable or
+# foreign record fails closed without writes.
+if [[ -z "$mode" && ${#job[@]} -eq 0 ]]; then
   printf '%s\n' '{"quarantine":false,"reason":"no transaction started by this run","unverifiable":[]}'
   exit 0
 fi
 
-# Zero-downtime context: the own record rolls back without a main-tip check. A
-# quarantine verdict then goes through contain, which checks main only under --job.
+# Driver context: the own record rolls back without a main-tip check. A quarantine verdict
+# then goes through contain, which checks main only under --job.
 tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iyi-try-recover.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 verdict="$tmp/verdict.json"

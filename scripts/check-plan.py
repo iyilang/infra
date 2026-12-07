@@ -246,6 +246,54 @@ def public_probe_epoch_errors(resource, change, after, allow_image_reference=Fal
     return errors
 
 
+def release_epoch_environment_errors(changes):
+    """When an epoch changes, reject other Try environment changes in the plan."""
+    addresses = {TRY_SERVICES[name][0] for name in ("iyi-try", "iyi-guides", "iyi-try-runner")}
+    services = []
+    epoch_changed = False
+    for resource in changes:
+        if not isinstance(resource, dict) or resource.get("mode") != "managed" or resource.get("address") not in addresses:
+            continue
+        change = resource.get("change")
+        if not isinstance(change, dict) or change.get("actions") not in (["update"], ["no-op"]):
+            continue
+        environments = []
+        for side in ("before", "after"):
+            value = change.get(side)
+            template = single_block(value.get("template")) if isinstance(value, dict) else {}
+            container = single_block(template.get("containers"))
+            env = container.get("env", [])
+            environments.append(env)
+        services.append((change, environments))
+        for env in environments:
+            if not isinstance(env, list):
+                break
+        else:
+            epochs = [[item for item in env if isinstance(item, dict) and item.get("name") == "IYI_RELEASE_EPOCH"]
+                      for env in environments]
+            epoch_changed |= epochs[0] != epochs[1]
+    if not epoch_changed:
+        return []
+    for change, environments in services:
+        if unknown_at(change.get("after_unknown", {}), "template", "containers", "env"):
+            return ["unknown Try environment during release epoch change"]
+        others = []
+        for env in environments:
+            if not isinstance(env, list) or any(not isinstance(item, dict) or not isinstance(item.get("name"), str) for item in env):
+                return ["invalid Try environment during release epoch change"]
+            names = [item["name"] for item in env]
+            if len(names) != len(set(names)):
+                return ["duplicate Try environment during release epoch change"]
+            epochs = [item for item in env if item["name"] == "IYI_RELEASE_EPOCH"]
+            if any(not isinstance(item.get("value"), str) or not item["value"].strip() or
+                   item.get("value_source") not in (None, []) for item in epochs):
+                return ["invalid Try release epoch"]
+            others.append(sorted((json.dumps(item, sort_keys=True) for item in env if item["name"] != "IYI_RELEASE_EPOCH")))
+        if others[0] != others[1]:
+            return ["other Try environment changes forbidden during release epoch change"]
+    return []
+
+
 def try_service_errors(resource, change, after, traffic_mode):
     """Keep revision routing and the private proof boundary safe at plan time."""
     before = change.get("before")
@@ -512,6 +560,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         return errors + ["missing resource changes"]
     if not changes and not creation_only:
         errors.append("empty resource changes with managed prior state")
+    errors.extend(release_epoch_environment_errors(changes))
     protected = {address for address, _ in TRY_SERVICES.values()} | {'google_cloud_run_v2_service.services["iyi-probe-public"]'}
     addresses = Counter(resource.get("address") for resource in changes
                         if isinstance(resource, dict) and resource.get("mode") == "managed" and

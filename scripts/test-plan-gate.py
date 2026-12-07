@@ -713,6 +713,40 @@ def test_pinned_requires_one_untagged_revision():
             assert not module.check(candidate, try_traffic="pinned"), (name, action)
 
 
+def test_release_epoch_only_changes_epoch_environment():
+    names = ("iyi-try", "iyi-guides", "iyi-try-runner")
+    candidate = release_plan(names[0])
+    for name in names[1:]:
+        candidate["resource_changes"].extend(release_plan(name)["resource_changes"])
+    for resource in candidate["resource_changes"]:
+        change = resource["change"]
+        change["after"]["template"][0]["containers"][0].setdefault("env", []).append(
+            {"name": "IYI_RELEASE_EPOCH", "value": "1"})
+    for mode in ("pinned", "any"):
+        assert not module.check(candidate, try_traffic=mode), mode
+        for index, name in enumerate(names):
+            mutated = copy.deepcopy(candidate)
+            env = mutated["resource_changes"][index]["change"]["after"]["template"][0]["containers"][0]["env"]
+            env.append({"name": "UNRELATED", "value": "changed"})
+            assert module.check(mutated, try_traffic=mode), (name, mode, "other env")
+            mutated = copy.deepcopy(candidate)
+            mutated["resource_changes"][index]["change"]["after_unknown"] = {
+                "template": [{"containers": [{"env": True}]}]}
+            assert module.check(mutated, try_traffic=mode), (name, mode, "unknown env")
+            mutated = copy.deepcopy(candidate)
+            env = mutated["resource_changes"][index]["change"]["after"]["template"][0]["containers"][0]["env"]
+            env.append({"name": "IYI_RELEASE_EPOCH", "value": "2"})
+            assert module.check(mutated, try_traffic=mode), (name, mode, "duplicate epoch")
+    mixed = copy.deepcopy(candidate)
+    change = mixed["resource_changes"][0]["change"]
+    change["after"]["template"][0]["containers"][0]["env"].pop()
+    change["after"]["template"][0]["containers"][0]["env"].append({"name": "UNRELATED", "value": "changed"})
+    assert module.check(mixed, try_traffic="pinned"), "epoch in another service must guard this environment"
+
+
+test_release_epoch_only_changes_epoch_environment()
+
+
 def test_default_latest_and_cli_mode():
     candidate = release_plan("iyi-try")
     change = candidate["resource_changes"][0]["change"]

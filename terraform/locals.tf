@@ -14,15 +14,17 @@ locals {
       RUNNER_AUTH          = "metadata"
       GUIDES_URL           = var.try_accounts_ready ? lookup(var.public_base_urls, "iyi-guides", google_firebase_hosting_site.sites["iyi-guides"].default_url) : ""
       IYI_WEB_ENV          = "production"
+      IYI_RELEASE_EPOCH    = "1"
       DAILY_RUNNER_SECONDS = tostring(var.try_daily_runner_seconds)
       RUNNER_SLOTS         = "1"
       ROBOTS_MODE          = "noindex"
       BLOCKLIST            = ""
     } }
     iyi-guides = { site = "iyi-guides", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-guides", args = [], env = {
-      TRY_URL     = var.try_accounts_ready ? lookup(var.public_base_urls, "iyi-try", google_firebase_hosting_site.sites["iyi-try"].default_url) : ""
-      IYI_WEB_ENV = "production"
-      ROBOTS      = "noindex"
+      TRY_URL           = var.try_accounts_ready ? lookup(var.public_base_urls, "iyi-try", google_firebase_hosting_site.sites["iyi-try"].default_url) : ""
+      IYI_WEB_ENV       = "production"
+      IYI_RELEASE_EPOCH = "1"
+      ROBOTS            = "noindex"
     } }
     iyi-probe-public   = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-probe", args = [], env = { IYI_PROBE_EPOCH = "2" } }
     iyi-probe-internal = { site = "iyi-probe", ingress = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER", max_instances = 1, account = "iyi-probe", args = [], env = { IYI_PROBE_EPOCH = "2" } }

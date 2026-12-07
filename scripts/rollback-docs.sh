@@ -39,6 +39,51 @@ if ! gcloud run services update iyi-docs --project=iyi-lang --region=us-central1
   echo 'Could not restore Docs invoker checks.' >&2
   failed=1
 fi
+
+# Enabling invoker checks does not revoke unmanaged public IAM grants.
+valid_policy() {
+  jq -es 'length == 1 and (.[0] |
+    type == "object" and
+    ((has("bindings") | not) or (.bindings | type == "array")) and
+    all(.bindings[]?; type == "object" and (.role | type == "string") and
+      (.members | type == "array" and all(.[]; type == "string"))))
+  ' <<<"$1" >/dev/null 2>&1
+}
+if ! policy=$(gcloud run services get-iam-policy iyi-docs --project=iyi-lang --region=us-central1 --format=json) ||
+    ! valid_policy "$policy"; then
+  echo 'Cannot read a valid Docs IAM policy.' >&2
+  failed=1
+else
+  protected=$(jq -c '[.bindings[]? | select(.role == "roles/run.invoker") |
+    (.condition // null) as $condition | .members[] |
+    select(. != "allUsers" and . != "allAuthenticatedUsers") |
+    {member: ., condition: $condition}] | unique' <<<"$policy")
+  for member in allUsers allAuthenticatedUsers; do
+    if jq -e --arg member "$member" 'any(.bindings[]?;
+      .role == "roles/run.invoker" and any(.members[]; . == $member))' <<<"$policy" >/dev/null; then
+      if ! gcloud run services remove-iam-policy-binding iyi-docs --project=iyi-lang --region=us-central1 \
+          --role=roles/run.invoker --member="$member" --all --quiet >/dev/null; then
+        echo "Could not revoke the Docs $member invoker grant." >&2
+        failed=1
+      fi
+    fi
+  done
+  if ! after_policy=$(gcloud run services get-iam-policy iyi-docs --project=iyi-lang --region=us-central1 --format=json) ||
+      ! valid_policy "$after_policy"; then
+    echo 'Cannot reread a valid Docs IAM policy.' >&2
+    failed=1
+  elif ! jq -e --argjson protected "$protected" '
+    [.bindings[]? | select(.role == "roles/run.invoker") |
+      (.condition // null) as $condition | .members[] | {member: ., condition: $condition}] as $entries |
+    [$entries[].member] as $members |
+    (($members | index("allUsers")) == null) and
+    (($members | index("allAuthenticatedUsers")) == null) and
+    all($protected[]; . as $entry | ($entries | index($entry)) != null)
+  ' <<<"$after_policy" >/dev/null; then
+    echo 'Docs IAM still has a broad invoker or lost an existing invoker.' >&2
+    failed=1
+  fi
+fi
 if ! jq -e '.hosting.site == "iyi-docs" and .hosting.public == "empty" and
   (.hosting.rewrites // []) == [] and (.hosting.redirects // []) == []' hosting/docs-private.firebase.json >/dev/null; then
   echo 'Refusing an unsafe private Docs Hosting config.' >&2

@@ -292,6 +292,7 @@ docs = {
     "location": "us-central1",
     "ingress": "INGRESS_TRAFFIC_ALL",
     "invoker_iam_disabled": False,
+    "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100, "revision": "", "tag": ""}],
     "scaling": [{"min_instance_count": 0, "max_instance_count": 2}],
     "template": [{
         "service_account": "iyi-docs@iyi-lang.iam.gserviceaccount.com",
@@ -356,9 +357,30 @@ public_docs = copy.deepcopy(docs)
 public_docs["invoker_iam_disabled"] = True
 candidate = docs_service(public_docs)
 assert module.check(candidate), "the committed private gate must reject disabled invoker IAM"
-assert module.check(candidate, docs_public=True), "public requires account readiness in the plan"
-candidate["variables"] = {"docs_accounts_ready": {"value": True}}
-assert module.check(candidate, docs_public=True), "public mode must reject an incomplete Docs plan"
+fixture_spec = importlib.util.spec_from_file_location("docs_public_fixture", path.with_name("test-docs-public-plan.py"))
+fixture = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(fixture)
+complete = fixture.valid_plan()
+assert not _check(complete, docs_public=True, docs_image=fixture.IMAGE), "complete public baseline must pass"
+for readiness in (False, None, "missing"):
+    candidate = copy.deepcopy(complete)
+    if readiness == "missing":
+        del candidate["variables"]["docs_accounts_ready"]
+    else:
+        candidate["variables"]["docs_accounts_ready"]["value"] = readiness
+    errors = _check(candidate, docs_public=True, docs_image=fixture.IMAGE)
+    assert errors == ["public docs require bootstrapped accounts"], (readiness, errors)
+
+# This is a negative control for the test, not a replacement policy.
+source = path.read_text(encoding="utf-8")
+predicate = 'if not isinstance(readiness, dict) or readiness.get("value") is not True:'
+mutated = source.replace(predicate, "if False:", 1)
+assert mutated != source, "readiness mutation did not apply"
+namespace = {"__name__": "mutated_check_plan", "__file__": str(path)}
+exec(compile(mutated, str(path), "exec"), namespace)
+assert not namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE), \
+    "removing readiness must admit this otherwise valid public plan"
+print("mutation detected: removing public Docs readiness admits an unready complete plan")
 assert module.check(docs_service(docs), docs_public=True), "public mode must match the service IAM setting"
 
 docs_invoker = {**invoker, "name": "iyi-docs",

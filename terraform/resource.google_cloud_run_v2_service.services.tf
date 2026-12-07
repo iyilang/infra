@@ -12,6 +12,14 @@ resource "google_cloud_run_v2_service" "services" {
     max_instance_count = each.value.max_instances
   }
 
+  dynamic "traffic" {
+    for_each = each.key == "iyi-docs" ? [1] : []
+    content {
+      type    = "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST"
+      percent = 100
+    }
+  }
+
   template {
     # The baked renderer was measured at 20 concurrent requests; do not use the higher Cloud Run default.
     service_account                  = data.google_service_account.runtime[each.value.account].email

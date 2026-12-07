@@ -182,6 +182,16 @@ def known_traffic_mask(mask, traffic):
     return True
 
 
+def latest_docs_traffic(traffic):
+    """Only the untagged latest revision may serve Docs."""
+    if not isinstance(traffic, list) or len(traffic) != 1 or not isinstance(traffic[0], dict):
+        return False
+    target = traffic[0]
+    return (target.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST" and
+            type(target.get("percent")) is int and target["percent"] == 100 and
+            target.get("revision") in (None, "") and target.get("tag") in (None, ""))
+
+
 def public_probe_epoch_errors(resource, change, after, allow_image_reference=False):
     address = 'google_cloud_run_v2_service.services["iyi-probe-public"]'
     if resource.get("address") != address and after.get("name") != "iyi-probe-public":
@@ -400,6 +410,13 @@ def check_docs_service(resource, after, change, public, approved_image):
                 ("name", "project", "location", "ingress", "invoker_iam_disabled")) or
             after.get("invoker_iam_disabled") is not public):
         errors.append("docs invoker setting must match the committed public gate")
+    before = change.get("before")
+    traffic = after.get("traffic")
+    if (not latest_docs_traffic(traffic) or
+            not isinstance(unknown, dict) or not known_traffic_mask(unknown.get("traffic", False), traffic) or
+            (before is not None and (not isinstance(before, dict) or not latest_docs_traffic(before.get("traffic")))) or
+            (before is None and change.get("actions") != ["create"])):
+        errors.append("docs traffic must be known and route 100 percent to the untagged latest revision")
     try:
         scaling = after["scaling"]
         template = after["template"]
@@ -529,6 +546,8 @@ def docs_resource_errors(plan, changes, approved_image):
                 image = values["template"][0]["containers"][0]["image"]
                 if not isinstance(approved_image, str) or not approved_image.strip() or image != approved_image:
                     raise ValueError("unexpected planned image")
+                if not latest_docs_traffic(values.get("traffic")):
+                    raise ValueError("unexpected planned Docs traffic")
     except (OSError, KeyError, IndexError, TypeError, AttributeError, ValueError):
         return ["public docs require the complete unique planned resource set"]
     return []

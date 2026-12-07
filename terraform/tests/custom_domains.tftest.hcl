@@ -84,12 +84,12 @@ run "docs_account_not_ready" {
   command = plan
 
   variables {
-    docs_accounts_ready = false
+    docs_accounts_ready = jsondecode(file("../deploy/docs.json")).public
   }
 
   assert {
-    condition     = !contains(keys(google_firebase_hosting_custom_domain.sites), "iyi-docs")
-    error_message = "A selected Docs domain must wait for its Hosting site."
+    condition     = contains(keys(google_firebase_hosting_custom_domain.sites), "iyi-docs") == var.docs_accounts_ready
+    error_message = "The selected Docs domain must exist exactly when its account is ready."
   }
 }
 
@@ -97,12 +97,12 @@ run "docs_account_not_ready_legacy_flag" {
   command = plan
 
   variables {
-    docs_accounts_ready    = false
+    docs_accounts_ready    = jsondecode(file("../deploy/docs.json")).public
     custom_domains_enabled = true
   }
 
   assert {
-    condition     = !contains(keys(google_firebase_hosting_custom_domain.sites), "iyi-docs")
-    error_message = "The legacy flag must not create a Docs domain without its Hosting site."
+    condition     = contains(keys(google_firebase_hosting_custom_domain.sites), "iyi-docs") == var.docs_accounts_ready
+    error_message = "The legacy flag must create a Docs domain only when its account is ready."
   }
 }

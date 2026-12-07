@@ -1,6 +1,10 @@
 mock_provider "google" {}
 mock_provider "google-beta" {}
 
+variables {
+  docs_accounts_ready = true
+}
+
 run "defaults" {
   command = plan
   variables {

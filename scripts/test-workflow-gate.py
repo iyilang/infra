@@ -285,8 +285,8 @@ def validation_stoop_contract(body):
             "test-catalog-guard.py", "test-workflow-gate.py",
             "check-bootstrap-gcloud-help.py", "test-bootstrap-check.py",
             "test-sanitized-log.py", "test-public-bases.py", "test-try-readiness.py",
-            "test-try-private-proof.py", "test-docs-private-proof.py", "test-docs-gate.py",
-            "test-try-quarantine.py", "test-try-public.py",
+            "test-try-private-proof.py", "test-docs-proof.py", "test-docs-domain.py", "test-docs-gate.py",
+            "test-docs-public-plan.py", "test-docs-release.py", "test-try-quarantine.py", "test-try-public.py",
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py",
@@ -294,7 +294,7 @@ def validation_stoop_contract(body):
             "test-try-compat-proof.py", "test-try-live-smoke.py",
             "test-try-recover.py",
         )],
-        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
+        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
     ]
 
 
@@ -816,20 +816,30 @@ def job_in(text, name):
 
 def docs_result_contract(text):
     body = job_in(text, "docs-proof")
-    block = step(body, "Require the private Docs proof")
-    return (guard(body) == guard(apply) and "    needs: [apply]\n" in body and
+    block = step(body, "Require the Docs proof")
+    bindings = (
+        ("DOCS_PUBLIC", "docs_public"), ("DOCS_READY", "docs_ready"),
+        ("DOCS_AUDIENCE", "docs_audience"), ("DOCS_ENABLED", "docs_enabled"),
+        ("DOCS_AUTH", "docs_auth"), ("DOCS_PROOF", "docs_proof"),
+        ("DOCS_PUBLIC_ORIGIN", "docs_public_origin"), ("DOCS_PUBLIC_DEPLOY", "docs_public_deploy"),
+        ("DOCS_PUBLIC_PROOF", "docs_public_proof"), ("DOCS_ROLLBACK", "docs_rollback"),
+        ("DOCS_PRIVATE_WITHDRAW", "docs_private_withdraw"),
+    )
+    return (guard(body) == "always() && " + guard(apply) and "    needs: [apply]\n" in body and
             "    permissions: {}\n" in body and "uses:" not in body and "secrets" not in body and
             len(re.findall(r"(?m)^      - ", body)) == 1 and
-            all(f"{name}: ${{{{ needs.apply.outputs.{output} }}}}" in block for name, output in (
-                ("DOCS_READY", "docs_ready"), ("DOCS_AUDIENCE", "docs_audience"),
-                ("DOCS_ENABLED", "docs_enabled"), ("DOCS_AUTH", "docs_auth"), ("DOCS_PROOF", "docs_proof"))))
+            "APPLY_RESULT: ${{ needs.apply.result }}" in block and
+            all(f"{name}: ${{{{ needs.apply.outputs.{output} }}}}" in block for name, output in bindings))
 
 
-def docs_result(text, outputs):
-    # Run the job's actual shell block with its actual output bindings, no credentials.
-    item = step_model(job_model(job_in(text, "docs-proof"), "docs-proof"), "Require the private Docs proof")
+def docs_result(text, outputs, apply_result="success"):
+    # Execute the actual verdict script with the actual job-output bindings.
+    item = step_model(job_model(job_in(text, "docs-proof"), "docs-proof"), "Require the Docs proof")
     env = {"PATH": os.environ["PATH"]}
     for name, value in item["env"].items():
+        if value == "${{ needs.apply.result }}":
+            env[name] = apply_result
+            continue
         match = re.fullmatch(r"\$\{\{ needs\.apply\.outputs\.([a-z_]+) \}\}", value)
         if not match:
             raise ValueError(f"unsupported Docs output binding: {name}")
@@ -838,22 +848,35 @@ def docs_result(text, outputs):
 
 
 require(docs_result_contract(workflow), "Docs result job must be credentialless and depend only on apply")
-for values, expected in (
-    (("false", "skipped", "", "skipped", "skipped"), True),
-    (("true", "success", "false", "skipped", "skipped"), True),
-    (("true", "success", "true", "success", "success"), True),
-    (("true", "failure", "", "skipped", "skipped"), False),
-    (("true", "failure", "true", "success", "success"), False),
-    (("true", "success", "true", "failure", "success"), False),
-    (("true", "success", "true", "success", "failure"), False),
-    (("true", "success", "true", "skipped", "success"), False),
-    (("true", "success", "true", "success", "skipped"), False),
-    (("true", "success", "", "success", "success"), False),
-    (("true", "cancelled", "", "skipped", "skipped"), False),
-    (("", "", "", "", ""), False),
+private_result = dict(docs_public="false", docs_ready="true", docs_audience="success", docs_enabled="true",
+                      docs_auth="success", docs_proof="success", docs_public_origin="skipped",
+                      docs_public_deploy="skipped", docs_public_proof="skipped", docs_rollback="skipped",
+                      docs_private_withdraw="success")
+public_result = dict(docs_public="true", docs_ready="true", docs_audience="skipped", docs_enabled="",
+                     docs_auth="skipped", docs_proof="skipped", docs_public_origin="success",
+                     docs_public_deploy="success", docs_public_proof="success", docs_rollback="skipped",
+                     docs_private_withdraw="skipped")
+for output, expected in (
+    (private_result, True),
+    (private_result | dict(docs_ready="false", docs_audience="skipped", docs_enabled="",
+                           docs_auth="skipped", docs_proof="skipped", docs_private_withdraw="skipped"), True),
+    (private_result | dict(docs_enabled="false", docs_auth="skipped", docs_proof="skipped",
+                           docs_private_withdraw="skipped"), True),
+    (private_result | dict(docs_auth="failure"), False),
+    (private_result | dict(docs_proof="failure"), False),
+    (private_result | dict(docs_private_withdraw="failure"), False),
+    (private_result | dict(docs_private_withdraw="skipped"), False),
+    (public_result, True),
+    (public_result | dict(docs_public_origin="failure", docs_public_deploy="skipped",
+                          docs_public_proof="skipped", docs_rollback="success"), False),
+    (public_result | dict(docs_public_deploy="failure", docs_public_proof="skipped", docs_rollback="success"), False),
+    (public_result | dict(docs_public_proof="failure", docs_rollback="success"), False),
+    (public_result | dict(docs_public_proof="failure", docs_rollback="failure"), False),
+    (public_result | dict(docs_rollback="failure"), False),
+    ({}, False),
 ):
-    output = dict(zip(("docs_ready", "docs_audience", "docs_enabled", "docs_auth", "docs_proof"), values))
-    require(docs_result(workflow, output) == expected, f"incorrect Docs verdict: {values}")
+    require(docs_result(workflow, output) == expected, f"incorrect Docs verdict: {output}")
+require(not docs_result(workflow, public_result, "failure"), "failed apply cannot yield a successful Docs verdict")
 
 
 STATUS = re.compile(r"\b(?:success|failure|cancelled|always)\(\)")
@@ -895,7 +918,7 @@ def step_condition(expression, values):
     return interpret(tree)
 
 
-def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true",
+def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true", docs_public="false",
                  try_ready="true", outputs_on_failure=(), mode="closed"):
     """Replay the parsed apply job with injected step results: guards, masking and outputs."""
     job = job_model(body, "apply")
@@ -903,7 +926,8 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
         "public_gate": {"public": public},
-        "docs_gate": {"public": "false"},
+        "docs_gate": {"public": docs_public, "has_image": enabled},
+        "checked_apply": {"started": "true"},
         "try_release": {"mode": mode, "quarantine": "false" if mode == "zero-downtime" else "true"},
         "try_audiences": {"front": "https://iyi-try.example.run.app",
                           "guides": "https://iyi-guides.example.run.app",
@@ -913,6 +937,12 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         "try_compat_auth": {"id_token": "fake-compat-token"},
         "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
         "docs_proof_auth": {"id_token": "fake-token"},
+        "docs_public_origin": {"url": "https://iyi-docs-example-uc.a.run.app"},
+        "docs_public_deploy": {},
+        "docs_public_proof": {},
+        "docs_containment_auth": {},
+        "docs_rollback": {},
+        "docs_private_withdraw": {},
     }
     for item in job["steps"]:
         name = item.get("name") or item.get("uses")
@@ -934,13 +964,16 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         ran.append(name)
         bindings = "\n".join(_strings({key: value for key, value in item.items() if key != "if"}))
         refs = re.findall(r"\$\{\{ (steps\.[A-Za-z0-9_]+\.outputs\.[A-Za-z0-9_]+) \}\}", bindings)
-        missing = any(not values.get(ref) and not (
-            name == "Recover Try release after failed or cancelled run" and
-            ref == "steps.try_release.outputs.mode") for ref in refs)
+        optional = {
+            ("Recover Try release after failed or cancelled run", "steps.try_release.outputs.mode"),
+            ("Roll back unproved Docs", "steps.docs_public_origin.outputs.url"),
+            ("Restore private Docs Hosting", "steps.docs_audience.outputs.url"),
+        }
+        missing = any(not values.get(ref) and (name, ref) not in optional for ref in refs)
         outcome = "failure" if name in failing or ident in failing or missing else "success"
         if ident:
             outcomes[ident] = outcome
-            if outcome == "success" or ident in outputs_on_failure:
+            if outcome == "success" or ident in outputs_on_failure or (ident == "checked_apply" and outcome == "failure"):
                 outputs[ident] = produced.get(ident, {})
         failed = failed or (outcome == "failure" and not masks_failure(item))
     job_outputs = {}
@@ -978,6 +1011,12 @@ DOCS_FAILED = dict(opened=True, closed=False, apply="success", recovery=False, d
 TRY_FAILED = dict(opened=False, closed=True, apply="failure", recovery=True, docs=None)
 SCENARIOS = (
     ((), {}, OK),
+    ((), {"docs_public": "true"}, OK),
+    (("docs_public_origin",), {"docs_public": "true"}, DOCS_FAILED),
+    (("docs_public_deploy",), {"docs_public": "true"}, DOCS_FAILED),
+    (("docs_public_proof",), {"docs_public": "true"}, DOCS_FAILED),
+    (("docs_public_proof", "docs_rollback"), {"docs_public": "true"}, DOCS_FAILED),
+    (("docs_private_withdraw",), {}, DOCS_FAILED),
     (("docs_audience",), {}, DOCS_FAILED),
     (("docs_audience",), {"outputs_on_failure": ("docs_audience",)}, DOCS_FAILED),
     (("docs_proof_auth",), {"outputs_on_failure": ("docs_proof_auth",)}, DOCS_FAILED),
@@ -999,9 +1038,32 @@ SCENARIOS = (
 def scenarios_hold(text):
     if not all(replay(text, failing, **kwargs)[0] == expected for failing, kwargs, expected in SCENARIOS):
         return False
-    _, ran, _ = replay_apply(job_in(text, "apply"), ("docs_gate",))
-    return "Reconcile and classify Try release" not in ran
-
+    body = job_in(text, "apply")
+    _, ran, _ = replay_apply(body, ("docs_gate",))
+    if "Reconcile and classify Try release" in ran or "Roll back unproved Docs" in ran:
+        return False
+    for mode in ("closed", "zero-downtime"):
+        result, ran, outputs = replay_apply(body, docs_public="true", mode=mode)
+        if result != "success" or "Roll back unproved Docs" in ran or outputs["docs_public_proof"] != "success":
+            return False
+        for failure in ("docs_public_origin", "docs_public_deploy", "docs_public_proof", "checked_apply"):
+            result, ran, outputs = replay_apply(body, (failure,), docs_public="true", mode=mode)
+            if "Roll back unproved Docs" not in ran or outputs["docs_rollback"] != "success":
+                return False
+            if failure != "checked_apply" and (result != "success" or CLOSE in ran or "Deploy Hosting" not in ran):
+                return False
+        for failures in (("docs_public_proof", "docs_rollback"),
+                         ("docs_public_proof", "docs_containment_auth")):
+            result, ran, outputs = replay_apply(body, failures, docs_public="true", mode=mode)
+            expected_rollback = "failure" if "docs_rollback" in failures else "success"
+            if (result != "success" or CLOSE in ran or "Roll back unproved Docs" not in ran or
+                    outputs["docs_rollback"] != expected_rollback):
+                return False
+        result, ran, outputs = replay_apply(body, ("docs_private_withdraw",), mode=mode)
+        if (result != "success" or CLOSE in ran or "Restore private Docs Hosting" not in ran or
+                outputs["docs_private_withdraw"] != "failure"):
+            return False
+    return True
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
 
@@ -1012,8 +1074,8 @@ print("replay: Docs audience, auth and proof failures keep Try open but fail Doc
 
 # Every mutant changes the real YAML and must break an actual replay scenario.
 for description, old, new in (
-    ("unmasked Docs audience", "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n        continue-on-error: true\n",
-     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n"),
+    ("unmasked Docs audience", "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}\n        continue-on-error: true\n",
+     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}\n"),
     ("unmasked Docs auth", "        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
      "        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
     ("unmasked Docs proof", "        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
@@ -1026,10 +1088,19 @@ for description, old, new in (
      "docs_auth: ${{ steps.docs_proof.outcome }}"),
     ("proof outcome replaced by audience outcome", "docs_proof: ${{ steps.docs_proof.outcome }}",
      "docs_proof: ${{ steps.docs_audience.outcome }}"),
-    ("verdict accepts failed auth", "true/success/true/success/success)",
-     "true/success/true/*/success)"),
-    ("verdict accepts failed proof", "true/success/true/success/success)",
-     "true/success/true/success/*)"),
+    ("verdict accepts failed auth", "false/true/success/true/success/success/skipped/skipped/skipped/skipped/success)",
+     "false/true/success/true/*/success/skipped/skipped/skipped/skipped/success)"),
+    ("verdict accepts failed proof", "false/true/success/true/success/success/skipped/skipped/skipped/skipped/success)",
+     "false/true/success/true/success/*/skipped/skipped/skipped/skipped/success)"),
+    ("rollback skips failed apply",
+     "always() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true'",
+     "success() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true'"),
+    ("rollback reverses proof condition", "steps.docs_public_proof.outcome != 'success' }}\n        timeout-minutes:",
+     "steps.docs_public_proof.outcome == 'success' }}\n        timeout-minutes:"),
+    ("public verdict accepts failed proof", "true/true/skipped//skipped/skipped/success/success/success/skipped/skipped)",
+     "true/true/skipped//skipped/skipped/success/success/*/success/skipped)"),
+    ("private verdict accepts failed withdrawal", "false/true/success/true/success/success/skipped/skipped/skipped/skipped/success)",
+     "false/true/success/true/success/success/skipped/skipped/skipped/skipped/*)"),
 ):
     mutant = workflow.replace(old, new, 1)
     require(mutant != workflow and not scenarios_hold(mutant), f"undetected workflow mutant: {description}")
@@ -1648,10 +1719,11 @@ def zero_failures_hold(body):
         ("Smoke published Try and Guides routes", "Smoke published Try and Guides routes"),
     ):
         result, ran, _ = replay_apply(body, (failure,), mode="zero-downtime")
-        if result != "failure" or name not in ran or ran[ran.index(name) + 1:] != [auth, CLOSE]:
+        after_failure = ran[ran.index(name) + 1:] if name in ran else []
+        if (result != "failure" or name not in ran or after_failure not in
+                ([auth, CLOSE], [auth, "Restore private Docs Hosting", auth, CLOSE])):
             return False
     return True
-
 
 require(zero_failures_hold(apply), "zero-downtime failures must reach recovery")
 for name in ("Reconcile and classify Try release", "Pin Try traffic", "Apply checked plan",
@@ -1705,7 +1777,9 @@ def closed_failures_hold(body):
         ("Smoke anonymous Try and Guides", "Smoke anonymous Try and Guides"),
     ):
         result, ran, _ = replay_apply(body, (failure,), mode="closed")
-        if result != "failure" or name not in ran or ran[ran.index(name) + 1:] != [auth, CLOSE]:
+        after_failure = ran[ran.index(name) + 1:] if name in ran else []
+        if (result != "failure" or name not in ran or after_failure not in
+                ([auth, CLOSE], [auth, "Restore private Docs Hosting", auth, CLOSE])):
             return False
     return True
 

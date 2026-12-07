@@ -4,11 +4,41 @@ set -euo pipefail
 [[ "${TF_VAR_docs_accounts_ready:-false}" == true ]] || { echo 'Docs accounts are not ready.' >&2; exit 1; }
 jq -e '.["iyi-docs"] | type == "string" and test("[^[:space:]]")' \
   <<<"${TF_VAR_service_images:?missing service images}" >/dev/null || { echo 'Docs image is missing.' >&2; exit 1; }
-base=${IYI_DOCS_PROOF_URL:?missing Docs proof audience}
-: "${IYI_DOCS_PROOF_TOKEN:?missing Docs proof identity}"
-[[ "$base" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || {
+mode=${IYI_DOCS_PROOF_MODE:-private}
+origin=${IYI_DOCS_PROOF_URL:?missing Docs proof audience}
+[[ "$origin" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || {
   echo 'Invalid Docs proof audience.' >&2; exit 1
 }
+case "$mode" in
+  private)
+    : "${IYI_DOCS_PROOF_TOKEN:?missing Docs proof identity}"
+    bases=("$origin")
+    ;;
+  public)
+    [[ -z "${IYI_DOCS_PROOF_TOKEN:-}" ]] || { echo 'Public Docs proof must be anonymous.' >&2; exit 1; }
+    bases=(https://iyi-docs.web.app https://iyi-docs.firebaseapp.com "$origin")
+    selected=$(jq -r '
+      if type == "object" and keys == ["sites"] and (.sites | type == "array") and
+         all(.sites[]; type == "string") and ((.sites | length) == (.sites | unique | length))
+      then (.sites | index("iyi-docs") != null)
+      else error("invalid domain selection") end
+    ' deploy/custom-domains.json) || { echo 'Invalid Docs domain selection.' >&2; exit 1; }
+    case "${TF_VAR_custom_domains_enabled:-false}" in
+      true) selected=true ;;
+      false) ;;
+      *) echo 'Invalid custom domains flag.' >&2; exit 1 ;;
+    esac
+    if [[ "$selected" == true ]]; then
+      if bash scripts/docs-domain-ready.sh; then
+        bases+=(https://docs.iyi.dev)
+      else
+        status=$?
+        [[ "$status" == 3 ]] || { echo 'Cannot determine Docs custom domain exposure.' >&2; exit 1; }
+      fi
+    fi
+    ;;
+  *) echo 'Invalid Docs proof mode.' >&2; exit 1 ;;
+esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -30,13 +60,37 @@ header_value() {
   ' "$tmp/headers"
 }
 
+require_noindex() {
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ { found = 0; next }
+    index($0, ":") && tolower(substr($0, 1, index($0, ":") - 1)) == "x-robots-tag" {
+      value = tolower(substr($0, index($0, ":") + 1))
+      count = split(value, directives, ",")
+      scoped = 0
+      for (i = 1; i <= count; i++) {
+        directive = directives[i]
+        gsub(/^[[:space:]]+|[[:space:]]+$/, "", directive)
+        if (directive ~ /^[a-z0-9_-]+[[:space:]]*:/ &&
+            directive !~ /^(max-snippet|max-image-preview|max-video-preview|unavailable_after)[[:space:]]*:/) scoped = 1
+        if (!scoped && directive == "noindex") found = 1
+      }
+    }
+    END { if (!found) exit 1 }
+  ' "$tmp/headers" || fail "Docs $base$1 lacks an unscoped noindex directive."
+}
+
 fetch() {
   local path=$1 expected=$2 status
-  status=$(printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_PROOF_TOKEN" |
-    curl -q --silent --show-error --connect-timeout 5 --max-time 30 --config - \
-      --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' "$base$path") ||
-    fail "Docs request failed: $path"
-  [[ "$status" == "$expected" ]] || fail "Docs $path returned HTTP $status, expected $expected."
+  local -a options=(-q --silent --show-error --connect-timeout 5 --max-time 30
+    --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}')
+  if [[ "$mode" == private ]]; then
+    status=$(printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_PROOF_TOKEN" |
+      curl "${options[@]}" --config - "$base$path") || fail "Docs request failed: $base$path"
+  else
+    status=$(curl "${options[@]}" "$base$path") || fail "Docs request failed: $base$path"
+  fi
+  [[ "$status" == "$expected" ]] || fail "Docs $base$path returned HTTP $status, expected $expected."
+  if [[ "$mode" == public && "$base" != "$origin" ]]; then require_noindex "$path"; fi
 }
 
 content_type() {
@@ -45,6 +99,13 @@ content_type() {
   actual=$(printf '%s\n' "$actual" | awk -F ';' '{ gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print tolower($1) }')
   [[ "$actual" == "$2" ]] || fail "Unexpected Content-Type for $1: $actual."
 }
+
+for base in "${bases[@]}"; do
+if [[ "$mode" == public ]]; then
+  fetch / 200
+  content_type / text/html
+  grep -Fq '<h1 class="docs-type-name">iyi documentation</h1>' "$tmp/body" || fail 'Docs home page is missing.'
+fi
 
 fetch /health 200
 [[ "$(<"$tmp/body")" == ok ]] || fail 'Docs health did not return ok.'
@@ -132,6 +193,9 @@ for object in "${objects[@]}"; do
   jq -Rjs --arg token "$token" --arg path "$object" 'split($token) | join($path)' "$tmp/control" >"$tmp/expected"
   cmp -s "$tmp/expected" "$tmp/body" || fail "Docs /$object did not return the renderer's exact 404 page."
 done
+done
+
+if [[ "$mode" == private ]]; then
 
 # Request the same run.app origin without credentials and bypass caches.
 status=$(curl -q --silent --show-error --connect-timeout 5 --max-time 30 \
@@ -145,4 +209,5 @@ awk '
   tolower($1) ~ /^x-(cache|proxy-cache):$/ && tolower($0) ~ /hit/ { bad = 1 }
   END { if (count > 1 || bad) exit 1 }
 ' "$tmp/headers" || fail 'Anonymous Docs refusal may have been cached.'
-echo 'Docs private health, renderer, exports, assets, store boundaries and anonymous refusal passed.'
+fi
+echo "Docs $mode health, renderer, exports, assets and store boundaries passed."

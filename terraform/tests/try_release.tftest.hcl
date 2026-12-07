@@ -6,7 +6,8 @@ mock_provider "google" {
 mock_provider "google-beta" {}
 
 variables {
-  try_accounts_ready = true
+  try_accounts_ready  = true
+  docs_accounts_ready = true
   service_images = {
     iyi-try        = "us-central1-docker.pkg.dev/iyi-lang/iyi/try:test"
     iyi-try-runner = "us-central1-docker.pkg.dev/iyi-lang/iyi/try-runner:test"

@@ -50,8 +50,11 @@ jobs:
           stoop run -- python3 scripts/test-public-bases.py
           stoop run -- python3 scripts/test-try-readiness.py
           stoop run -- python3 scripts/test-try-private-proof.py
-          stoop run -- python3 scripts/test-docs-private-proof.py
+          stoop run -- python3 scripts/test-docs-proof.py
+          stoop run -- python3 scripts/test-docs-domain.py
           stoop run -- python3 scripts/test-docs-gate.py
+          stoop run -- python3 scripts/test-docs-public-plan.py
+          stoop run -- python3 scripts/test-docs-release.py
           stoop run -- python3 scripts/test-try-quarantine.py
           stoop run -- python3 scripts/test-try-public.py
           stoop run -- python3 scripts/test-try-preview.py
@@ -67,7 +70,7 @@ jobs:
           stoop run -- python3 scripts/test-try-compat-proof.py
           stoop run -- python3 scripts/test-try-live-smoke.py
           stoop run -- python3 scripts/test-try-recover.py
-          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh
+          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh
 
   build:
     runs-on: ubuntu-latest
@@ -257,6 +260,12 @@ jobs:
       docs_enabled: ${{ steps.docs_audience.outputs.enabled }}
       docs_auth: ${{ steps.docs_proof_auth.outcome }}
       docs_proof: ${{ steps.docs_proof.outcome }}
+      docs_public: ${{ steps.docs_gate.outputs.public }}
+      docs_public_origin: ${{ steps.docs_public_origin.outcome }}
+      docs_public_deploy: ${{ steps.docs_public_deploy.outcome }}
+      docs_public_proof: ${{ steps.docs_public_proof.outcome }}
+      docs_rollback: ${{ steps.docs_rollback.outcome }}
+      docs_private_withdraw: ${{ steps.docs_private_withdraw.outcome }}
       try_mode: ${{ steps.try_release.outputs.mode }}
     permissions:
       contents: read
@@ -442,7 +451,6 @@ jobs:
           fi
           echo "Try and Guides public bases: $bases"
           printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
-      # Docs remain private until a separate public rollout is implemented.
       - name: Read the Docs public gate
         id: docs_gate
         run: |
@@ -451,15 +459,20 @@ jobs:
             exit 1
           }
           public=$(jq -r '.public' deploy/docs.json)
-          if [[ "$public" == true ]]; then
-            if [[ "$TF_VAR_docs_accounts_ready" != true ]]; then
-              echo '::error::The Docs public gate is set, but Docs accounts are not ready.'
-            else
-              echo '::error::Public Docs rollout is not implemented.'
-            fi
+          if [[ "$public" == true && "$TF_VAR_docs_accounts_ready" != true ]]; then
+            echo '::error::The Docs public gate is set, but Docs accounts are not ready.'
             exit 1
           fi
-          printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
+          if [[ "$public" == true ]] && ! jq -e '.["iyi-docs"] | strings | test("[^[:space:]]")' <<<"$TF_VAR_service_images" >/dev/null; then
+            echo '::error::The Docs public gate requires a resolved Docs image.'
+            exit 1
+          fi
+          if jq -e '.["iyi-docs"] | strings | test("[^[:space:]]")' <<<"$TF_VAR_service_images" >/dev/null; then
+            has_image=true
+          else
+            has_image=false
+          fi
+          printf 'public=%s\nhas_image=%s\n' "$public" "$has_image" >> "$GITHUB_OUTPUT"
       # Reconcile any previous transaction before deciding which release path is safe.
       - name: Reconcile and classify Try release
         id: try_release
@@ -562,10 +575,12 @@ jobs:
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
       # Apply changes cloud infrastructure using this run's checked plan.
       - name: Apply checked plan
+        id: checked_apply
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          echo 'started=true' >> "$GITHUB_OUTPUT"
           if ! terraform -chdir=terraform apply -input=false -no-color "$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-apply.log" 2>&1; then
             echo '::error::Terraform apply failed. Check deployer permissions and the affected resources before retrying.'
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-apply.log" || echo 'Terraform output withheld: it could not be sanitized.'
@@ -674,7 +689,7 @@ jobs:
       # Docs proof uses an ID token scoped only to the deployed Docs audience.
       - name: Read Docs proof audience
         id: docs_audience
-        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}
+        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}
         continue-on-error: true
         run: |
           jq -e 'type == "object" and all(.[]; type == "string")' <<<"$TF_VAR_service_images" >/dev/null || {
@@ -711,7 +726,7 @@ jobs:
         env:
           IYI_DOCS_PROOF_URL: ${{ steps.docs_audience.outputs.url }}
           IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}
-        run: bash scripts/docs-private-proof.sh
+        run: bash scripts/docs-proof.sh
       # Deployment changes Firebase Hosting.
       - name: Deploy Hosting
         env:
@@ -727,6 +742,67 @@ jobs:
         env:
           IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
         run: bash scripts/try-public.sh smoke-hosting
+      # Docs has its own release and recovery path after Try and Guides Hosting.
+      - name: Read public Docs origin
+        id: docs_public_origin
+        if: ${{ steps.docs_gate.outputs.public == 'true' }}
+        continue-on-error: true
+        run: |
+          origin=$(gcloud run services describe iyi-docs --project="$IYI_PROJECT_ID" --region=us-central1 --format='value(status.url)')
+          [[ "$origin" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || {
+            echo '::error::Invalid public Docs origin.'; exit 1
+          }
+          printf 'url=%s\n' "$origin" >> "$GITHUB_OUTPUT"
+      - name: Deploy public Docs Hosting
+        id: docs_public_deploy
+        if: ${{ steps.docs_gate.outputs.public == 'true' && steps.docs_public_origin.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}
+        run: bash scripts/deploy-docs.sh
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: docs_public_auth
+        if: ${{ steps.docs_gate.outputs.public == 'true' && steps.docs_public_deploy.outcome == 'success' }}
+        continue-on-error: true
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - name: Prove public Docs
+        id: docs_public_proof
+        if: ${{ steps.docs_gate.outputs.public == 'true' && steps.docs_public_deploy.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IYI_DOCS_PROOF_MODE: public
+          IYI_DOCS_PROOF_URL: ${{ steps.docs_public_origin.outputs.url }}
+        run: bash scripts/docs-proof.sh
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: docs_containment_auth
+        if: ${{ always() && steps.checked_apply.outputs.started == 'true' && (steps.docs_gate.outputs.public == 'true' && steps.docs_public_proof.outcome != 'success' || steps.docs_gate.outputs.public == 'false' && steps.docs_gate.outputs.has_image == 'true' && env.TF_VAR_docs_accounts_ready == 'true') }}
+        continue-on-error: true
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - name: Roll back unproved Docs
+        id: docs_rollback
+        if: ${{ always() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true' && steps.docs_public_proof.outcome != 'success' }}
+        timeout-minutes: 15
+        continue-on-error: true
+        env:
+          IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}
+          IYI_DOCS_PROOF_URL: ${{ steps.docs_public_origin.outputs.url }}
+        run: bash scripts/rollback-docs.sh
+      # A later private-gate PR also withdraws Hosting and proves all-host denial.
+      - name: Restore private Docs Hosting
+        id: docs_private_withdraw
+        if: ${{ always() && steps.docs_gate.outputs.public == 'false' && steps.docs_gate.outputs.has_image == 'true' && env.TF_VAR_docs_accounts_ready == 'true' && steps.checked_apply.outputs.started == 'true' }}
+        timeout-minutes: 15
+        continue-on-error: true
+        env:
+          IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}
+          IYI_DOCS_PROOF_URL: ${{ steps.docs_audience.outputs.url }}
+        run: bash scripts/rollback-docs.sh
       # Executing ingestion jobs changes cloud data.
       - name: Run configured ingestion jobs
         run: |
@@ -819,26 +895,38 @@ jobs:
         run: bash scripts/try-recover.sh --job
 
   docs-proof:
-    if: ${{ github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: [apply]
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       # A failed Docs proof fails the run without closing Try or Guides.
-      - name: Require the private Docs proof
+      - name: Require the Docs proof
         env:
+          APPLY_RESULT: ${{ needs.apply.result }}
+          DOCS_PUBLIC: ${{ needs.apply.outputs.docs_public }}
           DOCS_READY: ${{ needs.apply.outputs.docs_ready }}
           DOCS_AUDIENCE: ${{ needs.apply.outputs.docs_audience }}
           DOCS_ENABLED: ${{ needs.apply.outputs.docs_enabled }}
           DOCS_AUTH: ${{ needs.apply.outputs.docs_auth }}
           DOCS_PROOF: ${{ needs.apply.outputs.docs_proof }}
+          DOCS_PUBLIC_ORIGIN: ${{ needs.apply.outputs.docs_public_origin }}
+          DOCS_PUBLIC_DEPLOY: ${{ needs.apply.outputs.docs_public_deploy }}
+          DOCS_PUBLIC_PROOF: ${{ needs.apply.outputs.docs_public_proof }}
+          DOCS_ROLLBACK: ${{ needs.apply.outputs.docs_rollback }}
+          DOCS_PRIVATE_WITHDRAW: ${{ needs.apply.outputs.docs_private_withdraw }}
         run: |
-          case "$DOCS_READY/$DOCS_AUDIENCE/$DOCS_ENABLED/$DOCS_AUTH/$DOCS_PROOF" in
-            false/skipped//skipped/skipped) echo 'Docs accounts are not ready; there is no Docs service to prove.' ;;
-            true/success/false/skipped/skipped) echo 'No Docs image is configured; there is no Docs service to prove.' ;;
-            true/success/true/success/success) echo 'The private Docs proof passed.' ;;
+          if [[ "$APPLY_RESULT" != success ]]; then
+            echo '::error::The apply job did not complete; Docs remains unverified.'
+            exit 1
+          fi
+          case "$DOCS_PUBLIC/$DOCS_READY/$DOCS_AUDIENCE/$DOCS_ENABLED/$DOCS_AUTH/$DOCS_PROOF/$DOCS_PUBLIC_ORIGIN/$DOCS_PUBLIC_DEPLOY/$DOCS_PUBLIC_PROOF/$DOCS_ROLLBACK/$DOCS_PRIVATE_WITHDRAW" in
+            false/false/skipped//skipped/skipped/skipped/skipped/skipped/skipped/skipped) echo 'Docs accounts are not ready; there is no Docs service to prove.' ;;
+            false/true/success/false/skipped/skipped/skipped/skipped/skipped/skipped/skipped) echo 'No Docs image is configured; there is no Docs service to prove.' ;;
+            false/true/success/true/success/success/skipped/skipped/skipped/skipped/success) echo 'The private Docs proof passed and Hosting was withdrawn.' ;;
+            true/true/skipped//skipped/skipped/success/success/success/skipped/skipped) echo 'The public Docs proof passed on the origin and exposed Hosting hosts.' ;;
             *)
-              echo "::error::The private Docs proof did not pass (audience=$DOCS_AUDIENCE, auth=$DOCS_AUTH, proof=$DOCS_PROOF)."
+              echo "::error::Docs proof did not pass (public=$DOCS_PUBLIC, origin=$DOCS_PUBLIC_ORIGIN, deploy=$DOCS_PUBLIC_DEPLOY, proof=$DOCS_PUBLIC_PROOF, rollback=$DOCS_ROLLBACK, private=$DOCS_PRIVATE_WITHDRAW)."
               exit 1
               ;;
           esac

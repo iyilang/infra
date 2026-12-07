@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Exercise the actual private Docs proof against controlled HTTP responses."""
+"""Exercise the private and public Docs proofs against controlled HTTP responses."""
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from urllib.parse import urlsplit
+
+from docs_test_support import install_dns_fixture
 
 ROOT = Path(__file__).resolve().parent.parent
-PROOF = ROOT / "scripts/docs-private-proof.sh"
+PROOF = ROOT / "scripts/docs-proof.sh"
 GENERATION = "std-" + "a" * 64
 EXPORT = "exports/sha256/" + "b" * 64 + ".json"
 RECORD = "builds/std/@v/0.22.0/std/json/" + "c" * 64 + ".json"
@@ -26,14 +29,26 @@ args = sys.argv[1:]
 url = args[-1]
 path = urlsplit(url).path
 auth = "--config" in args
+public = os.environ.get("IYI_DOCS_PROOF_MODE", "private") == "public"
+host = urlsplit(url).hostname
 config = sys.stdin.read() if auth else ""
 with Path(os.environ["CALLS"]).open("a", encoding="utf-8") as out:
     out.write(json.dumps({"url": url, "auth": auth, "args": args}) + "\\n")
+if host == "firebasehosting.googleapis.com":
+    if config != 'header = "Authorization: Bearer domain-test-token"\\n': sys.exit(2)
+    if os.environ.get("DOMAIN_API_FAIL") == "true": sys.exit(1)
+    print(json.dumps({"name": "projects/iyi-lang/sites/iyi-docs/customDomains/docs.iyi.dev",
+                      "hostState": os.environ.get("HOST_STATE", "HOST_ACTIVE")}))
+    sys.exit(0)
 if auth and config != 'header = "Authorization: Bearer proof-token"\\n':
     sys.exit(2)
-if not auth and ("Cache-Control: no-cache" not in args or "Pragma: no-cache" not in args or "?docs-private-proof=" not in url):
+if not auth and not public and ("Cache-Control: no-cache" not in args or "Pragma: no-cache" not in args or "?docs-private-proof=" not in url):
     sys.exit(2)
 mutant = os.environ.get("MUTANT", "")
+if public and auth:
+    sys.exit(2)
+if mutant == "tls-invalid" and not ({"-k", "--insecure"} & set(args)):
+    sys.exit(60)
 generation, export, record = os.environ["GENERATION"], os.environ["EXPORT"], os.environ["RECORD"]
 store = {"/current": "index/" + generation + ".json " + "d" * 64 + "\\n",
          "/index/" + generation + ".json": '{"generation":"' + generation + '","schema":1}',
@@ -53,13 +68,15 @@ csp = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self';
 headers = {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff"}
 status = 200
 body = ""
-if not auth:
+if not auth and not public:
     status = 403
     if mutant == "anonymous-open": status = 200
     if mutant == "anonymous-cache-age": headers["Age"] = "9"
     if mutant == "anonymous-cache-hit": headers["X-Cache"] = "HIT"
 elif path == "/health":
     body = "broken" if mutant == "health" else "ok"
+elif path == "/":
+    body = '<h1 class="docs-type-name">iyi documentation</h1> in 17 groups'
 elif path == "/std":
     body = '<h1 class="docs-type-name">Standard library</h1> in 17 groups Text and strings'
     if mutant == "std-page": body = "login"
@@ -132,6 +149,17 @@ else:
         if mutant == "mixed-" + kind: body += store[path]
         if mutant == "mixed-inside-" + kind: body = body.replace("</body>", store[path] + "</body>")
         if mutant == "detail-" + kind: body = body.replace("No module at", "No standard library module at")
+if public and host in ("iyi-docs.web.app", "iyi-docs.firebaseapp.com", "docs.iyi.dev"):
+    headers["X-Robots-Tag"] = "noindex, nofollow"
+    target = host == os.environ.get("MUTANT_HOST", "iyi-docs.web.app") and path == os.environ.get("MUTANT_PATH", "/std")
+    if target and mutant == "robots-invalid": headers["X-Robots-Tag"] = "index, x-noindex"
+    if target and mutant == "robots-scoped": headers["X-Robots-Tag"] = "googlebot: noindex, nofollow"
+    if target and mutant == "robots-late-scope": headers["X-Robots-Tag"] = "nofollow, googlebot: follow, noindex"
+    if target and mutant == "robots-missing": headers.pop("X-Robots-Tag")
+    if target and mutant == "robots-reordered": headers["X-Robots-Tag"] = "NoFollow, NoIndex"
+    if target and mutant == "redirect" and not ({"-L", "--location", "--location-trusted"} & set(args)):
+        status = 302
+        headers["Location"] = "https://elsewhere.example/"
 header_text = 'HTTP/1.1 ' + str(status) + ' Status\\r\\n' + ''.join(k + ': ' + v + '\\r\\n' for k, v in headers.items())
 if mutant == "duplicate-csp" and path == "/std": header_text += 'Content-Security-Policy: default-src *\\r\\n'
 Path(args[args.index("--dump-header") + 1]).write_bytes((header_text + '\\r\\n').encode())
@@ -139,8 +167,14 @@ Path(args[args.index("--output") + 1]).write_text(body, encoding="utf-8")
 print(status, end="")
 ''', encoding="utf-8")
     curl.chmod(0o755)
+    gcloud = bin_dir / "gcloud"
+    gcloud.write_text('''#!/usr/bin/env bash
+[[ "$*" == "auth print-access-token" ]] || exit 1
+echo domain-test-token
+''', encoding="utf-8")
+    gcloud.chmod(0o755)
     calls = tmp / "calls"
-    env = os.environ | {
+    env = os.environ | install_dns_fixture(tmp) | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
         "CALLS": str(calls),
         "TF_VAR_docs_accounts_ready": "true",
@@ -152,11 +186,83 @@ print(status, end="")
         "GITHUB_RUN_ID": "1234",
     }
 
-    def run(**overrides):
+    def run(script=PROOF, **overrides):
         calls.write_text("", encoding="utf-8")
-        result = subprocess.run(["bash", str(PROOF)], cwd=ROOT, env=env | overrides,
+        result = subprocess.run(["bash", str(script)], cwd=ROOT, env=env | overrides,
                                 capture_output=True, text=True)
         return result, [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+
+    public_options = {"IYI_DOCS_PROOF_MODE": "public", "IYI_DOCS_PROOF_TOKEN": "",
+                      "TF_VAR_custom_domains_enabled": "false"}
+    result, log = run(**public_options)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert any(urlsplit(entry["url"]).hostname == "firebasehosting.googleapis.com" for entry in log), log
+    log = [entry for entry in log if urlsplit(entry["url"]).hostname != "firebasehosting.googleapis.com"]
+    hosts = {"iyi-docs-example-uc.a.run.app", "iyi-docs.web.app", "iyi-docs.firebaseapp.com", "docs.iyi.dev"}
+    assert {urlsplit(entry["url"]).hostname for entry in log} == hosts, log
+    result, _ = run(**public_options, MUTANT="robots-late-scope")
+    assert result.returncode != 0, "a later agent-scoped noindex is not a general directive"
+    required = {"/health", "/", "/std", "/browse", "/packages", "/search", "/std/json",
+                "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                "/std/-/exports.json", "/docs-proof-absent"}
+    for host in hosts:
+        requests = [entry for entry in log if urlsplit(entry["url"]).hostname == host]
+        assert required <= {urlsplit(entry["url"]).path for entry in requests}, (host, requests)
+        assert any(urlsplit(entry["url"]).query == "q=json" for entry in requests), host
+        assert all(not entry["auth"] and "-q" in entry["args"] and
+                   not ({"-k", "--insecure", "-L", "--location", "--location-trusted"} & set(entry["args"]))
+                   for entry in requests), host
+
+    hosting_paths = ["/", "/std", "/browse", "/packages", "/search", "/std/json",
+                     "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                     "/docs-proof-absent"]
+    targets = [("iyi-docs.web.app", path) for path in hosting_paths]
+    targets += [("iyi-docs.firebaseapp.com", "/std"), ("docs.iyi.dev", "/std")]
+    for host, path in targets:
+        result, _ = run(**public_options, MUTANT="robots-invalid", MUTANT_HOST=host, MUTANT_PATH=path)
+        assert result.returncode != 0, ("invalid noindex accepted", host, path)
+    for mutant in ("robots-scoped", "robots-missing", "redirect", "tls-invalid"):
+        result, _ = run(**public_options, MUTANT=mutant)
+        assert result.returncode != 0, ("unsafe public response accepted", mutant)
+    result, _ = run(**public_options, MUTANT="robots-reordered")
+    assert result.returncode == 0, ("valid reordered directives refused", result.stderr)
+    for mode in ("nxdomain", "empty"):
+        result, entries = run(**public_options, IYI_TEST_DNS_MODE=mode)
+        assert result.returncode == 0 and "docs.iyi.dev not exposed yet: skipped" in result.stdout, (mode, result.stderr)
+        assert not any(urlsplit(item["url"]).hostname in ("docs.iyi.dev", "firebasehosting.googleapis.com")
+                       for item in entries), (mode, entries)
+    for state in ("HOST_UNHOSTED", "HOST_MISMATCH"):
+        result, entries = run(**public_options, HOST_STATE=state)
+        assert result.returncode == 0 and "docs.iyi.dev not exposed yet: skipped" in result.stdout, (state, result.stderr)
+        assert not any(urlsplit(item["url"]).hostname == "docs.iyi.dev" for item in entries), (state, entries)
+    for overrides in ({"IYI_TEST_DNS_MODE": "error"}, {"HOST_STATE": "HOST_CONFLICT"},
+                      {"HOST_STATE": "HOST_UNREACHABLE"}, {"HOST_STATE": "HOST_UNKNOWN"},
+                      {"DOMAIN_API_FAIL": "true"}):
+        result, _ = run(**(public_options | overrides))
+        assert result.returncode != 0 and "not exposed yet: skipped" not in result.stdout, (overrides, result.stdout)
+    source = PROOF.read_text(encoding="utf-8")
+    for label, old, new, options, must_pass in (
+        ("active domain omitted", '        bases+=(https://docs.iyi.dev)', '        :',
+         {"MUTANT": "robots-invalid", "MUTANT_HOST": "docs.iyi.dev"}, True),
+        ("NXDOMAIN treated as failure", '[[ "$status" == 3 ]] ||', '[[ "$status" == 4 ]] ||',
+         {"IYI_TEST_DNS_MODE": "nxdomain"}, False),
+        ("resolver error treated as absent", '[[ "$status" == 3 ]] ||', '[[ "$status" == 1 ]] ||',
+         {"IYI_TEST_DNS_MODE": "error"}, True),
+        ("scoped robots treated as global",
+         'if (!scoped && directive == "noindex") found = 1',
+         'if (directive == "noindex") found = 1', {"MUTANT": "robots-late-scope"}, True),
+    ):
+        mutant = source.replace(old, new, 1)
+        assert mutant != source, ("proof mutation did not apply", label)
+        path = tmp / "mutant-proof.sh"
+        path.write_text(mutant, encoding="utf-8")
+        result, _ = run(script=path, **(public_options | options))
+        assert (result.returncode == 0) == must_pass, (label, result.stderr)
+        print("mutation detected:", label)
+    for overrides in ({"IYI_DOCS_PROOF_URL": "https://evil.example"},
+                      {"IYI_DOCS_PROOF_TOKEN": "unexpected"}):
+        result, log = run(**(public_options | overrides))
+        assert result.returncode != 0 and not log, (overrides, result.stderr, log)
 
     result, log = run()
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -212,4 +318,4 @@ print(status, end="")
         result, log = run(**overrides)
         assert result.returncode != 0 and not log, (overrides, result.stderr, log)
 
-print("Docs private proof accepts the renderer contract and rejects unsafe HTTP mutations.")
+print("Docs private and public proofs reject unsafe renderer, transport, and crawler responses.")

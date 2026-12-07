@@ -13,6 +13,27 @@ spec = importlib.util.spec_from_file_location("check_plan", path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
+# These isolated fixtures exercise the private policy unless a case opts into public mode.
+_check = module.check
+def private_check(plan, **kwargs):
+    kwargs.setdefault("docs_public", False)
+    return _check(plan, **kwargs)
+module.check = private_check
+
+
+def run_private_cli(args, **kwargs):
+    """Run the real CLI with an explicit private Docs configuration for unrelated fixtures."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "scripts").mkdir()
+        (root / "deploy").mkdir()
+        cli = root / "scripts" / path.name
+        cli.write_bytes(path.read_bytes())
+        for name in ("newsletter.json", "custom-domains.json"):
+            (root / "deploy" / name).write_bytes((path.parent.parent / "deploy" / name).read_bytes())
+        (root / "deploy" / "docs.json").write_text('{"public": false}\n', encoding="utf-8")
+        return subprocess.run(["python3", str(cli), *args], **kwargs)
+
 
 def plan(kind, actions, after, *, existing=False):
     address = f"{kind}.example"
@@ -246,8 +267,8 @@ for service in ("iyi-try", "iyi-guides"):
     with tempfile.TemporaryDirectory() as directory:
         plan_path = Path(directory) / "plan.json"
         plan_path.write_text(json.dumps(public_service), encoding="utf-8")
-        result = subprocess.run(["python3", str(path), str(plan_path)], capture_output=True, text=True,
-                                env=os.environ | {"TF_VAR_try_public_access": "true"})
+        result = run_private_cli([str(plan_path)], capture_output=True, text=True,
+                                 env=os.environ | {"TF_VAR_try_public_access": "true"})
         assert result.returncode != 0, "environment flags must not make a public plan acceptable"
     for value in (True, None, "false"):
         candidate = copy.deepcopy(private_service)
@@ -275,10 +296,11 @@ docs = {
     "template": [{
         "service_account": "iyi-docs@iyi-lang.iam.gserviceaccount.com",
         "max_instance_request_concurrency": 20,
+        "timeout": "60s",
         "volumes": [],
         "containers": [{
             "volume_mounts": [],
-            "resources": [{"limits": {"cpu": "1", "memory": "512Mi"}}],
+            "resources": [{"cpu_idle": True, "limits": {"cpu": "1", "memory": "512Mi"}}],
             "env": [{"name": "IYI_WEB_ENV", "value": "production"},
                     {"name": "DOCS_DIR", "value": "/app/docs-store"}],
         }],
@@ -336,7 +358,7 @@ candidate = docs_service(public_docs)
 assert module.check(candidate), "the committed private gate must reject disabled invoker IAM"
 assert module.check(candidate, docs_public=True), "public requires account readiness in the plan"
 candidate["variables"] = {"docs_accounts_ready": {"value": True}}
-assert not module.check(candidate, docs_public=True), "the later public gate requires ready accounts"
+assert module.check(candidate, docs_public=True), "public mode must reject an incomplete Docs plan"
 assert module.check(docs_service(docs), docs_public=True), "public mode must match the service IAM setting"
 
 docs_invoker = {**invoker, "name": "iyi-docs",
@@ -725,7 +747,7 @@ def test_default_latest_and_cli_mode():
         plan_path.write_text(json.dumps(candidate), encoding="utf-8")
         for options, expected in (([], 0), (["--try-traffic", "any"], 0),
                                   (["--try-traffic", "pinned"], 1), (["--try-traffic", "invalid"], 2)):
-            result = subprocess.run(["python3", str(path), *options, str(plan_path)], capture_output=True, text=True)
+            result = run_private_cli([*options, str(plan_path)], capture_output=True, text=True)
             assert result.returncode == expected, ("CLI traffic mode", options, result.stderr)
 
 
@@ -956,7 +978,7 @@ def test_review_cli_regressions():
         plan_path = Path(directory) / "plan.json"
         for name, raw in review_cli_cases():
             plan_path.write_text(raw, encoding="utf-8")
-            result = subprocess.run(["python3", str(path), str(plan_path)], capture_output=True, text=True)
+            result = run_private_cli([str(plan_path)], capture_output=True, text=True)
             assert result.returncode == 1, (name, result.returncode, result.stdout, result.stderr)
 
 
@@ -1022,9 +1044,8 @@ def test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch():
         plan_path = Path(directory) / "public-probe-plan.json"
         plan_path.write_text(json.dumps(image), encoding="utf-8")
         for event, expected in (("push", 1), ("pull_request", 0)):
-            result = subprocess.run(["python3", str(path), str(plan_path)],
-                                    env=os.environ | {"GITHUB_EVENT_NAME": event},
-                                    capture_output=True, text=True)
+            result = run_private_cli([str(plan_path)], env=os.environ | {"GITHUB_EVENT_NAME": event},
+                                     capture_output=True, text=True)
             assert result.returncode == expected, (event, result.returncode, result.stdout, result.stderr)
     unknown_epoch = copy.deepcopy(candidate)
     unknown_epoch["resource_changes"][0]["change"]["after_unknown"]["template"] = [

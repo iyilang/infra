@@ -182,6 +182,16 @@ def known_traffic_mask(mask, traffic):
     return True
 
 
+def latest_docs_traffic(traffic):
+    """Only the untagged latest revision may serve Docs."""
+    if not isinstance(traffic, list) or len(traffic) != 1 or not isinstance(traffic[0], dict):
+        return False
+    target = traffic[0]
+    return (target.get("type") == "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST" and
+            type(target.get("percent")) is int and target["percent"] == 100 and
+            target.get("revision") in (None, "") and target.get("tag") in (None, ""))
+
+
 def public_probe_epoch_errors(resource, change, after, allow_image_reference=False):
     address = 'google_cloud_run_v2_service.services["iyi-probe-public"]'
     if resource.get("address") != address and after.get("name") != "iyi-probe-public":
@@ -386,7 +396,7 @@ def try_relationship_errors(changes):
     return errors
 
 
-def check_docs_service(resource, after, change, public):
+def check_docs_service(resource, after, change, public, approved_image):
     """Reject changes that expose the baked store or weaken its runtime boundary."""
     errors = []
     unknown = change.get("after_unknown", {})
@@ -400,11 +410,20 @@ def check_docs_service(resource, after, change, public):
                 ("name", "project", "location", "ingress", "invoker_iam_disabled")) or
             after.get("invoker_iam_disabled") is not public):
         errors.append("docs invoker setting must match the committed public gate")
+    before = change.get("before")
+    traffic = after.get("traffic")
+    if (not latest_docs_traffic(traffic) or
+            not isinstance(unknown, dict) or not known_traffic_mask(unknown.get("traffic", False), traffic) or
+            (before is not None and (not isinstance(before, dict) or not latest_docs_traffic(before.get("traffic")))) or
+            (before is None and change.get("actions") != ["create"])):
+        errors.append("docs traffic must be known and route 100 percent to the untagged latest revision")
     try:
         scaling = after["scaling"]
         template = after["template"]
         if (not isinstance(scaling, list) or len(scaling) != 1 or
-                scaling[0].get("min_instance_count") != 0 or scaling[0].get("max_instance_count") != 2):
+                type(scaling[0].get("min_instance_count")) is not int or
+                type(scaling[0].get("max_instance_count")) is not int or
+                scaling[0]["min_instance_count"] != 0 or scaling[0]["max_instance_count"] != 2):
             errors.append("docs must scale from zero to two instances")
         if not isinstance(template, list) or len(template) != 1:
             raise ValueError("invalid template")
@@ -415,26 +434,39 @@ def check_docs_service(resource, after, change, public):
             errors.append("docs must not mount volumes")
         if template.get("max_instance_request_concurrency") != 20:
             errors.append("docs concurrency must be 20")
+        if template.get("timeout") != "60s":
+            errors.append("docs timeout must be 60 seconds")
         containers = template["containers"]
         if not isinstance(containers, list) or len(containers) != 1:
             raise ValueError("invalid containers")
         container = containers[0]
         if container.get("volume_mounts") not in (None, []):
             errors.append("docs must not mount volumes")
-        if container["resources"][0]["limits"].get("memory") != "512Mi":
-            errors.append("docs memory must be 512Mi")
+        if (container.get("command") not in (None, []) or container.get("args") not in (None, []) or
+                container.get("working_dir") not in (None, "")):
+            errors.append("docs must use the image entrypoint")
+        if public and (not isinstance(approved_image, str) or not approved_image.strip() or
+                       container.get("image") != approved_image):
+            errors.append("docs image must match the approved resolved image")
+        resources = container["resources"]
+        if (not isinstance(resources, list) or len(resources) != 1 or
+                resources[0].get("limits") != {"cpu": "1", "memory": "512Mi"} or
+                resources[0].get("cpu_idle") is not True):
+            errors.append("docs runtime must use one CPU and 512Mi")
         env = container.get("env", [])
-        for key, value in (("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/app/docs-store")):
-            matches = [item for item in env if item.get("name") == key]
-            if len(matches) != 1 or matches[0].get("value") != value or matches[0].get("value_source") not in (None, []):
-                errors.append("docs environment must select production and the private store")
+        expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/app/docs-store")}
+        if (not isinstance(env, list) or len(env) != 2 or
+                any(not isinstance(entry, dict) or entry.get("value_source") not in (None, [])
+                    for entry in env) or
+                {(entry.get("name"), entry.get("value")) for entry in env} != expected_env):
+            errors.append("docs environment must contain only the two literal runtime values")
         unknown_template = unknown.get("template", [])
         if unknown_template:
             if not isinstance(unknown_template, list) or len(unknown_template) != 1:
                 raise ValueError("unknown template")
             unknown_template = unknown_template[0]
-            if (unknown_template.get("service_account", False) is not False or
-                    unknown_template.get("max_instance_request_concurrency", False) is not False or
+            if (any(unknown_template.get(field, False) is not False
+                    for field in ("service_account", "max_instance_request_concurrency", "timeout")) or
                     unknown_template.get("volumes") not in (None, False, [])):
                 raise ValueError("unknown template safety field")
             unknown_containers = unknown_template.get("containers", [])
@@ -442,19 +474,27 @@ def check_docs_service(resource, after, change, public):
                 if not isinstance(unknown_containers, list) or len(unknown_containers) != 1:
                     raise ValueError("unknown containers")
                 unknown_container = unknown_containers[0]
-                if unknown_container.get("volume_mounts") not in (None, False, []):
-                    raise ValueError("unknown volume mounts")
+                if (unknown_container.get("image", False) is not False or
+                        any(unknown_container.get(field) not in (None, False, [])
+                            for field in ("volume_mounts", "command", "args")) or
+                        unknown_container.get("working_dir", False) is not False):
+                    raise ValueError("unknown container safety field")
                 unknown_resources = unknown_container.get("resources", [])
                 if unknown_resources:
                     if not isinstance(unknown_resources, list) or len(unknown_resources) != 1:
                         raise ValueError("unknown resources")
                     unknown_limits = unknown_resources[0].get("limits", {})
-                    if not isinstance(unknown_limits, dict) or unknown_limits.get("memory", False) is not False:
-                        raise ValueError("unknown memory limit")
+                    if (not isinstance(unknown_limits, dict) or
+                            any(unknown_limits.get(field, False) is not False for field in ("cpu", "memory")) or
+                            unknown_resources[0].get("cpu_idle", False) is not False):
+                        raise ValueError("unknown runtime limit")
                 unknown_env = unknown_container.get("env", [])
                 if unknown_env:
                     if not isinstance(unknown_env, list) or any(
-                            entry.get("name", False) is not False or entry.get("value", False) is not False
+                            not isinstance(entry, dict) or
+                            entry.get("name", False) is not False or
+                            entry.get("value", False) is not False or
+                            entry.get("value_source") not in (None, False, [])
                             for entry in unknown_env):
                         raise ValueError("unknown environment")
         unknown_scaling = unknown.get("scaling", [])
@@ -468,8 +508,53 @@ def check_docs_service(resource, after, change, public):
     return errors
 
 
+def docs_resource_errors(plan, changes, approved_image):
+    """Require each selected Docs resource once in changes and planned state."""
+    required = {
+        'google_cloud_run_v2_service.services["iyi-docs"]': ("google_cloud_run_v2_service", "name", "iyi-docs"),
+        'google_cloud_run_v2_service_iam_member.docs_proof_invoker["iyi-docs"]':
+            ("google_cloud_run_v2_service_iam_member", "name", "iyi-docs"),
+        'google_firebase_hosting_site.sites["iyi-docs"]': ("google_firebase_hosting_site", "site_id", "iyi-docs"),
+    }
+    try:
+        with (Path(__file__).resolve().parent.parent / "deploy/custom-domains.json").open(encoding="utf-8") as source:
+            selection = json.load(source)
+        if (not isinstance(selection, dict) or set(selection) != {"sites"} or
+                not isinstance(selection["sites"], list) or
+                any(not isinstance(site, str) for site in selection["sites"]) or
+                len(selection["sites"]) != len(set(selection["sites"]))):
+            raise ValueError("invalid domain selection")
+        if "iyi-docs" in selection["sites"]:
+            required['google_firebase_hosting_custom_domain.sites["iyi-docs"]'] = (
+                "google_firebase_hosting_custom_domain", "custom_domain", "docs.iyi.dev")
+        planned = plan["planned_values"]["root_module"]["resources"]
+        if not isinstance(planned, list):
+            raise ValueError("missing planned resources")
+        for address, (kind, field, value) in required.items():
+            matching_changes = [r for r in changes if isinstance(r, dict) and r.get("address") == address]
+            matching_planned = [r for r in planned if isinstance(r, dict) and r.get("address") == address]
+            if len(matching_changes) != 1 or len(matching_planned) != 1:
+                raise ValueError("missing or duplicate resource")
+            item = matching_planned[0]
+            values = item["values"]
+            actual = values.get(field)
+            if field == "name" and isinstance(actual, str):
+                actual = actual.split("/")[-1]
+            if item.get("mode") != "managed" or item.get("type") != kind or actual != value:
+                raise ValueError("unexpected planned resource")
+            if address.startswith("google_cloud_run_v2_service.services"):
+                image = values["template"][0]["containers"][0]["image"]
+                if not isinstance(approved_image, str) or not approved_image.strip() or image != approved_image:
+                    raise ValueError("unexpected planned image")
+                if not latest_docs_traffic(values.get("traffic")):
+                    raise ValueError("unexpected planned Docs traffic")
+    except (OSError, KeyError, IndexError, TypeError, AttributeError, ValueError):
+        return ["public docs require the complete unique planned resource set"]
+    return []
+
+
 def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False,
-          public_probe_allow_image_reference=False, docs_public=None, try_traffic="any"):
+          public_probe_allow_image_reference=False, docs_public=None, docs_image=None, try_traffic="any"):
     if try_traffic not in ("any", "pinned"):
         return ["invalid Try traffic mode"]
     if database_provision is None:
@@ -502,7 +587,9 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
     if docs_public:
         variables = plan.get("variables")
         readiness = variables.get("docs_accounts_ready") if isinstance(variables, dict) else None
-        if not isinstance(readiness, dict) or readiness.get("value") is not True:
+        # Terraform show preserves the raw TF_VAR string even for a bool input.
+        if (not isinstance(readiness, dict) or set(readiness) != {"value"} or
+                (readiness["value"] is not True and readiness["value"] != "true")):
             errors.append("public docs require bootstrapped accounts")
     if any(field in plan and type(plan[field]) is not bool for field in ("errored", "complete")):
         errors.append("invalid plan bookkeeping")
@@ -513,6 +600,8 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         return errors + ["missing resource changes"]
     if not changes and not creation_only:
         errors.append("empty resource changes with managed prior state")
+    if docs_public:
+        errors.extend(docs_resource_errors(plan, changes, docs_image))
     protected = {address for address, _ in TRY_SERVICES.values()} | {'google_cloud_run_v2_service.services["iyi-probe-public"]'}
     addresses = Counter(resource.get("address") for resource in changes
                         if isinstance(resource, dict) and resource.get("mode") == "managed" and
@@ -560,7 +649,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 errors.extend(public_probe_epoch_errors(resource, change, after, public_probe_allow_image_reference))
                 if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
                         after.get("name") == "iyi-docs"):
-                    errors.extend(check_docs_service(resource, after, change, docs_public))
+                    errors.extend(check_docs_service(resource, after, change, docs_public, docs_image))
         if kind == "google_cloud_run_v2_service_iam_member":
             if recoveries and actions == ["update"]:
                 errors.append("IAM updates are forbidden during runner recovery")
@@ -784,8 +873,11 @@ def main():
         if not isinstance(plan, dict):
             raise ValueError("invalid plan")
         is_pr = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+        service_images = json.loads(os.environ.get("TF_VAR_service_images", "{}"))
+        if not isinstance(service_images, dict):
+            raise ValueError("invalid service images")
         errors = check(plan, recovery_allow_tag=is_pr, public_probe_allow_image_reference=is_pr,
-                       try_traffic=args.try_traffic)
+                       docs_image=service_images.get("iyi-docs"), try_traffic=args.try_traffic)
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):
         print("Terraform plan rejected: invalid or unavailable plan data.")

@@ -40,6 +40,12 @@ OUTPUTS = """    outputs:
       docs_enabled: ${{ steps.docs_audience.outputs.enabled }}
       docs_auth: ${{ steps.docs_proof_auth.outcome }}
       docs_proof: ${{ steps.docs_proof.outcome }}
+      docs_public: ${{ steps.docs_gate.outputs.public }}
+      docs_public_origin: ${{ steps.docs_public_origin.outcome }}
+      docs_public_deploy: ${{ steps.docs_public_deploy.outcome }}
+      docs_public_proof: ${{ steps.docs_public_proof.outcome }}
+      docs_rollback: ${{ steps.docs_rollback.outcome }}
+      docs_private_withdraw: ${{ steps.docs_private_withdraw.outcome }}
 """
 
 
@@ -47,33 +53,63 @@ def proof_contract(body):
     audience = step(body, "Read Docs proof audience")
     proof = step(body, "Prove private Docs")
     auth = re.search(r"(?ms)^      - uses: google-github-actions/auth@[^\n]+\n        id: docs_proof_auth\n(.*?)(?=^      - (?:name|uses):|\Z)", body)
-    deploy = step(body, "Deploy Hosting")
+    gate_step = step(body, "Read the Docs public gate")
+    checked_apply = step(body, "Apply checked plan")
+    origin = step(body, "Read public Docs origin")
+    deploy = step(body, "Deploy public Docs Hosting")
+    public_proof = step(body, "Prove public Docs")
+    rollback = step(body, "Roll back unproved Docs")
+    private_withdraw = step(body, "Restore private Docs Hosting")
+    containment_auth = re.search(r"(?ms)^      - uses: google-github-actions/auth@[^\n]+\n        id: docs_containment_auth\n(.*?)(?=^      - (?:name|uses):|\Z)", body)
+    public_auth = re.search(r"(?ms)^      - uses: google-github-actions/auth@[^\n]+\n        id: docs_public_auth\n(.*?)(?=^      - (?:name|uses):|\Z)", body)
     order = [body.find(f"      - name: {name}\n") for name in (
         "Read the Docs public gate", "Create and check plan", "Apply checked plan",
-        "Prove private Try previews", "Read Docs proof audience", "Prove private Docs", "Deploy Hosting")]
+        "Prove private Try previews", "Read Docs proof audience", "Prove private Docs",
+        "Deploy Hosting", "Smoke published Try and Guides routes", "Read public Docs origin",
+        "Deploy public Docs Hosting", "Prove public Docs", "Roll back unproved Docs",
+        "Restore private Docs Hosting")]
     return (all(n >= 0 for n in order) and order == sorted(order) and
-            "if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}" in audience and
+            "if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}" in audience and
             "if: ${{ steps.docs_audience.outputs.enabled == 'true' }}" in proof and
             auth is not None and "if: ${{ steps.docs_audience.outputs.enabled == 'true' }}" in auth.group(1) and
             "id_token_audience: ${{ steps.docs_audience.outputs.url }}" in auth.group(1) and
             "create_credentials_file: false" in auth.group(1) and
             "IYI_DOCS_PROOF_URL: ${{ steps.docs_audience.outputs.url }}" in proof and
             "IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}" in proof and
-            "run: bash scripts/docs-private-proof.sh" in proof and
-            "IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}" in deploy and
-            len(re.findall(r"(?ms)^      - (?:name: [^\n]*Docs[^\n]*|uses: [^\n]*\n        id: docs_[^\n]*)(?:(?!^      - ).)*?^        continue-on-error: true$", body)) == 3 and
+            "run: bash scripts/docs-proof.sh" in proof and
+            "continue-on-error: true" not in gate_step and
+            "id: checked_apply" in checked_apply and "echo 'started=true' >> \"$GITHUB_OUTPUT\"" in checked_apply and
             "continue-on-error: true" in audience and "continue-on-error: true" in auth.group(1) and
-            "id: docs_proof\n" in proof and "continue-on-error: true" in proof and
+            "continue-on-error: true" in proof and "continue-on-error: true" in origin and
+            "continue-on-error: true" in deploy and "continue-on-error: true" in public_proof and
+            "continue-on-error: true" in rollback and
+            "steps.docs_public_origin.outcome == 'success'" in deploy and
+            "steps.docs_public_deploy.outcome == 'success'" in public_proof and
+            "IYI_DOCS_PROOF_MODE: public" in public_proof and
+            "run: bash scripts/docs-proof.sh" in public_proof and
+            "always() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true' && steps.docs_public_proof.outcome != 'success'" in rollback and
+            containment_auth is not None and
+            public_auth is not None and
+            "steps.docs_public_deploy.outcome == 'success'" in public_auth.group(1) and
+            "service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}" in public_auth.group(1) and
+            "continue-on-error: true" in public_auth.group(1) and
+            "always() && steps.checked_apply.outputs.started == 'true'" in containment_auth.group(1) and
+            "service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}" in containment_auth.group(1) and
+            "continue-on-error: true" in containment_auth.group(1) and
+            "always() && steps.docs_gate.outputs.public == 'false' && steps.docs_gate.outputs.has_image == 'true'" in private_withdraw and
+            "continue-on-error: true" in private_withdraw and
+            "run: bash scripts/rollback-docs.sh" in private_withdraw and
+            "run: bash scripts/rollback-docs.sh" in rollback and
             OUTPUTS in body.split("\n    steps:\n", 1)[0])
 
 
-assert proof_contract(apply), "Docs proof must follow private Try proof and use the service audience"
+assert proof_contract(apply), "Docs release must follow Try Hosting and contain failed public proof"
 for old, new in (
-    ("if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}", "if: ${{ true }}"),
+    ("if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}", "if: ${{ true }}"),
     ("id_token_audience: ${{ steps.docs_audience.outputs.url }}", "id_token_audience: https://wrong.run.app"),
     ("IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}", "IYI_DOCS_PROOF_TOKEN: wrong"),
-    ("        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n        continue-on-error: true\n",
-     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n"),
+    ("        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}\n        continue-on-error: true\n",
+     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}\n"),
     ("        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
      "        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
     ("        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
@@ -82,12 +118,22 @@ for old, new in (
      "      - name: Read the Docs public gate\n        id: docs_gate\n        continue-on-error: true\n"),
     ("docs_auth: ${{ steps.docs_proof_auth.outcome }}", "docs_auth: ${{ steps.docs_audience.outcome }}"),
     ("docs_proof: ${{ steps.docs_proof.outcome }}", "docs_proof: ${{ steps.docs_audience.outcome }}"),
+    ("steps.docs_public_origin.outcome == 'success'", "steps.docs_public_origin.outcome != 'success'"),
+    ("steps.docs_public_deploy.outcome == 'success'", "steps.docs_public_deploy.outcome != 'success'"),
+    ("always() && steps.docs_gate.outputs.public == 'true'", "success() && steps.docs_gate.outputs.public == 'true'"),
+    ("steps.checked_apply.outputs.started == 'true'", "steps.checked_apply.outputs.started == 'false'"),
+    ("run: bash scripts/rollback-docs.sh", "run: true"),
+    ("service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}\n      - name: Roll back unproved Docs",
+     "service_account: wrong\n      - name: Roll back unproved Docs"),
+    ("always() && steps.docs_gate.outputs.public == 'false' && steps.docs_gate.outputs.has_image == 'true'",
+     "success() && steps.docs_gate.outputs.public == 'false' && steps.docs_gate.outputs.has_image == 'true'"),
+    ("IYI_DOCS_PROOF_MODE: public", "IYI_DOCS_PROOF_MODE: private"),
 ):
     mutant = apply.replace(old, new, 1)
     assert mutant != apply and not proof_contract(mutant), old
 
-assert json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8")) == {"public": False}, \
-    "public Docs rollout is not implemented"
+rollout = json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8"))
+assert set(rollout) == {"public"} and type(rollout["public"]) is bool
 
 hosting = json.loads((ROOT / "hosting/docs.firebase.json").read_text(encoding="utf-8"))["hosting"]
 assert hosting["site"] == "iyi-docs" and hosting["public"] == "empty"
@@ -156,21 +202,23 @@ sys.exit(2)
     for value, ready_state, expected in (({"public": False}, "true", True),
                                          ({"public": False}, "false", True),
                                          ({"public": True}, "false", False),
-                                         ({"public": True}, "true", False),
+                                         ({"public": True}, "true", True),
                                          ({"public": "false"}, "true", False),
                                          ({"public": False, "extra": 1}, "true", False),
                                          ({}, "true", False)):
         result, written, log = run_gate(value, ready=ready_state)
         assert (result.returncode == 0) == expected and not log, (value, result.stderr, log)
         if expected:
-            assert written == ["public=false"], written
+            assert written == [f"public={str(value['public']).lower()}", "has_image=true"], written
 
-    bypass = gate.replace('if [[ "$public" == true ]]; then', 'if false; then', 1)
+    bypass = gate.replace('if [[ "$public" == true && "$TF_VAR_docs_accounts_ready" != true ]]; then', 'if false; then', 1)
     assert bypass != gate
-    for ready_state in ("false", "true"):
-        result, _, _ = run_gate({"public": True}, ready=ready_state, code=bypass)
-        assert result.returncode == 0, f"public gate bypass did not admit true/{ready_state}"
-        print(f"mutation detected: removing the Docs public guard accepts public=true, ready={ready_state}")
+    result, _, _ = run_gate({"public": True}, ready="false", code=bypass)
+    assert result.returncode == 0, "removing the readiness guard must admit unready accounts"
+    print("mutation detected: removing the Docs readiness guard accepts an unready public service")
+    for images in ("{}", '{"iyi-docs":""}', "invalid"):
+        result, written, log = run(["bash", "-e", "-o", "pipefail", "-c", gate], {"TF_VAR_service_images": images})
+        assert result.returncode != 0 and not written and not log, (images, result.stderr, log)
 
     result, written, log = run(["bash", "-e", "-o", "pipefail", "-c", audience])
     assert result.returncode == 0 and written == ["url=https://iyi-docs-example-uc.a.run.app", "enabled=true"], (result.stderr, written)
@@ -183,14 +231,36 @@ sys.exit(2)
         result, written, _ = run(["bash", "-e", "-o", "pipefail", "-c", audience], overrides)
         assert result.returncode != 0 and "enabled=true" not in written, (overrides, result.stderr, written)
 
+    public_config = tmp / "hosting/docs.firebase.json"
+    original_hosting = json.loads(public_config.read_text(encoding="utf-8"))
+    for directive, expected in (("nofollow, noindex", True), ("googlebot: noindex, nofollow", False),
+                                ("nofollow, googlebot: follow, noindex", False)):
+        candidate = json.loads(json.dumps(original_hosting))
+        for rule in candidate["hosting"]["headers"]:
+            rule["headers"][0]["value"] = directive
+        public_config.write_text(json.dumps(candidate), encoding="utf-8")
+        result, _, log = run(["bash", str(ROOT / "scripts/deploy-docs.sh")], {"IYI_DOCS_PUBLIC": "true"})
+        assert (result.returncode == 0) == expected, (directive, result.stderr, log)
+        if not expected:
+            assert not log, ("unsafe crawler policy reached Firebase", directive, log)
+    source = (ROOT / "scripts/deploy-docs.sh").read_text(encoding="utf-8")
+    mutant = source.replace('(.scoped | not) and $directive == "noindex"', '$directive == "noindex"', 1)
+    assert mutant != source, "crawler deployment mutation did not apply"
+    mutant_path = tmp / "mutant-deploy-docs.sh"
+    mutant_path.write_text(mutant, encoding="utf-8")
+    result, _, log = run(["bash", str(mutant_path)], {"IYI_DOCS_PUBLIC": "true"})
+    assert result.returncode == 0 and any("deploy" in item for item in log), (result.stderr, log)
+    print("mutation detected: scoped crawler directive treated as global")
+    public_config.write_text(json.dumps(original_hosting), encoding="utf-8")
+
     deploy = ROOT / "scripts/deploy.sh"
     result, _, log = run(["bash", str(deploy)])
     assert result.returncode == 0 and not any("deploy" in item for item in log), (result.stderr, log)
     for ready_state in ("false", "true"):
         result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "true", "TF_VAR_docs_accounts_ready": ready_state})
-        assert result.returncode != 0 and not log, (ready_state, result.stderr, log)
+        assert result.returncode == 0 and not any("deploy" in item for item in log), (ready_state, result.stderr, log)
     result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "invalid"})
-    assert result.returncode != 0 and not log
+    assert result.returncode == 0 and not any("deploy" in item for item in log), (result.stderr, log)
     result, _, log = run(["bash", str(ROOT / "scripts/smoke.sh")])
     assert result.returncode == 0 and not log, (result.stderr, log)
     result, _, log = run(["bash", str(ROOT / "scripts/set-hosting-retention.sh")])

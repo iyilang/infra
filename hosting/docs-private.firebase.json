@@ -1,0 +1,9 @@
+{
+  "hosting": {
+    "site": "iyi-docs",
+    "public": "empty",
+    "headers": [
+      {"source": "**", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]}
+    ]
+  }
+}

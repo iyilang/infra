@@ -13,19 +13,6 @@ if [[ "$project" != iyi-lang ]]; then
   echo 'Unexpected project; refusing Hosting deployment.' >&2
   exit 1
 fi
-case "${IYI_DOCS_PUBLIC:-false}" in
-  false) ;;
-  true)
-    if [[ "${TF_VAR_docs_accounts_ready:-false}" != true ]]; then
-      echo 'Public Docs requires ready accounts.' >&2
-    else
-      echo 'Public Docs rollout is not implemented.' >&2
-    fi
-    exit 1
-    ;;
-  *) echo 'IYI_DOCS_PUBLIC must be true or false.' >&2; exit 1 ;;
-esac
-
 if ! jq -e 'type == "object" and all(.[]; type == "string")' <<<"$images" >/dev/null 2>&1; then
   echo 'Service images must be an object of service names to image strings.' >&2
   exit 1

@@ -13,6 +13,27 @@ spec = importlib.util.spec_from_file_location("check_plan", path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
+# These isolated fixtures exercise the private policy unless a case opts into public mode.
+_check = module.check
+def private_check(plan, **kwargs):
+    kwargs.setdefault("docs_public", False)
+    return _check(plan, **kwargs)
+module.check = private_check
+
+
+def run_private_cli(args, **kwargs):
+    """Run the real CLI with an explicit private Docs configuration for unrelated fixtures."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "scripts").mkdir()
+        (root / "deploy").mkdir()
+        cli = root / "scripts" / path.name
+        cli.write_bytes(path.read_bytes())
+        for name in ("newsletter.json", "custom-domains.json"):
+            (root / "deploy" / name).write_bytes((path.parent.parent / "deploy" / name).read_bytes())
+        (root / "deploy" / "docs.json").write_text('{"public": false}\n', encoding="utf-8")
+        return subprocess.run(["python3", str(cli), *args], **kwargs)
+
 
 def plan(kind, actions, after, *, existing=False):
     address = f"{kind}.example"
@@ -246,8 +267,8 @@ for service in ("iyi-try", "iyi-guides"):
     with tempfile.TemporaryDirectory() as directory:
         plan_path = Path(directory) / "plan.json"
         plan_path.write_text(json.dumps(public_service), encoding="utf-8")
-        result = subprocess.run(["python3", str(path), str(plan_path)], capture_output=True, text=True,
-                                env=os.environ | {"TF_VAR_try_public_access": "true"})
+        result = run_private_cli([str(plan_path)], capture_output=True, text=True,
+                                 env=os.environ | {"TF_VAR_try_public_access": "true"})
         assert result.returncode != 0, "environment flags must not make a public plan acceptable"
     for value in (True, None, "false"):
         candidate = copy.deepcopy(private_service)
@@ -271,14 +292,16 @@ docs = {
     "location": "us-central1",
     "ingress": "INGRESS_TRAFFIC_ALL",
     "invoker_iam_disabled": False,
+    "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100, "revision": "", "tag": ""}],
     "scaling": [{"min_instance_count": 0, "max_instance_count": 2}],
     "template": [{
         "service_account": "iyi-docs@iyi-lang.iam.gserviceaccount.com",
         "max_instance_request_concurrency": 20,
+        "timeout": "60s",
         "volumes": [],
         "containers": [{
             "volume_mounts": [],
-            "resources": [{"limits": {"cpu": "1", "memory": "512Mi"}}],
+            "resources": [{"cpu_idle": True, "limits": {"cpu": "1", "memory": "512Mi"}}],
             "env": [{"name": "IYI_WEB_ENV", "value": "production"},
                     {"name": "DOCS_DIR", "value": "/app/docs-store"}],
         }],
@@ -334,9 +357,118 @@ public_docs = copy.deepcopy(docs)
 public_docs["invoker_iam_disabled"] = True
 candidate = docs_service(public_docs)
 assert module.check(candidate), "the committed private gate must reject disabled invoker IAM"
-assert module.check(candidate, docs_public=True), "public requires account readiness in the plan"
-candidate["variables"] = {"docs_accounts_ready": {"value": True}}
-assert not module.check(candidate, docs_public=True), "the later public gate requires ready accounts"
+fixture_spec = importlib.util.spec_from_file_location("docs_public_fixture", path.with_name("test-docs-public-plan.py"))
+fixture = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(fixture)
+complete = fixture.valid_plan()
+assert not _check(complete, docs_public=True, docs_image=fixture.IMAGE), "complete public baseline must pass"
+
+# Terraform saves TF_VAR bool inputs as strings in its real plan JSON, while a
+# JSON tfvars file preserves a JSON boolean. Exercise both through show -json.
+with tempfile.TemporaryDirectory(prefix="iyi-docs-real-plan-") as directory:
+    root = Path(directory)
+    (root / "main.tf").write_text('''variable "docs_accounts_ready" {
+  type = bool
+  nullable = false
+  default = false
+}
+output "readiness" {
+  value = var.docs_accounts_ready
+}
+''', encoding="utf-8")
+    (root / "ready.tfvars.json").write_text('{"docs_accounts_ready":true}', encoding="utf-8")
+    clean_env = {key: value for key, value in os.environ.items()
+                 if not key.startswith(("TF_VAR_", "TF_CLI_ARGS")) and
+                 key not in ("TF_WORKSPACE", "TF_DATA_DIR", "TF_CLI_CONFIG_FILE")}
+    clean_env.update(TF_IN_AUTOMATION="true", CHECKPOINT_DISABLE="1")
+    subprocess.run(["terraform", "init", "-backend=false", "-input=false", "-no-color"],
+                   cwd=root, env=clean_env, capture_output=True, text=True, check=True)
+
+    def saved_plan(value=None, *, typed=False):
+        env = clean_env | ({"TF_VAR_docs_accounts_ready": value} if value is not None else {})
+        args = ["terraform", "plan", "-input=false", "-lock=false", "-no-color", "-out=saved.plan"]
+        if typed:
+            args.insert(-1, "-var-file=ready.tfvars.json")
+        subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, check=True)
+        result = subprocess.run(["terraform", "show", "-json", "saved.plan"],
+                                cwd=root, env=env, capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)
+
+    for raw, evaluated in (("true", True), ("false", False)):
+        saved = saved_plan(raw)
+        assert saved["variables"]["docs_accounts_ready"]["value"] == raw, saved["variables"]
+        assert saved["output_changes"]["readiness"]["after"] is evaluated
+        candidate = copy.deepcopy(complete)
+        candidate["variables"] = saved["variables"]
+        errors = _check(candidate, docs_public=True, docs_image=fixture.IMAGE)
+        expected = [] if evaluated else ["public docs require bootstrapped accounts"]
+        assert errors == expected, ("real saved Terraform plan", raw, errors)
+        if evaluated:
+            real_ready = copy.deepcopy(candidate)
+        plan_path = root / "real-shape-plan.json"
+        plan_path.write_text(json.dumps(candidate), encoding="utf-8")
+        # A true ambient variable must never override the saved plan's false value.
+        cli_env = clean_env | {"TF_VAR_service_images": json.dumps({"iyi-docs": fixture.IMAGE}),
+                               "TF_VAR_docs_accounts_ready": "true"}
+        cli = subprocess.run(["python3", str(path), str(plan_path)], cwd=path.parent.parent,
+                             env=cli_env, capture_output=True, text=True)
+        assert cli.returncode == (0 if evaluated else 1), ("plan gate CLI", raw, cli.stderr)
+
+    saved = saved_plan(typed=True)
+    assert saved["variables"]["docs_accounts_ready"]["value"] is True
+    assert saved["output_changes"]["readiness"]["after"] is True
+    typed_ready = copy.deepcopy(complete)
+    typed_ready["variables"] = saved["variables"]
+    assert not _check(typed_ready, docs_public=True, docs_image=fixture.IMAGE), "typed true plan refused"
+    saved = saved_plan()
+    assert saved["output_changes"]["readiness"]["after"] is False
+    default_plan = copy.deepcopy(complete)
+    default_plan["variables"] = saved.get("variables")
+    assert _check(default_plan, docs_public=True, docs_image=fixture.IMAGE) == [
+        "public docs require bootstrapped accounts"], "default or absent readiness must fail"
+for readiness in (False, "false", None, "missing", "TRUE", " true", "true ", "yes", "1", 1, 0, {}, [], {"unknown": True}):
+    candidate = copy.deepcopy(complete)
+    if readiness == "missing":
+        del candidate["variables"]["docs_accounts_ready"]
+    else:
+        candidate["variables"]["docs_accounts_ready"]["value"] = readiness
+    errors = _check(candidate, docs_public=True, docs_image=fixture.IMAGE)
+    assert errors == ["public docs require bootstrapped accounts"], (readiness, errors)
+for variables in (None, [], {}, {"docs_accounts_ready": True}, {"docs_accounts_ready": {}},
+                  {"docs_accounts_ready": {"unknown": True}},
+                  {"docs_accounts_ready": {"value": True, "unknown": True}},
+                  {"docs_accounts_ready": {"value": "true", "unknown": True}}):
+    candidate = copy.deepcopy(complete)
+    candidate["variables"] = variables
+    assert _check(candidate, docs_public=True, docs_image=fixture.IMAGE) == [
+        "public docs require bootstrapped accounts"], ("malformed or unknown readiness", variables)
+
+# This is a negative control for the test, not a replacement policy.
+source = path.read_text(encoding="utf-8")
+predicate = ('if (not isinstance(readiness, dict) or set(readiness) != {"value"} or\n'
+             '                (readiness["value"] is not True and readiness["value"] != "true")):')
+mutated = source.replace(predicate, "if False:", 1)
+assert mutated != source, "readiness mutation did not apply"
+namespace = {"__name__": "mutated_check_plan", "__file__": str(path)}
+exec(compile(mutated, str(path), "exec"), namespace)
+assert not namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE), \
+    "removing readiness must admit this otherwise valid public plan"
+print("mutation detected: removing public Docs readiness admits an unready complete plan")
+strict = source.replace('(readiness["value"] is not True and readiness["value"] != "true")',
+                        'readiness["value"] is not True', 1)
+assert strict != source, "strict-only mutation did not apply"
+strict_namespace = {"__name__": "strict_check_plan", "__file__": str(path)}
+exec(compile(strict, str(path), "exec"), strict_namespace)
+assert strict_namespace["check"](real_ready, docs_public=True, docs_image=fixture.IMAGE) == [
+    "public docs require bootstrapped accounts"], "real saved-plan regression must detect strict-only guard"
+print("mutation detected: strict-only guard rejects the real saved Terraform plan")
+unknown_mutant = source.replace('set(readiness) != {"value"}', 'False', 1)
+assert unknown_mutant != source, "unknown readiness mutation did not apply"
+unknown_namespace = {"__name__": "unknown_check_plan", "__file__": str(path)}
+exec(compile(unknown_mutant, str(path), "exec"), unknown_namespace)
+assert not unknown_namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE), \
+    "removing the exact readiness shape guard must admit an unknown input"
+print("mutation detected: readiness with an unknown flag is accepted without the shape guard")
 assert module.check(docs_service(docs), docs_public=True), "public mode must match the service IAM setting"
 
 docs_invoker = {**invoker, "name": "iyi-docs",
@@ -725,7 +857,7 @@ def test_default_latest_and_cli_mode():
         plan_path.write_text(json.dumps(candidate), encoding="utf-8")
         for options, expected in (([], 0), (["--try-traffic", "any"], 0),
                                   (["--try-traffic", "pinned"], 1), (["--try-traffic", "invalid"], 2)):
-            result = subprocess.run(["python3", str(path), *options, str(plan_path)], capture_output=True, text=True)
+            result = run_private_cli([*options, str(plan_path)], capture_output=True, text=True)
             assert result.returncode == expected, ("CLI traffic mode", options, result.stderr)
 
 
@@ -956,7 +1088,7 @@ def test_review_cli_regressions():
         plan_path = Path(directory) / "plan.json"
         for name, raw in review_cli_cases():
             plan_path.write_text(raw, encoding="utf-8")
-            result = subprocess.run(["python3", str(path), str(plan_path)], capture_output=True, text=True)
+            result = run_private_cli([str(plan_path)], capture_output=True, text=True)
             assert result.returncode == 1, (name, result.returncode, result.stdout, result.stderr)
 
 
@@ -1022,9 +1154,8 @@ def test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch():
         plan_path = Path(directory) / "public-probe-plan.json"
         plan_path.write_text(json.dumps(image), encoding="utf-8")
         for event, expected in (("push", 1), ("pull_request", 0)):
-            result = subprocess.run(["python3", str(path), str(plan_path)],
-                                    env=os.environ | {"GITHUB_EVENT_NAME": event},
-                                    capture_output=True, text=True)
+            result = run_private_cli([str(plan_path)], env=os.environ | {"GITHUB_EVENT_NAME": event},
+                                     capture_output=True, text=True)
             assert result.returncode == expected, (event, result.returncode, result.stdout, result.stderr)
     unknown_epoch = copy.deepcopy(candidate)
     unknown_epoch["resource_changes"][0]["change"]["after_unknown"]["template"] = [

@@ -3,14 +3,14 @@
 
 Closed context: IYI_TRY_MODE=closed, or a release or public flag that is false,
 missing, malformed, wrong-typed or duplicate-keyed. It never calls GCS or the
-driver. In-job it quarantines without a main-tip check, as the baseline's direct
-quarantine step does. Under --job it checks main first and refuses a stale
-revision before any write.
+driver. In-job it quarantines without a main-tip check, as the baseline does.
+Under --job it checks main first and refuses a stale revision before any write.
 
-Zero-downtime context: any other mode with both flags true. The own record rolls
-back without a main-tip check. A quarantine verdict quarantines without a tip
-check in-job and with one under --job. An absent or invalid verdict never
-quarantines.
+With both flags true, an empty mode is a no-op in-job, because this run started no
+transaction there. Under --job the driver decides: an owned record rolls back, and a
+missing record is a no-op. Zero-downtime recovery uses the driver. The mode disabled,
+which classify writes while Try accounts are not ready, takes the closed path. Any
+other mode refuses.
 """
 import collections
 import json
@@ -21,7 +21,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).with_name("try-recover.sh")
-Run = collections.namedtuple("Run", "rc stderr calls raw")
+Run = collections.namedtuple("Run", "rc stderr calls raw stdout")
 IN_JOB = ()
 JOB = ("--job",)
 OPEN_FLAG = '{"zero_downtime":true}'
@@ -51,8 +51,45 @@ CONTAINING_CASES = (
 )
 VERDICT_QUARANTINE = json.dumps({"quarantine": True, "reason": "closed", "unverifiable": []})
 VERDICT_RESTORED = json.dumps({"quarantine": False, "reason": "restored", "unverifiable": []})
-ROLLOUT_FAKE = '''import json, os, pathlib, sys
+ROLLOUT_FAKE = '''import json, os, pathlib, runpy, sys
 with open(os.environ["CALLS"], "a") as f: f.write("recover " + " ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("FORBID_DRIVER") == "1": sys.exit(98)
+if os.environ.get("REAL_RECOVERY") == "1":
+    fixture = runpy.run_path(os.environ["ROLLOUT_FIXTURE"])
+    r = fixture["r"]
+    class LoggedCloud(fixture["FakeCloud"]):
+        def get_object(self, name):
+            with open(os.environ["CALLS"], "a") as f: f.write("gcs-read " + name + "\\n")
+            return super().get_object(name)
+    cloud = LoggedCloud()
+    record = os.environ.get("RECORD", "none")
+    if record in ("own", "foreign"):
+        tx = "123-1" if record == "own" else "999-1"
+        cloud.objects[r.ACTIVE] = (fixture["handwritten_record"](tx=tx), 1)
+        cloud.next_generation = 2
+    if record == "promoted":
+        body = fixture["handwritten_record"](tx="123-1", state="releasing")
+        for i, name in enumerate(r.SERVICES):
+            letter = "abcdef"[i]
+            candidate = {"revision": name + "-new", "image": fixture["template"](letter)["containers"][0]["image"],
+                         "template": fixture["template"](letter), "tag": None, "tag_uri": None}
+            body["services"][name]["candidate"] = candidate
+            live = cloud.services[name]
+            live["latestCreatedRevision"] = live["latestReadyRevision"] = candidate["revision"]
+            live["traffic"] = [r.revision_target(candidate["revision"])]
+            live["trafficStatuses"] = [{"revision": candidate["revision"], "percent": 100}]
+        cloud.objects[r.ACTIVE] = (body, 1)
+        cloud.next_generation = 2
+    if record == "malformed":
+        cloud.objects[r.ACTIVE] = ({"tx": "123-1"}, 1)
+        cloud.next_generation = 2
+    if record == "unreadable":
+        cloud.fail_read.add(r.ACTIVE)
+    rc = r.main(sys.argv[1:], cloud=cloud, env=os.environ, root=pathlib.Path.cwd())
+    with open(os.environ["CALLS"], "a") as f:
+        for call in cloud.calls: f.write("cloud-" + call[0] + " " + call[1] + "\\n")
+        f.write("verdict " + pathlib.Path(sys.argv[3]).read_text().strip() + "\\n")
+    sys.exit(rc)
 if os.environ.get("GCS_STATUS") == "503":
     print("GCS: HTTP 503 Service Unavailable", file=sys.stderr)
     pathlib.Path(sys.argv[3]).write_text(json.dumps({
@@ -76,14 +113,25 @@ class RecoveryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         (self.root / "scripts").mkdir()
         (self.root / "deploy").mkdir()
+        (self.root / "bin").mkdir()
+        for tool in ("gcloud", "gsutil", "curl"):
+            command = self.root / "bin" / tool
+            command.write_text('#!/bin/bash\necho "forbidden-cloud:$0 $*" >>"$CALLS"\nexit 97\n')
+            command.chmod(0o755)
         (self.root / "scripts/try-rollout.py").write_text(ROLLOUT_FAKE)
         (self.root / "scripts/main-tip.sh").write_text(MAIN_TIP_FAKE)
         (self.root / "scripts/try-quarantine.sh").write_text(QUARANTINE_FAKE)
         (self.root / "scripts/try-recover.sh").symlink_to(SCRIPT.resolve())
         self.calls = self.root / "calls"
-        self.env = {"PATH": os.environ.get("PATH", ""), "CALLS": str(self.calls),
-                    "RUNNER_TEMP": str(self.root), "GITHUB_SHA": "a" * 40,
-                    "VERDICT": VERDICT_RESTORED}
+        self.env = {
+            "PATH": str(self.root / "bin") + os.pathsep + os.environ.get("PATH", ""),
+            "CALLS": str(self.calls), "RUNNER_TEMP": str(self.root), "GITHUB_SHA": "a" * 40,
+            "VERDICT": VERDICT_RESTORED, "ROLLOUT_FIXTURE": str(SCRIPT.with_name("test-try-rollout.py")),
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "IYI_PROJECT_ID": "iyi-lang", "TF_VAR_try_accounts_ready": "true",
+        }
 
     def case_env(self, mode, flags, extra):
         for name, content in zip(("try-release.json", "try-guides.json"), flags):
@@ -98,16 +146,16 @@ class RecoveryTests(unittest.TestCase):
         self.calls.write_text("")
         return env
 
-    def result(self, rc, stderr):
+    def result(self, rc, stderr, stdout=""):
         raw = self.calls.read_text().splitlines()
         calls = ["recover" if line.startswith("recover ") else line for line in raw]
-        return Run(rc, stderr, calls, raw)
+        return Run(rc, stderr, calls, raw, stdout)
 
     def run_recovery(self, mode=None, flags=(OPEN_FLAG, OPEN_GATE), args=(), **extra):
         env = self.case_env(mode, flags, extra)
-        done = subprocess.run(["bash", str(SCRIPT), *args], cwd=self.root, env=env,
+        done = subprocess.run(["bash", "scripts/try-recover.sh", *args], cwd=self.root, env=env,
                               capture_output=True, text=True)
-        return self.result(done.returncode, done.stderr)
+        return self.result(done.returncode, done.stderr, done.stdout)
 
     def run_baseline(self, args=(), **extra):
         """Replay the main workflow's checkout, admission, setup and quarantine order."""
@@ -133,6 +181,7 @@ class RecoveryTests(unittest.TestCase):
                    "google-github-actions/setup-gcloud": "cloud-setup",
                    "actions/setup-node": "node-setup"}
         env = self.case_env(mode, flags, extra)
+        stdout = ""
         for item in steps:
             self.assertNotIn("if", item)
             self.assertIs(item.get("continue-on-error", False), False)
@@ -146,9 +195,10 @@ class RecoveryTests(unittest.TestCase):
                 self.assertNotIn("shell", item)
                 done = subprocess.run(["bash", "-e", "-c", item["run"]], cwd=self.root,
                                       env=env, capture_output=True, text=True)
+                stdout += done.stdout
                 if done.returncode:
-                    return self.result(done.returncode, done.stderr)
-        return self.result(0, "")
+                    return self.result(done.returncode, done.stderr, stdout)
+        return self.result(0, "", stdout)
 
     def assert_contained(self, run, job, stale):
         if job and stale:
@@ -178,16 +228,106 @@ class RecoveryTests(unittest.TestCase):
                                                 GCS_STATUS="503", TIP_EXIT="1" if stale else "0")
                         self.assert_contained(run, bool(args), stale)
 
-    def test_open_flags_with_a_non_closed_mode_run_the_driver_without_main_tip(self):
-        for mode in ("", "zero-downtime", "disabled", "Closed"):
+    def test_empty_mode_in_job_with_open_flags_is_a_gcs_free_noop(self):
+        expected = {"quarantine": False, "reason": "no transaction started by this run", "unverifiable": []}
+        for record in ("none", "own", "promoted", "foreign", "malformed", "unreadable"):
+            for mode in (None, ""):
+                for tip in ("0", "1"):
+                    with self.subTest(record=record, mode=mode, tip=tip):
+                        run = self.run_recovery(mode=mode, REAL_RECOVERY="1", RECORD=record, FORBID_DRIVER="1",
+                                                TIP_EXIT=tip, TIP_PRE_EXIT=tip, QUARANTINE_EXIT="19",
+                                                GCS_STATUS="503")
+                        self.assertEqual(run.rc, 0, run.stderr)
+                        self.assertEqual(run.calls, [])
+                        self.assertEqual(json.loads(run.stdout), expected)
+
+    def test_empty_mode_under_job_follows_the_owned_record(self):
+        for record in ("none", "own", "promoted", "foreign", "malformed", "unreadable"):
+            for tip in ("0", "1"):
+                with self.subTest(record=record, tip=tip):
+                    run = self.run_standalone(mode="", REAL_RECOVERY="1", RECORD=record,
+                                              TIP_EXIT=tip, TIP_PRE_EXIT=tip, QUARANTINE_EXIT="19")
+                    writes = [line for line in run.calls
+                              if line.startswith(("cloud-put ", "cloud-delete ", "cloud-patch "))]
+                    self.assertIn("recover", run.calls)
+                    self.assertNotIn("quarantine", run.calls)
+                    self.assertNotIn("tip", run.calls)
+                    if record in ("foreign", "malformed", "unreadable"):
+                        self.assertNotEqual(run.rc, 0, run.stderr)
+                        self.assertEqual(writes, [])
+                        continue
+                    self.assertEqual(run.rc, 0, run.stderr)
+                    self.assertIn("gcs-read try-release/active.json", run.calls)
+                    verdict = json.loads(next(line[8:] for line in run.raw if line.startswith("verdict ")))
+                    reason = {"none": "no active release", "own": "rollback completed",
+                              "promoted": "rollback completed"}[record]
+                    self.assertEqual(verdict["reason"], reason)
+                    if record == "none":
+                        self.assertEqual(writes, [])
+                    else:
+                        self.assertIn("cloud-delete try-release/active.json", writes)
+                    if record == "promoted":
+                        self.assertTrue(any(line.startswith("cloud-patch ") for line in writes))
+
+    def test_unknown_mode_refuses_before_any_write_for_all_flag_states(self):
+        for flag, gate, _ in FLAG_SETS:
+            for mode in ("bogus", "Closed", "zero-downtime-typo"):
+                for standalone in (False, True):
+                    with self.subTest(flag=flag, gate=gate, mode=mode, standalone=standalone):
+                        runner = self.run_standalone if standalone else self.run_recovery
+                        run = runner(mode=mode, flags=(flag, gate), FORBID_DRIVER="1")
+                        self.assertNotEqual(run.rc, 0)
+                        self.assertEqual(run.calls, ["checkout"] if standalone else [])
+                        self.assertIn("Unknown Try release mode", run.stderr)
+
+    def test_disabled_mode_takes_the_closed_path(self):
+        # classify writes disabled while Try accounts are not ready. Main contains it as closed.
+        for flag, gate in NOT_OPEN_FLAGS:
             for args in (IN_JOB, JOB):
-                for gcs_failed in (False, True):
-                    with self.subTest(mode=mode, args=args, gcs_failed=gcs_failed):
-                        extra = {"GCS_STATUS": "503"} if gcs_failed else {}
-                        run = self.run_recovery(mode=mode, args=args, TIP_EXIT="1", **extra)
-                        self.assertEqual(run.calls, ["recover"])
-                        self.assertEqual(run.raw[0].endswith(" --job"), bool(args))
-                        self.assertEqual(run.rc != 0, gcs_failed, run.stderr)
+                for stale in (False, True):
+                    with self.subTest(flag=flag, gate=gate, args=args, stale=stale):
+                        run = self.run_recovery(mode="disabled", flags=(flag, gate), args=args,
+                                                GCS_STATUS="503", TIP_EXIT="1" if stale else "0")
+                        self.assert_contained(run, bool(args), stale)
+
+    def test_open_flags_with_zero_downtime_or_disabled_use_the_driver_without_main_tip(self):
+        for standalone in (False, True):
+            for mode in ("zero-downtime", "disabled"):
+                for reason in ("rollback completed", "no active release"):
+                    for gcs_failed in (False, True):
+                        with self.subTest(standalone=standalone, mode=mode, reason=reason,
+                                          gcs_failed=gcs_failed):
+                            value = json.dumps({"quarantine": False, "reason": reason, "unverifiable": []})
+                            extra = {"GCS_STATUS": "503"} if gcs_failed else {}
+                            runner = self.run_standalone if standalone else self.run_recovery
+                            run = runner(mode=mode, TIP_EXIT="1", TIP_PRE_EXIT="1", VERDICT=value, **extra)
+                            prefix = ["checkout", "auth", "cloud-setup", "node-setup"] if standalone else []
+                            self.assertEqual(run.calls, prefix + ["recover"])
+                            self.assertEqual(run.raw[-1].endswith(" --job"), standalone)
+                            self.assertEqual(run.rc != 0, gcs_failed, run.stderr)
+
+    def test_zero_downtime_real_driver_owns_records(self):
+        for standalone in (False, True):
+            for record in ("none", "own", "foreign"):
+                for tip in ("0", "1"):
+                    with self.subTest(standalone=standalone, record=record, tip=tip):
+                        runner = self.run_standalone if standalone else self.run_recovery
+                        run = runner(mode="zero-downtime", REAL_RECOVERY="1", RECORD=record,
+                                     TIP_EXIT=tip, TIP_PRE_EXIT=tip)
+                        self.assertEqual(run.rc != 0, record == "foreign", run.stderr)
+                        self.assertIn("recover", run.calls)
+                        self.assertIn("gcs-read try-release/active.json", run.calls)
+                        self.assertNotIn("tip", run.calls)
+                        self.assertNotIn("quarantine", run.calls)
+                        verdict = json.loads(next(line[8:] for line in run.calls if line.startswith("verdict ")))
+                        expected = {"none": "no active release", "own": "rollback completed",
+                                    "foreign": "state unknown"}
+                        self.assertEqual(verdict["reason"], expected[record])
+                        if record == "own":
+                            self.assertIn("cloud-delete try-release/active.json", run.calls)
+                        else:
+                            self.assertFalse(any(line.startswith(("cloud-put ", "cloud-delete ", "cloud-patch "))
+                                                 for line in run.calls))
 
     def test_in_job_closed_containment_on_stale_main_makes_no_tip_or_gcs_call(self):
         # Main moved after Open, so the tip is stale. In-job still quarantines both fronts.
@@ -292,12 +432,12 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(run.calls, ["recover", "quarantine"])
 
     def test_failed_recovery_keeps_unknown_public_state(self):
-        # Open flags and an empty mode take the driver path. No verdict means no quarantine.
-        for mode in (None, ""):
+        for args in (IN_JOB, JOB):
             for gcs_failed in (False, True):
-                with self.subTest(mode=mode, gcs_failed=gcs_failed):
+                with self.subTest(args=args, gcs_failed=gcs_failed):
                     extra = {"GCS_STATUS": "503"} if gcs_failed else {}
-                    run = self.run_recovery(mode=mode, VERDICT="missing", RECOVER_EXIT="1", **extra)
+                    run = self.run_recovery(mode="zero-downtime", args=args,
+                                            VERDICT="missing", RECOVER_EXIT="1", **extra)
                     self.assertNotEqual(run.rc, 0)
                     self.assertEqual(run.calls, ["recover"])
 
@@ -318,7 +458,7 @@ class RecoveryTests(unittest.TestCase):
             'sys.exit(int(os.environ.get("RECOVER_EXIT", "0")))',
             'assert os.environ.get("IYI_TRY_PUBLIC") == os.environ["EXPECTED_GATE"]\n'
             'sys.exit(int(os.environ.get("RECOVER_EXIT", "0")))'))
-        run = self.run_recovery(mode=None, flags=(OPEN_FLAG, OPEN_GATE),
+        run = self.run_recovery(mode="zero-downtime", flags=(OPEN_FLAG, OPEN_GATE),
                                 EXPECTED_GATE="true", IYI_TRY_PUBLIC="stale")
         self.assertEqual(run.rc, 0, run.stderr)
         self.assertEqual(run.calls, ["recover"])
@@ -335,6 +475,65 @@ class RecoveryTests(unittest.TestCase):
                                         args=args, VERDICT=value, RECOVER_EXIT="1")
                 self.assertEqual(run.rc, 0, run.stderr)
                 self.assertEqual(run.calls, calls)
+
+    def test_recovery_contract_rejects_mutants(self):
+        """Each mutant must break the contract of every entry point it can reach."""
+        noop = {"quarantine": False, "reason": "no transaction started by this run", "unverifiable": []}
+
+        def in_job_noop(run, standalone):
+            try:
+                payload = json.loads(run.stdout)
+            except ValueError:
+                payload = None
+            return run.rc == 0 and run.calls == [] and payload == noop
+
+        def standalone_driver(run, standalone):
+            return run.rc == 0 and run.calls == ["checkout", "auth", "cloud-setup", "node-setup", "recover"]
+
+        def refused_holds(run, standalone):
+            prefix = ["checkout"] if standalone else []
+            return run.rc != 0 and run.calls == prefix and "Unknown Try release mode" in run.stderr
+
+        def closed_holds(run, standalone):
+            return run.rc == 0 and "quarantine" in run.calls
+
+        source = SCRIPT.read_text()
+        in_job_empty = 'if [[ -z "$mode" && ${#job[@]} -eq 0 ]]; then\n'
+        unknown = "  *) echo 'Unknown Try release mode; refusing recovery.' >&2; exit 1 ;;\n"
+        closed = '  quarantine\n}\n\nif [[ "$closed_context" == true ]]; then'
+        verdict = ("  printf '%s\\n' '{\"quarantine\":false,\"reason\":\"no transaction started by this run\","
+                   "\"unverifiable\":[]}'\n")
+        mutants = (
+            ("in-job empty mode reads GCS", in_job_empty,
+             in_job_empty + "  gcloud storage cat gs://fake/active.json\n", "", (False,), in_job_noop),
+            ("in-job empty mode quarantines", in_job_empty,
+             in_job_empty + "  quarantine\n", "", (False,), in_job_noop),
+            ("in-job empty mode calls the driver", in_job_empty,
+             in_job_empty + 'python3 scripts/try-rollout.py recover --verdict "$RUNNER_TEMP/verdict.json"\n',
+             "", (False,), in_job_noop),
+            ("in-job verdict missing", verdict, "  :\n", "", (False,), in_job_noop),
+            ("standalone empty mode is a no-op (the e3f8605 defect)", in_job_empty,
+             'if [[ -z "$mode" ]]; then\n', "", (True,), standalone_driver),
+            ("unknown mode accepted", unknown, "  *) : ;;\n", "surprise", (False, True), refused_holds),
+            ("closed behaviour changed", closed,
+             '  :\n}\n\nif [[ "$closed_context" == true ]]; then', "closed", (False, True), closed_holds),
+        )
+        script = self.root / "scripts/try-recover.sh"
+        for label, old, new, mode, entries, holds in mutants:
+            self.assertEqual(source.count(old), 1, label)
+            for standalone in entries:
+                runner = self.run_standalone if standalone else self.run_recovery
+                # Only standalone recovery may reach the driver; every other entry must not.
+                extra = {} if holds is standalone_driver else {"FORBID_DRIVER": "1"}
+                with self.subTest(mutant=label, standalone=standalone):
+                    script.unlink()
+                    script.symlink_to(SCRIPT.resolve())
+                    real = runner(mode=mode, **extra)
+                    self.assertTrue(holds(real, standalone), real)
+                    script.unlink()
+                    script.write_text(source.replace(old, new, 1))
+                    mutant = runner(mode=mode, **extra)
+                    self.assertFalse(holds(mutant, standalone), (label, mutant))
 
 
 if __name__ == "__main__":

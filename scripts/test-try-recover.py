@@ -88,6 +88,21 @@ if os.environ.get("REAL_RECOVERY") == "1":
         del body["services"][r.SERVICES[1]]["previous"]
         cloud.objects[r.ACTIVE] = (body, 1)
         cloud.next_generation = 2
+    if record == "malformed-tag":
+        body = fixture["handwritten_record"](tx="123-1", state="staged")
+        name = r.SERVICES[1]
+        saved_tag, live_tag = "t" + "a" * 24, "t" + "b" * 24
+        uri = "https://" + live_tag + "---" + name + "-hash-uc.a.run.app"
+        candidate = {"revision": name + "-new", "image": fixture["template"]("a")["containers"][0]["image"],
+                     "template": fixture["template"]("a"), "tag": saved_tag, "tag_uri": uri}
+        body["services"][name].update(candidate=candidate, status="staged")
+        live = cloud.services[name]
+        live["latestCreatedRevision"] = candidate["revision"]
+        live["traffic"] = [r.revision_target(name + "-old"), r.revision_target(candidate["revision"], 0, live_tag)]
+        live["trafficStatuses"] = [{"revision": name + "-old", "percent": 100},
+                                   {"revision": candidate["revision"], "percent": 0, "tag": live_tag, "uri": uri}]
+        cloud.objects[r.ACTIVE] = (body, 1)
+        cloud.next_generation = 2
     if record == "unreadable":
         cloud.fail_read.add(r.ACTIVE)
     rc = r.main(sys.argv[1:], cloud=cloud, env=os.environ, root=pathlib.Path.cwd())
@@ -275,18 +290,19 @@ class RecoveryTests(unittest.TestCase):
                         self.assertTrue(any(line.startswith("cloud-patch ") for line in writes))
 
     def test_lost_output_nested_malformed_record_refuses_without_writes(self):
-        for tip in ("0", "1"):
-            with self.subTest(tip=tip):
-                run = self.run_standalone(mode="", REAL_RECOVERY="1", RECORD="malformed-nested",
-                                          TIP_EXIT=tip, TIP_PRE_EXIT=tip)
-                self.assertNotEqual(run.rc, 0)
-                self.assertFalse(any(line.startswith(("cloud-put ", "cloud-delete ", "cloud-patch "))
-                                     for line in run.calls), run.raw)
-                self.assertNotIn("quarantine", run.calls)
-                verdict = json.loads(next(line[8:] for line in run.raw if line.startswith("verdict ")))
-                self.assertEqual(verdict["reason"], "state unknown")
-                self.assertFalse(verdict["quarantine"])
-                self.assertTrue(verdict["unverifiable"])
+        for record in ("malformed-nested", "malformed-tag"):
+            for tip in ("0", "1"):
+                with self.subTest(record=record, tip=tip):
+                    run = self.run_standalone(mode="", REAL_RECOVERY="1", RECORD=record,
+                                              TIP_EXIT=tip, TIP_PRE_EXIT=tip)
+                    self.assertNotEqual(run.rc, 0)
+                    self.assertFalse(any(line.startswith(("cloud-put ", "cloud-delete ", "cloud-patch "))
+                                         for line in run.calls), run.raw)
+                    self.assertNotIn("quarantine", run.calls)
+                    verdict = json.loads(next(line[8:] for line in run.raw if line.startswith("verdict ")))
+                    self.assertEqual(verdict["reason"], "state unknown")
+                    self.assertFalse(verdict["quarantine"])
+                    self.assertTrue(verdict["unverifiable"])
 
     def test_unknown_mode_refuses_before_any_write_for_all_flag_states(self):
         for flag, gate, _ in FLAG_SETS:

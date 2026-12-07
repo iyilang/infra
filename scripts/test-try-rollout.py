@@ -147,7 +147,7 @@ class FakeCloud:
             service["template"] = copy.deepcopy(fields["template"])
             service["latestCreatedRevision"] = name + "-revision-" + generation
             service["latestReadyRevision"] = service["latestCreatedRevision"]
-            if service["traffic"] == [r.latest_target()]:
+            if service.get("traffic") in (None, [r.latest_target()]):
                 service["trafficStatuses"] = [{"revision": service["latestCreatedRevision"], "percent": 100}]
         if "traffic" in fields:
             service["traffic"] = copy.deepcopy(fields["traffic"])
@@ -477,6 +477,188 @@ class RolloutTests(unittest.TestCase):
         result = r.main(["recover", "--verdict", str(path), "--job"], cloud=self.cloud, env=self.env, root=self.root)
         self.assertEqual(result, 0)
         self.assertFalse(json.loads(path.read_text())["quarantine"])
+
+    def assert_invalid_record_unchanged(self, record):
+        for command in ("recover", "reconcile", "unpin"):
+            with self.subTest(command=command):
+                cloud = copy.deepcopy(self.cloud)
+                cloud.objects[r.ACTIVE] = (copy.deepcopy(record), 1)
+                cloud.policies.update({front: {"bindings": []} for front in r.FRONTS})
+                cloud.objects[r.UNPIN_PREFIX + "99-1.json"] = (
+                    {"schema": "iyi-try-unpin/v1", "tx": "99-1", "steps": []}, 1)
+                cloud.calls.clear()
+                path = self.root / "invalid-record-verdict.json"
+                args = [command] if command == "unpin" else [command, "--verdict", str(path)]
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(r.main(args, cloud=cloud, env=self.env, root=self.root), 1)
+                self.assertEqual(cloud.calls, [])
+                if command != "unpin":
+                    value = json.loads(path.read_text())
+                    self.assertEqual(value["reason"], "state unknown")
+                    self.assertFalse(value["quarantine"])
+                    self.assertTrue(value["unverifiable"])
+
+    def test_begin_normalizes_default_proof_traffic(self):
+        for shape in ("missing", "null"):
+            with self.subTest(shape=shape):
+                cloud = FakeCloud()
+                if shape == "missing":
+                    cloud.services[r.PROOF].pop("traffic")
+                else:
+                    cloud.services[r.PROOF]["traffic"] = None
+                driver = r.Rollout(cloud, self.env, self.root)
+                driver.begin()
+                record = cloud.get_object(r.ACTIVE)[0]
+                self.assertEqual(record["proof"]["previous"]["traffic"], [r.latest_target()])
+                r.validate_active_record(record)
+
+    def test_begin_rejects_invalid_environment_before_any_write(self):
+        for name in (r.SERVICES[1], r.PROOF):
+            with self.subTest(service=name):
+                cloud = FakeCloud()
+                cloud.services[name]["template"]["containers"][0]["env"] = [None]
+                driver = r.Rollout(cloud, self.env, self.root)
+                with self.assertRaises(r.Refused):
+                    driver.begin()
+                self.assertEqual(cloud.calls, [])
+
+    def test_legacy_null_proof_traffic_remains_recoverable(self):
+        record = handwritten_record()
+        record["proof"]["previous"]["traffic"] = None
+        self.store_record(record)
+        self.assertEqual(self.driver.recover()["reason"], "rollback completed")
+
+    def test_legacy_null_proof_traffic_preserves_history_matching(self):
+        record = handwritten_record()
+        record["proof"]["previous"]["traffic"] = None
+        self.store_record(record)
+        history = copy.deepcopy(record)
+        history["outcome"] = "rolled-back"
+        self.cloud.put_object("try-release/history/123-1.json", history, 0)
+        self.cloud.calls.clear()
+        self.assertEqual(self.driver.recover()["reason"], "rollback completed")
+        self.assertEqual(self.cloud.calls, [("delete", r.ACTIVE)])
+
+    def test_advanced_candidates_require_complete_snapshots(self):
+        name = r.SERVICES[1]
+        tag = "t" + "a" * 24
+        uri = "https://" + tag + "---" + name + "-hash-uc.a.run.app"
+        for status in ("staged", "proven", "promoted", "smoked"):
+            with self.subTest(status=status):
+                record = handwritten_record(state="releasing")
+                record["services"][name].update(
+                    status=status, candidate={"revision": name + "-new", "image": None, "template": None,
+                                              "tag": tag, "tag_uri": uri})
+                self.assert_invalid_record_unchanged(record)
+
+    def test_commit_rejects_smoked_candidate_with_missing_snapshot(self):
+        record = self.promoted_record()
+        for index, (name, item) in enumerate(record["services"].items()):
+            item["status"] = "smoked"
+            tag = "t" + "abc"[index] * 24
+            item["candidate"].update(tag=tag, tag_uri="https://" + tag + "---" + name + "-hash-uc.a.run.app")
+        record["services"][r.SERVICES[1]]["candidate"].update(image=None, template=None)
+        self.store_record(record)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(r.main(["commit"], cloud=self.cloud, env=self.env, root=self.root), 1)
+        self.assertEqual(self.cloud.calls, [])
+
+    def test_active_record_single_field_mutations_refuse_before_writes(self):
+        self.driver.begin()
+        valid = self.cloud.get_object(r.ACTIVE)[0]
+        paths = (("root",), ("services", r.SERVICES[1]), ("writer",))
+        for path in paths:
+            source = valid
+            for part in path:
+                if part != "root":
+                    source = source[part]
+            for key, original in source.items():
+                for mutation in ("drop", "null", "retype"):
+                    if mutation == "null" and (original is None or
+                                                (path == ("root",) and key in ("runner_audience", "current_after")) or
+                                                (path[0] == "services" and key == "candidate")):
+                        continue
+                    with self.subTest(path=path, field=key, mutation=mutation):
+                        record = copy.deepcopy(valid)
+                        target = record
+                        for part in path:
+                            if part != "root":
+                                target = target[part]
+                        if mutation == "drop":
+                            del target[key]
+                        elif mutation == "null":
+                            target[key] = None
+                        else:
+                            target[key] = [] if original is None or isinstance(original, dict) else {}
+                        self.assert_invalid_record_unchanged(record)
+            with self.subTest(path=path, mutation="extra"):
+                record = copy.deepcopy(valid)
+                target = record
+                for part in path:
+                    if part != "root":
+                        target = target[part]
+                target["unexpected"] = "invalid"
+                self.assert_invalid_record_unchanged(record)
+
+    def test_mismatched_candidate_tag_uri_refuses_before_writes(self):
+        record = handwritten_record(state="staged")
+        name = r.SERVICES[1]
+        tag = "t" + "a" * 24
+        other = "t" + "b" * 24
+        candidate = {"revision": name + "-new", "image": template("a")["containers"][0]["image"],
+                     "template": template("a"), "tag": tag,
+                     "tag_uri": "https://" + other + "---" + name + "-hash-uc.a.run.app"}
+        record["services"][name].update(candidate=candidate, status="staged")
+        self.assert_invalid_record_unchanged(record)
+
+    def test_saved_template_environment_refuses_before_writes(self):
+        for env in (None, [None], [{}], [{"name": "X", "value": 7}]):
+            with self.subTest(environment=env):
+                record = handwritten_record()
+                record["services"][r.SERVICES[1]]["previous"]["template"]["containers"][0]["env"] = env
+                self.assert_invalid_record_unchanged(record)
+
+    def test_event_step_service_payload_mismatch_refuses_before_writes(self):
+        record = handwritten_record()
+        record["events"] = [{"seq": 1, "step": "rollback-proof-template", "service": r.PROOF,
+                             "status": "done", "etag_before": "e1",
+                             "fields": {"traffic": [r.latest_target()]}, "at": "2026-01-01T00:00:00Z"}]
+        self.assert_invalid_record_unchanged(record)
+
+    def test_each_event_step_rejects_wrong_service_and_payload(self):
+        expected = {
+            **{step: (r.SERVICES, "traffic") for step in ("pin", "tag", "promote", "rollback")},
+            **{step: ((r.SERVICES[0],), "customAudiences")
+               for step in ("audience", "remove-audience", "rollback-audience")},
+            **{step: ((r.PROOF,), "template") for step in ("proof-template", "rollback-proof-template")},
+            **{step: ((r.PROOF,), "traffic") for step in ("proof-route", "rollback-proof-traffic")},
+        }
+        values = {"traffic": [r.latest_target()], "customAudiences": [], "template": template("8")}
+        for step, (allowed, field) in expected.items():
+            for name in r.SERVICES + (r.PROOF,):
+                with self.subTest(step=step, service=name):
+                    record = handwritten_record()
+                    record["events"] = [{"seq": 1, "step": step, "service": name, "status": "intent",
+                                         "etag_before": "e1", "fields": {field: copy.deepcopy(values[field])},
+                                         "at": "2026-01-01T00:00:00Z"}]
+                    if name in allowed:
+                        r.validate_active_record(record)
+                    else:
+                        self.assert_invalid_record_unchanged(record)
+            for other in values.keys() - {field}:
+                with self.subTest(step=step, wrong_field=other):
+                    record = handwritten_record()
+                    record["events"] = [{"seq": 1, "step": step, "service": allowed[0], "status": "done",
+                                         "etag_before": "e1", "fields": {other: copy.deepcopy(values[other])},
+                                         "at": "2026-01-01T00:00:00Z"}]
+                    self.assert_invalid_record_unchanged(record)
+
+    def test_unserializable_writer_sequence_refuses_before_writes(self):
+        for counter in ((1 << 63) - 1, 10**4300 - 1):
+            with self.subTest(kind="counter", bits=counter.bit_length()):
+                record = handwritten_record()
+                record["writer"]["seq"] = counter
+                self.assert_invalid_record_unchanged(record)
 
     def test_malformed_active_record_never_writes_during_recovery_or_unpin(self):
         self.driver.begin()

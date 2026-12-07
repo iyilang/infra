@@ -39,6 +39,20 @@ TAG_RE = re.compile(r"t[0-9a-f]{24}\Z", re.ASCII)
 TX_RE = re.compile(r"[0-9]+-[0-9]+\Z", re.ASCII)
 SCHEMA = "iyi-try-release/v2"
 CURRENT_SCHEMA = "iyi-try-release-current/v2"
+MAX_WRITER_SEQ = (1 << 63) - 1
+EVENT_SHAPES = {
+    "pin": (SERVICES, "traffic"),
+    "tag": (SERVICES, "traffic"),
+    "promote": (SERVICES, "traffic"),
+    "rollback": (SERVICES, "traffic"),
+    "audience": ((SERVICES[0],), "customAudiences"),
+    "remove-audience": ((SERVICES[0],), "customAudiences"),
+    "rollback-audience": ((SERVICES[0],), "customAudiences"),
+    "proof-template": ((PROOF,), "template"),
+    "proof-route": ((PROOF,), "traffic"),
+    "rollback-proof-template": ((PROOF,), "template"),
+    "rollback-proof-traffic": ((PROOF,), "traffic"),
+}
 
 
 class Refused(Exception):
@@ -425,6 +439,16 @@ def image_of(template):
     return image
 
 
+def validate_template_environment(template):
+    for container in template["containers"]:
+        env = container.get("env", [])
+        if (not isinstance(env, list) or
+                any(not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or
+                    not entry["name"] or ("value" in entry and not isinstance(entry["value"], str))
+                    for entry in env)):
+            raise Refused("active release template environment is malformed")
+
+
 def revision_target(revision, percent=100, tag=None):
     result = {"type": REV_TYPE, "revision": revision, "percent": percent}
     if tag:
@@ -483,15 +507,24 @@ def validate_active_record(record):
         if not isinstance(value, dict) or not all(key in value for key in required):
             raise Refused("active release is malformed")
 
+    def exact(value, *required, optional=()):
+        fields(value, *required)
+        if any(key not in required and key not in optional for key in value):
+            raise Refused("active release contains unknown fields")
+
     def text(value):
         return isinstance(value, str) and bool(value)
 
+    def saved_template(value):
+        validate_template(value)
+        image = image_of(value)
+        validate_template_environment(value)
+        return image
+
     def revision(value):
         fields(value, "revision", "image", "template")
-        if (not text(value["revision"]) or not isinstance(value["template"], dict) or
-                image_of(value["template"]) != value["image"]):
+        if not text(value["revision"]) or saved_template(value["template"]) != value["image"]:
             raise Refused("active release revision is malformed")
-        validate_template(value["template"])
 
     def traffic(value):
         if not isinstance(value, list):
@@ -507,7 +540,7 @@ def validate_active_record(record):
                      (not isinstance(target["tag"], str) or not TAG_RE.fullmatch(target["tag"])))):
                 raise Refused("active release traffic target is malformed")
 
-    fields(record, "schema", "tx", "sha", "state", "created_at", "updated_at", "services",
+    exact(record, "schema", "tx", "sha", "state", "created_at", "updated_at", "services",
            "policies", "runner_audience", "post_apply_captured", "proof", "events", "writer", "current_after")
     if (record["schema"] != SCHEMA or not isinstance(record["tx"], str) or
             not TX_RE.fullmatch(record["tx"]) or not isinstance(record["sha"], str) or
@@ -521,8 +554,8 @@ def validate_active_record(record):
     services = record["services"]
     if not isinstance(services, dict) or set(services) != set(SERVICES):
         raise Refused("active release services are malformed")
-    for item in services.values():
-        fields(item, "previous", "observed", "candidate", "incidental", "status", "rollback")
+    for name, item in services.items():
+        exact(item, "previous", "observed", "candidate", "incidental", "status", "rollback")
         revision(item["previous"])
         observed = item["observed"]
         fields(observed, "latest_created", "serving", "moved_by_apply")
@@ -538,14 +571,19 @@ def validate_active_record(record):
         if rollback["status"] not in ("none", "done"):
             raise Refused("active release rollback is malformed")
         candidate = item["candidate"]
-        if candidate is not None:
+        advanced = item["status"] in ("staged", "proven", "promoted", "smoked")
+        if candidate is None:
+            if advanced:
+                raise Refused("active release candidate is missing")
+        else:
             fields(candidate, "revision", "image", "template", "tag", "tag_uri")
+            tag, uri = candidate["tag"], candidate["tag_uri"]
             if (not text(candidate["revision"]) or
                     (candidate["image"] is None) != (candidate["template"] is None) or
-                    (candidate["tag"] is not None and
-                     (not isinstance(candidate["tag"], str) or not TAG_RE.fullmatch(candidate["tag"]))) or
-                    (candidate["tag_uri"] is not None and
-                     (not text(candidate["tag_uri"]) or candidate["tag"] is None))):
+                    (tag is not None and (not isinstance(tag, str) or not TAG_RE.fullmatch(tag))) or
+                    (uri is not None and (not text(uri) or tag is None or not re.fullmatch(
+                        rf"https://{re.escape(tag)}---{re.escape(name)}-[a-z0-9.-]+\.run\.app/?", uri))) or
+                    (advanced and (candidate["template"] is None or tag is None or uri is None))):
                 raise Refused("active release candidate is malformed")
             if candidate["template"] is not None:
                 revision(candidate)
@@ -560,59 +598,50 @@ def validate_active_record(record):
         if not text(audience["value"]) or audience["status"] not in ("intent", "added", "removed"):
             raise Refused("active release audience is malformed")
     proof = record["proof"]
-    fields(proof, "revision", "image", "status", "previous")
+    exact(proof, "revision", "image", "status", "previous", optional=("template",))
     fields(proof["previous"], "template", "traffic")
     if (not text(proof["revision"]) or not text(proof["image"]) or
             proof["status"] not in ("none", "intent", "created", "staged") or
             not isinstance(proof["previous"]["template"], dict) or
             (proof["status"] != "none" and not isinstance(proof.get("template"), dict))):
         raise Refused("active release proof is malformed")
-    traffic(proof["previous"]["traffic"])
-    validate_template(proof["previous"]["template"])
-    previous_image = image_of(proof["previous"]["template"])
+    if proof["previous"]["traffic"] is not None:
+        traffic(proof["previous"]["traffic"])
+    previous_image = saved_template(proof["previous"]["template"])
     if proof["status"] == "none":
         proof_image = previous_image
     else:
-        validate_template(proof["template"])
-        proof_image = image_of(proof["template"])
+        proof_image = saved_template(proof["template"])
     if proof_image != proof["image"]:
         raise Refused("active release proof image is malformed")
 
     writer = record["writer"]
-    fields(writer, "tx", "seq", "operation")
+    exact(writer, "tx", "seq", "operation")
     if (not isinstance(writer["tx"], str) or not TX_RE.fullmatch(writer["tx"]) or
-            type(writer["seq"]) is not int or writer["seq"] < 0 or not text(writer["operation"])):
+            type(writer["seq"]) is not int or not 0 <= writer["seq"] < MAX_WRITER_SEQ or
+            not text(writer["operation"])):
         raise Refused("active release writer is malformed")
     if not isinstance(record["events"], list):
         raise Refused("active release events are malformed")
     for index, event in enumerate(record["events"], 1):
         fields(event, "seq", "step", "service", "status", "etag_before", "fields", "at")
         if (type(event["seq"]) is not int or event["seq"] != index or
-                event["step"] not in ("pin", "tag", "audience", "proof-template", "proof-route",
-                                      "remove-audience", "promote", "rollback", "rollback-audience", *RESTORE_STEPS) or
-                event["service"] not in SERVICES + (PROOF,) or event["status"] not in ("intent", "done") or
+                not isinstance(event["step"], str) or event["step"] not in EVENT_SHAPES or
+                event["status"] not in ("intent", "done") or
                 not text(event["etag_before"]) or not isinstance(event["fields"], dict) or
-                not event["fields"] or not text(event["at"])):
+                not text(event["at"])):
             raise Refused("active release event is malformed")
+        allowed_services, field = EVENT_SHAPES[event["step"]]
         changes = event["fields"]
-        allowed = {"traffic"}
-        if event["service"] == SERVICES[0]:
-            allowed.add("customAudiences")
-        if event["service"] == PROOF:
-            allowed.add("template")
-        if set(changes) - allowed:
+        if event["service"] not in allowed_services or len(changes) != 1 or field not in changes:
             raise Refused("active release event fields are malformed")
-        if "traffic" in changes:
-            traffic(changes["traffic"])
-        if "customAudiences" in changes and (
-                not isinstance(changes["customAudiences"], list) or
-                any(not text(value) for value in changes["customAudiences"])):
-            raise Refused("active release event audience is malformed")
-        if "template" in changes:
-            if not isinstance(changes["template"], dict):
-                raise Refused("active release event template is malformed")
-            validate_template(changes["template"])
-            image_of(changes["template"])
+        if field == "traffic":
+            traffic(changes[field])
+        elif field == "customAudiences":
+            if not isinstance(changes[field], list) or any(not text(value) for value in changes[field]):
+                raise Refused("active release event audience is malformed")
+        else:
+            saved_template(changes[field])
 
     target = record["current_after"]
     if record["state"] == "committed":
@@ -788,13 +817,16 @@ class Rollout:
         if isinstance(existing, dict) and short_revision(existing.get("revision")) == revision:
             template = template_of({"template": existing.get("template")})
             image = image_of(template)
+            validate_template_environment(template)
             if image != existing.get("image"):
                 raise Refused("stored image differs from template")
             return {"revision": revision, "image": image, "template": template}
         if not ready(service) or short_revision(service.get("latestCreatedRevision")) != revision:
             raise Refused("cannot adopt a non-latest serving revision")
         template = template_of(service)
-        return {"revision": revision, "image": image_of(template), "template": template}
+        image = image_of(template)
+        validate_template_environment(template)
+        return {"revision": revision, "image": image, "template": template}
 
     def begin(self):
         if not self.ready:
@@ -815,14 +847,17 @@ class Rollout:
                              "candidate": None, "incidental": [], "status": "none", "rollback": {"status": "none"}}
         proof = self.cloud.service(PROOF)
         proof_template = template_of(proof)
+        proof_image = image_of(proof_template)
+        validate_template_environment(proof_template)
         policies = {name: self.cloud.iam(name) for name in SERVICES + (PROOF,)}
         self.record = {"schema": SCHEMA, "tx": self.tx, "sha": self.sha, "state": "planned",
                        "created_at": now(), "updated_at": now(), "services": records, "policies": policies,
                        "runner_audience": None, "post_apply_captured": False,
                        "proof": {"revision": short_revision(proof.get("latestReadyRevision")),
-                                 "image": image_of(proof_template), "status": "none",
+                                 "image": proof_image, "status": "none",
                                  "previous": {"template": proof_template,
-                                              "traffic": copy.deepcopy(proof.get("traffic"))}},
+                                              "traffic": ([latest_target()] if proof.get("traffic") is None
+                                                          else copy.deepcopy(proof["traffic"]))}},
                        "events": [], "writer": {"tx": self.tx, "seq": 0}, "current_after": None}
         self.require_policies()
         self.generation = 0
@@ -1033,6 +1068,7 @@ class Rollout:
                 raise Refused("post-apply service has not settled")
             template = template_of(service)
             image = image_of(template)
+            validate_template_environment(template)
             candidate = item.get("candidate")
             if candidate:
                 candidate["template"], candidate["image"] = template, image
@@ -1401,15 +1437,19 @@ class Rollout:
         proof = self.record.get("proof")
         previous = proof.get("previous") if isinstance(proof, dict) else None
         if (not isinstance(previous, dict) or not isinstance(previous.get("template"), dict) or
-                not isinstance(previous.get("traffic"), list) or proof.get("status") == "none"):
+                "traffic" not in previous or
+                (previous["traffic"] is not None and not isinstance(previous["traffic"], list)) or
+                proof.get("status") == "none"):
             raise Refused("failed proof service has no saved previous specification")
+        previous_traffic = [latest_target()] if previous["traffic"] is None else previous["traffic"]
         intended = proof.get("template")
         if not isinstance(intended, dict) or template_of(service) not in (intended, previous["template"]):
             raise Refused("failed proof service template is not owned by this release")
-        known_traffic = [previous["traffic"]]
+        known_traffic = [previous_traffic]
         if short_revision(proof.get("revision")):
             known_traffic.append([revision_target(short_revision(proof["revision"]))])
-        if service.get("traffic") not in known_traffic:
+        current_traffic = service.get("traffic")
+        if (current_traffic if current_traffic is not None else [latest_target()]) not in known_traffic:
             raise Refused("failed proof service traffic is not owned by this release")
         admitted = (self.record.get("policies") or {}).get(PROOF)
         if not exact_invoker(admitted, DEPLOYER_MEMBER):
@@ -1424,14 +1464,14 @@ class Rollout:
                 raise Refused("proof service is no longer private")
 
         for step, field, value in (("rollback-proof-template", "template", previous["template"]),
-                                   ("rollback-proof-traffic", "traffic", previous["traffic"])):
+                                   ("rollback-proof-traffic", "traffic", previous_traffic)):
             if not desired_fields(service, {field: value}):
                 private()
                 service = self.patch(PROOF, {field: value}, step, service, admitted_policy=admitted,
                                      guard=private, accept_failed=True)
         final = self.cloud.settle(PROOF)
         if (not ready(final) or not desired_fields(final, {"template": previous["template"],
-                                                           "traffic": previous["traffic"]})):
+                                                           "traffic": previous_traffic})):
             raise Refused("restored proof service is not ready")
 
     def recover_active(self):

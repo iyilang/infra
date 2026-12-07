@@ -66,7 +66,7 @@ docs_dockerfile = (root / "images/docs/Dockerfile").read_text()
 docs_pin = json.loads((root / "deploy/images.json").read_text())["docs"]
 assert docs_pin == {
     "source": "https://github.com/jwaldrip/packs.git",
-    "commit": "2cb6c7e6d239f1ea079572f7e74e37b0e99772f3",
+    "commit": "6447c1e3556088e11fa8ef4a3d8563cf042d277f",
     "context": ".",
     "dockerfile": "infra:images/docs/Dockerfile",
 }

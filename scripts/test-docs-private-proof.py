@@ -61,10 +61,30 @@ if not auth:
 elif path == "/health":
     body = "broken" if mutant == "health" else "ok"
 elif path == "/std":
-    body = '<h1 class="docs-type-name">Standard library</h1>'
+    body = '<h1 class="docs-type-name">Standard library</h1> in 17 groups Text and strings'
     if mutant == "std-page": body = "login"
+    if mutant == "std-groups": body = body.replace("in 17 groups", "")
+    if mutant == "std-category": body = body.replace("Text and strings", "")
     if mutant == "csp": headers["Content-Security-Policy"] = csp + "; script-src *"
     if mutant == "nosniff": headers.pop("X-Content-Type-Options")
+elif path == "/browse":
+    body = '<h1 class="docs-type-name">Browse documentation</h1> in 17 groups'
+    if mutant == "browse-status": status = 404
+    if mutant == "browse-type": headers["Content-Type"] = "text/plain"
+    if mutant == "browse-heading": body = "in 17 groups"
+    if mutant == "browse-groups": body = '<h1 class="docs-type-name">Browse documentation</h1>'
+elif path == "/packages":
+    body = "No community packages are documented here yet."
+    if mutant == "packages-status": status = 404
+    if mutant == "packages-type": headers["Content-Type"] = "text/plain"
+    if mutant == "packages-empty": body = "Packages"
+elif path == "/search":
+    body = '<h1 class="docs-type-name">Search documentation</h1><a href="/std/json">std/json</a>'
+    if urlsplit(url).query != "q=json": status = 400
+    if mutant == "search-status": status = 503
+    if mutant == "search-type": headers["Content-Type"] = "text/plain"
+    if mutant == "search-heading": body = '<a href="/std/json">std/json</a>'
+    if mutant == "search-result": body = '<h1 class="docs-type-name">Search documentation</h1>'
 elif path == "/std/json":
     body = '<h1 class="docs-type-name">std/json</h1>' if mutant != "module-page" else "error"
 elif path == "/std/json/-/index.md":
@@ -141,9 +161,9 @@ print(status, end="")
     result, log = run()
     assert result.returncode == 0, (result.stdout, result.stderr)
     paths = [entry["url"].split(".app", 1)[1].split("?", 1)[0] for entry in log]
-    assert paths == ["/health", "/std", "/std/json", "/std/json/-/index.md",
-                     "/std/json/-/exports.json", "/docs-assets/docs.css", "/std/-/exports.json",
-                     "/docs-proof-absent", *("/" + p for p in STORE), "/health"], paths
+    assert paths == ["/health", "/std", "/browse", "/packages", "/search", "/std/json",
+                     "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                     "/std/-/exports.json", "/docs-proof-absent", *("/" + p for p in STORE), "/health"], paths
     assert all(entry["auth"] for entry in log[:-1]) and not log[-1]["auth"], log
     assert all("proof-token" not in json.dumps(entry["args"]) for entry in log), "token leaked in argv"
 
@@ -153,10 +173,13 @@ print(status, end="")
     result, log = run(**alternate)
     assert result.returncode == 0, (result.stdout, result.stderr)
     paths = [entry["url"].split(".app", 1)[1].split("?", 1)[0] for entry in log]
-    assert paths[8:12] == ["/current", "/index/" + alternate["GENERATION"] + ".json",
-                           "/" + alternate["EXPORT"], "/" + alternate["RECORD"]], paths
+    assert paths[11:15] == ["/current", "/index/" + alternate["GENERATION"] + ".json",
+                            "/" + alternate["EXPORT"], "/" + alternate["RECORD"]], paths
 
-    for mutant in ("health", "std-page", "csp", "duplicate-csp", "nosniff", "module-page",
+    for mutant in ("health", "std-page", "std-groups", "std-category", "csp", "duplicate-csp", "nosniff",
+                   "browse-status", "browse-type", "browse-heading", "browse-groups",
+                   "packages-status", "packages-type", "packages-empty",
+                   "search-status", "search-type", "search-heading", "search-result", "module-page",
                    "markdown-type", "markdown-body", "json-type", "compiler", "module-export",
                    "css-type", "css-body", "index-type", "index-json", "index-generation",
                    "index-compiler", "index-missing-module", "index-duplicate-module",

@@ -2,7 +2,8 @@ mock_provider "google" {}
 mock_provider "google-beta" {}
 
 variables {
-  try_accounts_ready = true
+  try_accounts_ready  = true
+  docs_accounts_ready = true
   service_images = {
     iyi-try-runner = "example.invalid/try-runner:test"
   }
@@ -16,12 +17,13 @@ run "selected_domains_only" {
   }
 
   assert {
-    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-guides,iyi-try"
-    error_message = "The committed selection must create only the Guides and Try domains."
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-guides,iyi-try"
+    error_message = "The committed selection must create the Docs, Guides and Try domains."
   }
 
   assert {
     condition = (
+      google_firebase_hosting_custom_domain.sites["iyi-docs"].custom_domain == "docs.iyi.dev" &&
       google_firebase_hosting_custom_domain.sites["iyi-guides"].custom_domain == "guides.iyi.dev" &&
       google_firebase_hosting_custom_domain.sites["iyi-try"].custom_domain == "try.iyi.dev"
     )
@@ -45,7 +47,7 @@ run "legacy_flag_adds_all" {
   }
 
   assert {
-    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-guides,iyi-proxy,iyi-sum,iyi-try"
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-guides,iyi-proxy,iyi-sum,iyi-try"
     error_message = "The legacy flag must retain its all-domain behavior."
   }
 }
@@ -59,8 +61,8 @@ run "accounts_not_ready_selected_only" {
   }
 
   assert {
-    condition     = length(google_firebase_hosting_custom_domain.sites) == 0
-    error_message = "Disabled Try accounts must defer their selected domains."
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs"
+    error_message = "Disabled Try accounts must defer their domains without affecting Docs."
   }
 }
 
@@ -73,7 +75,34 @@ run "accounts_not_ready_legacy_flag" {
   }
 
   assert {
-    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-proxy,iyi-sum"
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-proxy,iyi-sum"
     error_message = "The legacy flag must add only sites available without Try accounts."
+  }
+}
+
+run "docs_account_not_ready" {
+  command = plan
+
+  variables {
+    docs_accounts_ready = false
+  }
+
+  assert {
+    condition     = !contains(keys(google_firebase_hosting_custom_domain.sites), "iyi-docs")
+    error_message = "A selected Docs domain must wait for its Hosting site."
+  }
+}
+
+run "docs_account_not_ready_legacy_flag" {
+  command = plan
+
+  variables {
+    docs_accounts_ready    = false
+    custom_domains_enabled = true
+  }
+
+  assert {
+    condition     = !contains(keys(google_firebase_hosting_custom_domain.sites), "iyi-docs")
+    error_message = "The legacy flag must not create a Docs domain without its Hosting site."
   }
 }

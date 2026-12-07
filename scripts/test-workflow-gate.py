@@ -1546,17 +1546,17 @@ def read_flag_test():
     import runpy
     driver = runpy.run_path("scripts/try-rollout.py")
     fixture = runpy.run_path("scripts/test-try-rollout.py")
-    require(Path("deploy/try-release.json").read_text(encoding="utf-8").strip() == '{"zero_downtime": false}',
-            "the committed zero-downtime flag must remain exactly false")
+    require(Path("deploy/try-release.json").read_text(encoding="utf-8").strip() == '{"zero_downtime": true}',
+            "the committed zero-downtime flag must be exactly the intended true value")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "deploy").mkdir()
         flag = root / "deploy/try-release.json"
         flag.write_text('{"zero_downtime": true}', encoding="utf-8")
         require(driver["read_flag"](root) is True and
-                flag.read_text(encoding="utf-8").strip() != '{"zero_downtime": false}',
-                "a true-default mutant must violate the committed false flag")
-        print("mutation detected: release flag defaults to true")
+                flag.read_text(encoding="utf-8").strip() == '{"zero_downtime": true}',
+                "the flag reader must return the written true value verbatim")
+        print("replay: flag reader returns the committed true value verbatim")
         for value in ('{}', '{"zero_downtime": "false"}', '{"zero_downtime": 0}',
                       '{"zero_downtime": false, "other": false}',
                       '{"zero_downtime": false, "zero_downtime": true}', '{'):

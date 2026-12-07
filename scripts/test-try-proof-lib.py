@@ -37,6 +37,9 @@ class ProofLibraryTests(unittest.TestCase):
         curl = self.path / "curl"
         curl.write_text(CURL)
         curl.chmod(0o755)
+        clock = self.path / "date"
+        clock.write_text("#!/bin/sh\nprintf '1000000\\n'\n")
+        clock.chmod(0o755)
         self.calls = self.path / "calls.json"
         self.calls.write_text("[]")
         self.env = os.environ | {
@@ -45,11 +48,11 @@ class ProofLibraryTests(unittest.TestCase):
             "IYI_TRY_COMPAT_TOKEN": TOKEN, "IYI_TRY_PROOF_INTERVAL": "0",
         }
 
-    def request(self, method, statuses, first_rc="", auth="compat"):
+    def request(self, method, statuses, first_rc="", auth="compat", options=()):
         command = ('set -euo pipefail; source "$1"; export -n IYI_TRY_COMPAT_TOKEN; '
-                   'try_proof_init; try_request "$2" "$3" https://proof.invalid/health 200 "$4"')
+                   'try_proof_init; try_request "$2" "$3" https://proof.invalid/health 200 "$4" "${@:5}"')
         result = subprocess.run(["bash", "-c", command, "test", str(LIB), auth, method,
-                                 str(self.path / "body")], env=self.env | {
+                                 str(self.path / "body"), *options], env=self.env | {
                                      "STATUSES": statuses, "FIRST_RC": first_rc,
                                  }, capture_output=True, text=True)
         calls = json.loads(self.calls.read_text())
@@ -88,6 +91,22 @@ class ProofLibraryTests(unittest.TestCase):
         self.assertNotIn("--config", calls[0]["args"])
         self.assertFalse(calls[0]["auth_in_env"])
 
+    def test_timeouts_obey_remaining_deadline(self):
+        self.env["IYI_TRY_PROOF_DEADLINE"] = "1000003"
+        result, calls = self.request("GET", "200", auth="public")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = calls[0]["args"]
+        self.assertLessEqual(int(args[args.index("--connect-timeout") + 1]), 3)
+        self.assertLessEqual(int(args[args.index("--max-time") + 1]), 3)
+
+    def test_unsafe_request_options_are_refused_before_curl(self):
+        for option in ("--insecure", "-k", "-kL", "--location", "--retry=2"):
+            with self.subTest(option=option):
+                self.calls.write_text("[]")
+                result, calls = self.request("POST", "200", auth="public", options=(option,))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+
     def test_service_and_tag_origins_are_strict(self):
         command = 'source "$1"; try_valid_run_url "$2" "$3" "$4"'
         tag = "t" + "a" * 24
@@ -104,6 +123,8 @@ class ProofLibraryTests(unittest.TestCase):
             ("https://iyi-try-proof-abcd.run.app", "iyi-try", "service", False),
             ("https://iyi-try-runner-abcd.run.app", "iyi-try-runner", "tag", False),
             (f"https://{tag}---iyi-try-abcd.run.app", "iyi-try-runner", "tag", False),
+            (f"https://{tag}---iyi-try-runner-abcd.run.app", "iyi-try", "tag", False),
+            (f"https://{tag}---iyi-try-proof-abcd.run.app", "iyi-try", "tag", False),
         ]
         for url, service, kind, valid in cases:
             with self.subTest(url=url):

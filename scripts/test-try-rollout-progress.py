@@ -73,7 +73,8 @@ elif url.endswith("/api/v1/run"):
     body = json.dumps({"phase": "run", "exit_code": 0, "timed_out": False,
                        "stdout_truncated": False, "stdout": output})
 else:
-    body = "<html>try</html>"
+    headers = "HTTP/2 200\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+    body = '<!doctype html><html><head><title>iyi try</title></head><body><main>Try</main></body></html>'
 if option("--dump-header"):
     pathlib.Path(option("--dump-header")).write_text(headers)
 output = option("--output") or option("-o")
@@ -540,6 +541,290 @@ class ProgressTests(unittest.TestCase):
                 self.assertFalse(result["unverifiable"], result)
                 self.assert_clean(recovered, committed)
 
+
+    def test_first_stage_record_contains_all_apply_candidates_before_crash(self):
+        guides = self.cloud.services["iyi-guides"]
+        guides["traffic"] = [r.revision_target("iyi-guides-new")]
+        guides["trafficStatuses"] = [{"revision": "iyi-guides-new", "percent": 100}]
+        original = self.cloud.put_object
+        def terminate(name, value, generation):
+            result = original(name, value, generation)
+            if name == r.ACTIVE:
+                raise Crash()
+            return result
+        self.cloud.put_object = terminate
+        with self.assertRaises(Crash):
+            self.driver.stage()
+        self.cloud.put_object = original
+        record, _ = self.cloud.get_object(r.ACTIVE)
+        self.assertEqual([record["services"][name]["candidate"]["revision"] for name in r.SERVICES],
+                         [name + "-new" for name in r.SERVICES])
+        recovered, result = recover_in_fresh_process(self.cloud, self.root)
+        self.assertFalse(result["unverifiable"], result)
+        self.assert_clean(recovered, False)
+
+    def test_failed_stage_capture_writes_no_partial_snapshot_and_recovers_pinned_traffic(self):
+        original = self.cloud.service
+        def fail_last(name):
+            if name == r.SERVICES[-1]:
+                raise r.CloudError("capture interrupted")
+            return original(name)
+        self.cloud.service = fail_last
+        with self.assertRaises(r.CloudError):
+            self.driver.stage()
+        self.cloud.service = original
+        record, _ = self.cloud.get_object(r.ACTIVE)
+        self.assertTrue(all(record["services"][name]["candidate"] is None for name in r.SERVICES))
+        self.assertFalse(any(call[0] in ("put", "patch") for call in self.cloud.calls))
+        recovered, result = recover_in_fresh_process(self.cloud, self.root)
+        self.assertFalse(result["unverifiable"], result)
+        self.assert_clean(recovered, False)
+
+    def test_recovery_reconstructs_apply_moved_revision_before_first_stage_record(self):
+        guides = self.cloud.services["iyi-guides"]
+        guides["traffic"] = [r.revision_target("iyi-guides-new")]
+        guides["trafficStatuses"] = [{"revision": "iyi-guides-new", "percent": 100}]
+        recovered, result = recover_in_fresh_process(self.cloud, self.root)
+        self.assertFalse(result["unverifiable"], result)
+        self.assert_clean(recovered, False)
+
+    def test_staged_retry_refuses_incomplete_durable_candidate(self):
+        self.driver.stage()
+        record, generation = self.cloud.get_object(r.ACTIVE)
+        record["services"]["iyi-try"]["candidate"]["tag_uri"] = None
+        self.cloud.put_object(r.ACTIVE, record, generation)
+        with self.assertRaises(r.Refused):
+            self.driver.stage()
+
+    def test_runner_traffic_change_before_audience_is_refused(self):
+        original = self.cloud.put_object
+        def change_traffic(name, value, generation):
+            result = original(name, value, generation)
+            audience = value.get("runner_audience") if name == r.ACTIVE else None
+            if isinstance(audience, dict) and audience.get("status") == "intent":
+                svc = self.cloud.services[r.SERVICES[0]]
+                svc["traffic"] = [r.revision_target("foreign")]
+                svc["trafficStatuses"] = [{"revision": "foreign", "percent": 100}]
+            return result
+        self.cloud.put_object = change_traffic
+        with self.assertRaises(r.Refused):
+            self.driver.stage()
+        self.assertFalse(any(call[0] == "patch" and "customAudiences" in call[2] for call in self.cloud.calls))
+
+    def test_iam_change_during_candidate_proof_blocks_promotion(self):
+        self.driver.stage()
+        def change_policy(script, args, extra, timeout):
+            if script == "try-compat-proof.sh":
+                self.cloud.policies[r.SERVICES[0]] = base.policy("allUsers")
+        self.driver.run_helper = change_policy
+        with self.assertRaises(r.Refused):
+            self.driver.release(r.SERVICES[0])
+        self.assertEqual(r.serving(self.cloud.services[r.SERVICES[0]]), r.SERVICES[0] + "-old")
+
+    def test_frontend_iam_must_equal_policy_admitted_at_begin(self):
+        self.driver.stage()
+        for name in r.SERVICES:
+            self.driver.release(name)
+        self.cloud.policies["iyi-try"]["bindings"][0]["members"].append("user:unexpected@example.com")
+        with self.assertRaises(r.Refused):
+            self.driver.commit()
+        self.assertNotEqual(self.cloud.get_object(r.ACTIVE)[0]["state"], "committed")
+
+    def test_frontend_iam_change_during_commit_blocks_irreversible_record(self):
+        self.driver.stage()
+        for name in r.SERVICES:
+            self.driver.release(name)
+        settle = self.cloud.settle
+        changed = [False]
+        def mutate_after_read(name):
+            service = settle(name)
+            if name == r.SERVICES[-1] and not changed[0]:
+                self.cloud.policies["iyi-try"]["bindings"][0]["members"].append("user:unexpected@example.com")
+                changed[0] = True
+            return service
+        self.cloud.settle = mutate_after_read
+        with self.assertRaises(r.Refused):
+            self.driver.commit()
+        self.assertNotEqual(self.cloud.get_object(r.ACTIVE)[0]["state"], "committed")
+
+    def test_dependency_change_during_candidate_proof_blocks_promotion(self):
+        self.driver.stage()
+        self.driver.release(r.SERVICES[0])
+        def change_runner(script, args, extra, timeout):
+            if script == "smoke.sh":
+                svc = self.cloud.services[r.SERVICES[0]]
+                svc["traffic"] = [r.revision_target(r.SERVICES[0] + "-old")]
+                svc["trafficStatuses"] = [{"revision": r.SERVICES[0] + "-old", "percent": 100}]
+        self.driver.run_helper = change_runner
+        with self.assertRaises(r.Refused):
+            self.driver.release("iyi-try")
+        self.assertEqual(r.serving(self.cloud.services["iyi-try"]), "iyi-try-old")
+
+    def test_unknown_later_front_blocks_first_promotion(self):
+        self.driver.stage()
+        svc = self.cloud.services["iyi-guides"]
+        svc["traffic"] = [r.revision_target("foreign")]
+        svc["trafficStatuses"] = [{"revision": "foreign", "percent": 100}]
+        with self.assertRaises(r.Refused):
+            self.driver.release(r.SERVICES[0])
+        self.assertEqual(r.serving(self.cloud.services[r.SERVICES[0]]), r.SERVICES[0] + "-old")
+
+    def test_completed_stage_and_commit_are_idempotent_for_same_transaction(self):
+        self.driver.stage()
+        self.cloud.calls.clear()
+        self.driver.stage()
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
+        for name in r.SERVICES:
+            self.driver.release(name)
+        self.driver.commit()
+        self.cloud.calls.clear()
+        self.driver.commit()
+        self.assertEqual(self.cloud.calls, [])
+        current, gen = self.cloud.get_object(r.CURRENT)
+        current["tx"] = "999-1"
+        self.cloud.put_object(r.CURRENT, current, gen)
+        with self.assertRaises(r.Refused):
+            self.driver.commit()
+
+    def test_failed_proof_revision_restores_saved_template(self):
+        initial = copy.deepcopy(self.cloud.services[r.PROOF])
+        patch_service = self.cloud.patch
+        def fail_new_proof(name, fields, etag):
+            result = patch_service(name, fields, etag)
+            if name == r.PROOF and "template" in fields:
+                svc = self.cloud.services[name]
+                if fields["template"] != initial["template"]:
+                    svc["latestReadyRevision"] = initial["latestReadyRevision"]
+                    svc["traffic"] = copy.deepcopy(initial["traffic"])
+                    svc["trafficStatuses"] = copy.deepcopy(initial["trafficStatuses"])
+                    svc["terminalCondition"] = {"state": "CONDITION_FAILED"}
+                else:
+                    svc["terminalCondition"] = {"state": "CONDITION_SUCCEEDED"}
+            return result
+        self.cloud.patch = fail_new_proof
+        with self.assertRaises(r.Refused):
+            self.driver.stage()
+        self.assertEqual(self.cloud.services[r.PROOF]["traffic"], initial["traffic"])
+        self.assertEqual(self.cloud.services[r.PROOF]["trafficStatuses"], initial["trafficStatuses"])
+        result = r.Rollout(self.cloud, self.env, self.root).recover()
+        self.assertFalse(result["unverifiable"], result)
+        self.assertEqual(r.template_of(self.cloud.services[r.PROOF]), r.template_of(initial))
+        self.assertTrue(r.ready(self.cloud.services[r.PROOF]))
+        self.assert_clean(self.cloud, False)
+        self.assertEqual(r.Rollout(self.cloud, self.env, self.root).classify()[0], "zero-downtime")
+
+    def test_tag_url_trailing_slash_is_normalized_before_proof(self):
+        patch_service = self.cloud.patch
+        def trailing_slash(name, fields, etag):
+            result = patch_service(name, fields, etag)
+            for status in self.cloud.services[name]["trafficStatuses"]:
+                if status.get("tag"):
+                    status["uri"] += "/"
+            return result
+        self.cloud.patch = trailing_slash
+        self.driver.stage()
+        for item in self.driver.record["services"].values():
+            self.assertFalse(item["candidate"]["tag_uri"].endswith("/"))
+
+    def test_cloud_writer_sends_observed_etag_in_patch_body(self):
+        cloud = r.Cloud()
+        requests = []
+        cloud.json = lambda *args: (requests.append(args) or
+                                   ({"name": f"projects/{r.PROJECT}/locations/{r.REGION}/operations/op"}, {}))
+        cloud.patch(r.SERVICES[0], {"customAudiences": []}, "observed-etag")
+        self.assertEqual(requests[0][2]["etag"], "observed-etag")
+
+    def test_helper_timeout_stops_child_process_group(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        marker = self.root / "escaped-child"
+        (scripts / "slow.sh").write_text(f"(sleep 0.6; echo escaped > '{marker}') &\nwait\n")
+        with self.assertRaises(r.Refused):
+            self.driver.__class__.run_helper(self.driver, "slow.sh", [], {}, 0.1)
+        import time
+        time.sleep(0.8)
+        self.assertFalse(marker.exists())
+
+    def test_service_read_never_requests_a_revision_resource(self):
+        cloud = r.Cloud()
+        calls = []
+        def response(method, url, body=None):
+            calls.append((method, url))
+            if "/revisions/" in url:
+                raise AssertionError("deployment identity cannot read revisions")
+            return {"latestCreatedRevision": "iyi-try-new"}, {}
+        cloud.json = response
+        self.assertEqual(cloud.service("iyi-try")["latestCreatedRevision"], "iyi-try-new")
+        self.assertEqual(calls, [("GET", r.RUN_BASE + "/iyi-try")])
+
+    def test_frontend_cannot_receive_an_audience_write(self):
+        cloud = r.Cloud()
+        cloud.json = lambda *args: self.fail("frontend audience reached Cloud Run")
+        with self.assertRaises(r.Refused):
+            cloud.patch("iyi-try", {"customAudiences": ["https://example.run.app"]}, "etag")
+        with self.assertRaises(r.Refused):
+            self.driver.patch("iyi-try", {"customAudiences": ["https://example.run.app"]},
+                              "invalid-audience", self.cloud.settle("iyi-try"))
+
+    def test_promoted_but_unsmoked_dependency_blocks_next_release(self):
+        self.driver.stage()
+        record, generation = self.cloud.get_object(r.ACTIVE)
+        record["services"][r.SERVICES[0]]["status"] = "promoted"
+        self.cloud.put_object(r.ACTIVE, record, generation)
+        service = self.cloud.services[r.SERVICES[0]]
+        service["traffic"] = [r.revision_target(r.SERVICES[0] + "-new")]
+        service["trafficStatuses"] = [{"revision": r.SERVICES[0] + "-new", "percent": 100}]
+        service["customAudiences"] = []
+        with self.assertRaisesRegex(r.Refused, "out of order"):
+            self.driver.release("iyi-try")
+        self.assertEqual(r.serving(self.cloud.services["iyi-try"]), "iyi-try-old")
+
+    def test_runner_audience_is_removed_before_the_promotion_write(self):
+        self.driver.stage()
+        patch_service = self.cloud.patch
+        def observe(name, fields, etag):
+            if name == r.SERVICES[0] and fields.get("traffic") == [r.revision_target(name + "-new")]:
+                self.assertEqual(self.cloud.services[name]["customAudiences"], [])
+            return patch_service(name, fields, etag)
+        self.cloud.patch = observe
+        self.driver.release(r.SERVICES[0])
+
+    def test_commit_rejects_even_its_own_remaining_runner_audience(self):
+        self.driver.stage()
+        for name in r.SERVICES:
+            self.driver.release(name)
+        record, _ = self.cloud.get_object(r.ACTIVE)
+        self.cloud.services[r.SERVICES[0]]["customAudiences"] = [record["runner_audience"]["value"]]
+        with self.assertRaises(r.Refused):
+            self.driver.commit()
+        self.assertNotEqual(self.cloud.get_object(r.ACTIVE)[0]["state"], "committed")
+
+    def test_candidates_use_distinct_generated_tags(self):
+        count = [0]
+        def unique_hex(size):
+            count[0] += 1
+            return f"{count[0]:0{size * 2}x}"
+        with patch.object(r.secrets, "token_hex", side_effect=unique_hex):
+            self.driver.stage()
+        tags = [self.driver.record["services"][name]["candidate"]["tag"] for name in r.SERVICES]
+        self.assertEqual(len(set(tags)), len(r.SERVICES))
+
+    def test_promotion_requires_immediate_readback_before_live_smoke(self):
+        self.driver.stage()
+        patch_service = self.cloud.patch
+        def lose_promotion(name, fields, etag):
+            service = self.cloud.services[name]
+            previous_traffic = copy.deepcopy(service["traffic"])
+            previous_statuses = copy.deepcopy(service["trafficStatuses"])
+            result = patch_service(name, fields, etag)
+            if name == r.SERVICES[0] and fields.get("traffic") == [r.revision_target(name + "-new")]:
+                service["traffic"], service["trafficStatuses"] = previous_traffic, previous_statuses
+            return result
+        self.cloud.patch = lose_promotion
+        with self.assertRaises(r.Refused):
+            self.driver.release(r.SERVICES[0])
+        self.assertNotIn("try-live-smoke.sh", [entry[0] for entry in self.helpers])
+        self.assertEqual(self.cloud.get_object(r.ACTIVE)[0]["services"][r.SERVICES[0]]["status"], "proven")
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--recover":

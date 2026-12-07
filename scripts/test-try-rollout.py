@@ -514,7 +514,7 @@ class RolloutTests(unittest.TestCase):
         fields = {"traffic": [r.revision_target("revision-one")]}
         cloud.patch(r.FRONTS[0], fields, "etag-previous")
         self.assertIn("updateMask=traffic", requests[0][1])
-        self.assertEqual(requests[0][2], fields)
+        self.assertEqual(requests[0][2], {"etag": "etag-previous", **fields})
         self.assertEqual(cloud.put_object(r.ACTIVE, {"data": True}, 7), 8)
         self.assertIn("ifGenerationMatch=7", requests[1][1])
 

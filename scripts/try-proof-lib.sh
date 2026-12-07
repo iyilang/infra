@@ -25,6 +25,9 @@ try_valid_run_url() {
       ;;
     tag)
       [[ "$first" =~ ^t[0-9a-f]{24}---${service}-[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]] || return 1
+      if [[ "$service" == iyi-try && ( "$first" == *---iyi-try-runner-* || "$first" == *---iyi-try-proof-* ) ]]; then
+        return 1
+      fi
       ;;
     *) return 1 ;;
   esac
@@ -56,28 +59,34 @@ try_fixture_commit() {
 try_request() {
   local auth=$1 method=$2 url=$3 expected=$4 body=$5
   shift 5
-  local attempt=1 remaining max_time status rc arg
+  local attempt=1 remaining max_time connect_time status rc arg expecting_value=0
   [[ "$auth" == public || "$auth" == compat ]] || return 1
   [[ "$method" == GET || "$method" == POST ]] || return 1
   [[ "$expected" =~ ^[1-5][0-9][0-9]$ ]] || return 1
+  # These are the only request-specific options used by the proof callers.
+  # An allowlist prevents curl options from enabling redirects, retries, or insecure TLS.
   for arg in "$@"; do
+    if (( expecting_value )); then expecting_value=0; continue; fi
     case "$arg" in
-      --retry*|--config*|-K*|--request*|-X*|--url*|--location*|-L|--header=*|--proxy-header*)
-        echo 'Disallowed proof request option.' >&2; return 1 ;;
+      -H|--data-binary) expecting_value=1 ;;
+      *) echo 'Disallowed proof request option.' >&2; return 1 ;;
     esac
   done
+  (( expecting_value == 0 )) || { echo 'Missing proof request option value.' >&2; return 1; }
   while :; do
     remaining=$((TRY_PROOF_DEADLINE - $(date +%s)))
     (( remaining > 0 )) || { echo 'Proof deadline expired.' >&2; return 1; }
     max_time=20
     (( remaining < max_time )) && max_time=$remaining
+    connect_time=5
+    (( remaining < connect_time )) && connect_time=$remaining
     rc=0
     if [[ "$auth" == compat ]]; then
       status=$(printf 'header = "Authorization: Bearer %s"\n' "$IYI_TRY_COMPAT_TOKEN" |
-        command curl --disable --silent --connect-timeout 5 --max-time "$max_time" --config - \
+        command curl --disable --silent --connect-timeout "$connect_time" --max-time "$max_time" --config - \
           --output "$body" --write-out '%{http_code}' --request "$method" "$@" "$url") || rc=$?
     else
-      status=$(command curl --disable --silent --connect-timeout 5 --max-time "$max_time" \
+      status=$(command curl --disable --silent --connect-timeout "$connect_time" --max-time "$max_time" \
         --output "$body" --write-out '%{http_code}' --request "$method" "$@" "$url") || rc=$?
     fi
     [[ "$status" =~ ^[0-9]{3}$ ]] || status=000

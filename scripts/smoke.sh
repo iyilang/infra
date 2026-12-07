@@ -1,13 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Strip the credential before even the dirname subprocess used to source helpers.
+if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then export -n IYI_TRY_COMPAT_TOKEN; fi
+# shellcheck source=scripts/try-proof-lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/try-proof-lib.sh"
+if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then
+  try_proof_init
+  IYI_TRY_PROOF_DEADLINE=$TRY_PROOF_DEADLINE
+fi
 curl() {
-  local arg url='' remaining max_time
-  local -a curl_command=(curl)
-  if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then curl_command+=(--disable); fi
+  local arg url='' remaining max_time connect_time meta status rc
   for arg in "$@"; do
     [[ "$arg" == https://* ]] && url=$arg
   done
-  if [[ -n "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
+  if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then
+    remaining=$((IYI_TRY_PROOF_DEADLINE - $(date +%s)))
+    (( remaining > 0 )) || { echo "Proof deadline expired before $url." >&2; return 1; }
+    max_time=30
+    connect_time=5
+    (( remaining < max_time )) && max_time=$remaining
+    (( remaining < connect_time )) && connect_time=$remaining
+    meta=$(mktemp)
+    rc=0
+    command curl --disable --connect-timeout "$connect_time" --max-time "$max_time" "$@" \
+      --write-out "%output{$meta}%{http_code}" || rc=$?
+    status=$(<"$meta")
+    rm -f "$meta"
+    if (( rc != 0 )) || ! [[ "$status" =~ ^[0-9]{3}$ ]] || [[ "$status" == 3* ]]; then
+      echo "curl failed: $url (HTTP ${status:-000})" >&2
+      return 1
+    fi
+  elif [[ -n "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
     remaining=$((IYI_TRY_PROOF_DEADLINE - $(date +%s)))
     if (( remaining <= 0 )); then
       echo "Proof deadline expired before $url." >&2
@@ -15,9 +38,9 @@ curl() {
     fi
     max_time=30
     if (( remaining < max_time )); then max_time=$remaining; fi
-    command "${curl_command[@]}" --connect-timeout 5 --max-time "$max_time" "$@" || { echo "curl failed: $url" >&2; return 1; }
+    command curl --connect-timeout 5 --max-time "$max_time" "$@" || { echo "curl failed: $url" >&2; return 1; }
   else
-    command "${curl_command[@]}" "$@" || { echo "curl failed: $url" >&2; return 1; }
+    command curl "$@" || { echo "curl failed: $url" >&2; return 1; }
   fi
 }
 proof_curl() {
@@ -97,6 +120,67 @@ cache_policy_has() {
   done
   [[ ",$policy," != *",private,"* && ",$policy," != *",no-cache,"* && ",$policy," != *",no-store,"* ]]
 }
+# Check the response and recognizable document structure, without depending on
+# attribute order, capitalization, or the exact app script markup.
+direct_home_ok() {
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ {
+      code = $2
+      sub(/\r$/, "", code)
+      content_type = ""
+      count = 0
+      next
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (tolower(line) ~ /^content-type:[[:space:]]*/) {
+        sub(/^[^:]*:[[:space:]]*/, "", line)
+        content_type = tolower(line)
+        count++
+      }
+    }
+    END {
+      if (code != "200" || count != 1 || content_type !~ /^text\/html([;[:space:]]|$)/) exit 1
+    }
+  ' "$1" && python3 - "$2" <<'PY'
+from html.parser import HTMLParser
+import sys
+
+class TryPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.opened = set()
+        self.closed = set()
+        self.in_title = False
+        self.title = []
+        self.leading_text = False
+
+    def handle_starttag(self, tag, attrs):
+        self.opened.add(tag)
+        if tag == "title":
+            self.in_title = True
+
+    def handle_endtag(self, tag):
+        self.closed.add(tag)
+        if tag == "title":
+            self.in_title = False
+
+    def handle_data(self, data):
+        if not self.opened and data.strip():
+            self.leading_text = True
+        if self.in_title:
+            self.title.append(data)
+
+page = TryPage()
+with open(sys.argv[1], encoding="utf-8") as source:
+    page.feed(source.read())
+required = {"html", "head", "body", "main", "title"}
+if (page.leading_text or not required <= page.opened or not required <= page.closed or
+        " ".join("".join(page.title).split()).casefold() != "iyi try"):
+    sys.exit(1)
+PY
+}
 proof_mode=${IYI_TRY_PROOF_MODE:-false}
 images=${TF_VAR_service_images:?TF_VAR_service_images is required}
 if [[ "$proof_mode" == direct ]]; then
@@ -108,26 +192,30 @@ if [[ "$proof_mode" == direct ]]; then
   if ! [[ "$budget" =~ ^[1-9][0-9]{0,9}$ ]] || (( budget > 2147483647 )); then
     echo 'Direct proof requires the configured runner budget.' >&2; exit 1
   fi
-  valid_run_url() { [[ "$1" =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.run\.app$ ]]; }
   case "${IYI_TRY_SMOKE_SECTIONS:-}" in
     try)
       section_service=iyi-try
-      if ! [[ -n "${IYI_TRY_PROOF_URL:-}" && "${IYI_TRY_PROOF_URL:-}" == "${IYI_TRY_DIRECT_URL:-}" ]] ||
-         ! valid_run_url "${IYI_TRY_PROOF_URL:-}"; then
-        echo 'Direct Try proof requires the same candidate run.app URL for both front URLs.' >&2; exit 1
-      fi
+      # The Try candidate is a tagged revision. The runner is refused at its canonical URL or at its tag.
+      try_valid_run_url "${IYI_TRY_PROOF_URL:-}" iyi-try tag ||
+        { echo 'Direct Try proof requires a tagged iyi-try candidate run.app URL.' >&2; exit 1; }
+      [[ "${IYI_TRY_PROOF_URL:-}" == "${IYI_TRY_DIRECT_URL:-}" ]] ||
+        { echo 'Direct Try proof requires the same candidate run.app URL for both front URLs.' >&2; exit 1; }
       runner_urls=${IYI_TRY_RUNNER_REFUSE_URLS:-}
       [[ "$runner_urls" =~ [^[:space:]] ]] || { echo 'Direct Try proof requires runner refusal URLs.' >&2; exit 1; }
       read -r -a runner_targets <<<"${runner_urls//$'\n'/ }"
       for runner_url in "${runner_targets[@]}"; do
-        valid_run_url "$runner_url" || { echo 'Invalid runner refusal URL.' >&2; exit 1; }
+        try_valid_run_url "$runner_url" iyi-try-runner service ||
+          try_valid_run_url "$runner_url" iyi-try-runner tag ||
+          { echo 'Invalid runner refusal URL.' >&2; exit 1; }
       done
       ;;
     guides)
       section_service=iyi-guides
-      valid_run_url "${IYI_GUIDES_PROOF_URL:-}" && valid_run_url "${IYI_GUIDES_API_URL:-}" &&
-        [[ "$IYI_GUIDES_PROOF_URL" != "$IYI_GUIDES_API_URL" ]] ||
-        { echo 'Direct Guides proof requires distinct Guides candidate and live Try run.app URLs.' >&2; exit 1; }
+      # The Guides candidate is a tagged revision, and it calls the canonical, untagged live Try API.
+      try_valid_run_url "${IYI_GUIDES_PROOF_URL:-}" iyi-guides tag ||
+        { echo 'Direct Guides proof requires a tagged iyi-guides candidate run.app URL.' >&2; exit 1; }
+      try_valid_run_url "${IYI_GUIDES_API_URL:-}" iyi-try service ||
+        { echo 'Direct Guides proof requires the canonical live iyi-try run.app URL.' >&2; exit 1; }
       ;;
     *) echo 'Direct proof requires exactly one section: try or guides.' >&2; exit 1 ;;
   esac
@@ -239,6 +327,9 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && ( "$proof_mode" == true |
     try_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/" -o "$tmp/home"
     if [[ "$proof_mode" != direct ]]; then
       grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
+    else
+      direct_home_ok "$tmp/headers" "$tmp/home" ||
+        { echo 'Direct Try homepage must be HTTP 200 text/html with the iyi try app page.' >&2; exit 1; }
     fi
     try_curl --fail --silent --show-error "$base/api/v1/versions" | jq -e '.versions[0].version == "0.22.0"' >/dev/null
 
@@ -248,8 +339,13 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && ( "$proof_mode" == true |
       runner_targets=("$runner_url")
     fi
     for runner_url in "${runner_targets[@]}"; do
-      status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -X POST "$runner_url/execute")
-      [[ "$status" == 403 ]] || { echo "Anonymous runner request returned HTTP $status, not 403." >&2; exit 1; }
+      if [[ "$proof_mode" == direct ]]; then
+        try_request public POST "$runner_url/execute" 403 "$tmp/runner" ||
+          { echo 'Anonymous runner request returned a status that is not 403.' >&2; exit 1; }
+      else
+        status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -X POST "$runner_url/execute")
+        [[ "$status" == 403 ]] || { echo "Anonymous runner request returned HTTP $status, not 403." >&2; exit 1; }
+      fi
     done
 
     try_curl --fail --silent --show-error -H 'Content-Type: application/json' \

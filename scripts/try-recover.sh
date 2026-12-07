@@ -9,8 +9,11 @@ elif [[ $# != 0 ]]; then
   exit 2
 fi
 
-# Reject a malformed release flag before recovery or quarantine can write.
-if ! gates=$(python3 -c '
+# Closed context is IYI_TRY_MODE=closed, or a release or public flag that is false,
+# missing, malformed, wrong-typed or duplicated. It is decided from local files only.
+# It never calls GCS or the driver, and it quarantines whatever the flags say.
+closed_context=true
+if [[ "${IYI_TRY_MODE:-}" != closed ]] && gates=$(python3 -c '
 import json, sys
 
 def unique(pairs):
@@ -32,33 +35,49 @@ try:
         or type(gate["public"]) is not bool):
         raise ValueError("invalid gate")
     print(" ".join("true" if value else "false" for value in (flag["zero_downtime"], gate["public"])))
-except (OSError, ValueError):
+except Exception:
     sys.exit(1)
 '); then
-  echo 'Invalid Try release or public gate.' >&2
-  exit 1
+  read -r zero_downtime gate <<<"$gates"
+  if [[ "$zero_downtime" == true && "$gate" == true ]]; then
+    closed_context=false
+  fi
 fi
-read -r zero_downtime gate <<<"$gates"
 
-quarantine_now() {
+# Only a --job recovery checks that main still points here, and only before it
+# quarantines. The in-job step runs inside the admitted apply job, which holds the
+# apply group, so no newer apply can run and it quarantines without a tip check.
+main_current() {
   if ! bash scripts/main-tip.sh --require "${GITHUB_SHA:-}"; then
     echo 'Refusing quarantine for a stale or unknown main revision.' >&2
     return 1
   fi
+}
+
+quarantine() {
   if ! bash scripts/try-quarantine.sh; then
     echo 'Try quarantine failed after recovery.' >&2
     return 1
   fi
 }
 
-if [[ "$zero_downtime" == false || "$gate" == false || "${IYI_TRY_MODE:-}" == closed ]]; then
-  if ! quarantine_now; then
+contain() {
+  if [[ ${#job[@]} -gt 0 ]]; then
+    main_current || return 1
+  fi
+  quarantine
+}
+
+if [[ "$closed_context" == true ]]; then
+  if ! contain; then
     echo 'Try release recovery did not finish.' >&2
     exit 1
   fi
   exit 0
 fi
 
+# Zero-downtime context: the own record rolls back without a main-tip check. A
+# quarantine verdict then goes through contain, which checks main only under --job.
 tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iyi-try-recover.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 verdict="$tmp/verdict.json"
@@ -73,9 +92,7 @@ if ! jq -e 'type == "object" and (.quarantine | type == "boolean") and
   echo 'Try release state unknown: recovery produced no valid verdict.' >&2
   exit 1
 fi
-quarantine=$(jq -r '.quarantine' "$verdict")
-
-if [[ "$quarantine" == true ]] && ! quarantine_now; then
+if [[ "$(jq -r '.quarantine' "$verdict")" == true ]] && ! contain; then
   failed=1
 fi
 if (( failed )); then

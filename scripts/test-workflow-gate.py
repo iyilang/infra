@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -36,6 +37,139 @@ def step(body, name):
     )
     return matches[0] if len(matches) == 1 else ""
 
+
+# Workflow YAML is parsed by Ruby's standard Psych in a subprocess, so the gate needs no Python
+# package. Psych keeps each scalar's style and drops comments; the gate applies YAML 1.2 typing on
+# top, so plain true, false and null resolve to values and everything else stays text.
+require(shutil.which("ruby") is not None, "the workflow gate parses YAML with ruby on PATH")
+YAML_NODES = r'''
+require "json"
+require "yaml"
+
+def node_json(node)
+  case node
+  when Psych::Nodes::Mapping
+    {"kind" => "mapping", "anchor" => node.anchor, "tag" => node.tag,
+     "children" => node.children.map { |child| node_json(child) }}
+  when Psych::Nodes::Sequence
+    {"kind" => "sequence", "anchor" => node.anchor, "tag" => node.tag,
+     "children" => node.children.map { |child| node_json(child) }}
+  when Psych::Nodes::Scalar
+    {"kind" => "scalar", "anchor" => node.anchor, "tag" => node.tag, "plain" => node.plain, "value" => node.value}
+  when Psych::Nodes::Alias
+    {"kind" => "alias", "anchor" => nil, "tag" => nil}
+  else
+    raise "unsupported YAML node: #{node.class}"
+  end
+end
+
+documents = Psych.parse_stream(STDIN.binmode.read.force_encoding("UTF-8")).children
+raise "expected exactly one YAML document" unless documents.length == 1
+puts JSON.generate(node_json(documents[0].root))
+'''
+YAML_CORE_BOOLEANS = {"true": True, "True": True, "TRUE": True, "false": False, "False": False, "FALSE": False}
+YAML_CORE_NULLS = ("", "~", "null", "Null", "NULL")
+_YAML_MODELS = {}
+
+
+def _typed_yaml(node):
+    if node["kind"] == "alias" or node["anchor"] is not None or node["tag"] is not None:
+        raise ValueError("YAML aliases, anchors and explicit tags are not modeled")
+    if node["kind"] == "scalar":
+        if node["plain"] and node["value"] in YAML_CORE_BOOLEANS:
+            return YAML_CORE_BOOLEANS[node["value"]]
+        if node["plain"] and node["value"] in YAML_CORE_NULLS:
+            return None
+        return node["value"]
+    if node["kind"] == "sequence":
+        return [_typed_yaml(child) for child in node["children"]]
+    result, children = {}, node["children"]
+    for key_node, value_node in zip(children[0::2], children[1::2]):
+        if key_node["kind"] != "scalar" or key_node["anchor"] is not None or key_node["tag"] is not None:
+            raise ValueError("mapping keys must be plain or quoted scalars")
+        key = key_node["value"]
+        if key in result or key == "<<":
+            raise ValueError(f"duplicate or merge key is ambiguous: {key}")
+        result[key] = _typed_yaml(value_node)
+    return result
+
+
+def yaml_model(text):
+    """The YAML text as typed data. Raises ValueError when Psych or the typing refuses it."""
+    if text not in _YAML_MODELS:
+        result = subprocess.run(["ruby", "-e", YAML_NODES], input=text.encode("utf-8"), capture_output=True)
+        if result.returncode != 0:
+            raise ValueError("YAML did not parse: " + result.stderr.decode("utf-8", "replace").strip())
+        _YAML_MODELS[text] = _typed_yaml(json.loads(result.stdout))
+    return _YAML_MODELS[text]
+
+
+def yaml_valid(text):
+    try:
+        yaml_model(text)
+    except ValueError:
+        return False
+    return True
+
+
+def job_model(body, name):
+    """A job body copied from the workflow text, parsed as YAML."""
+    return yaml_model(f"jobs:\n  {name}:\n{body}")["jobs"][name]
+
+
+def step_model(job, name):
+    """The one parsed step with this name."""
+    matches = [item for item in job["steps"] if item.get("name") == name]
+    require(len(matches) == 1, f"step must be unique within its job: {name}")
+    return matches[0]
+
+
+def step_from_fragment(name, body):
+    """One step copied from the workflow text. step() returns the body under the name line, so the name is restored here."""
+    return yaml_model(f"jobs:\n  fragment:\n    steps:\n      - name: {name}\n" + body)["jobs"]["fragment"]["steps"][0]
+
+
+def masks_failure(item):
+    # Only an absent or YAML false continue-on-error lets a failure stop the job. Anything else,
+    # including a true followed by a comment, a YAML 1.1 yes, or a quoted string, counts as masking.
+    return item.get("continue-on-error", False) is not False
+
+
+def actions_shell_argv(path, shell=None):
+    """The command line Actions runs a step with: bash -e, with pipefail only when the step names bash."""
+    if shell is None:
+        return ["bash", "-e", str(path)]
+    if shell == "bash":
+        return ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(path)]
+    raise ValueError(f"unmodeled shell: {shell}")
+
+
+def run_actions_script(script, *, env, cwd, shell=None):
+    """Run a decoded run body as a file under the shell Actions would give its step."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "step.sh"
+        path.write_text(script, encoding="utf-8")
+        return subprocess.run(actions_shell_argv(path, shell), cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def run_scalars_clean(text):
+    """Every run scalar as Actions decodes it: no Actions expression may reach a shell."""
+    for job in yaml_model(text)["jobs"].values():
+        for item in job.get("steps", []):
+            if "run" in item and (not isinstance(item["run"], str) or "${{" in item["run"]):
+                return False
+    return True
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
 
 def public_release_contract(body):
     gate = step(body, "Read the Try and Guides public gate")
@@ -129,6 +263,8 @@ validate = job("validate")
 plan = job("plan")
 build = job("build")
 apply = job("apply")
+require(yaml_valid(workflow), "the workflow must parse as YAML with unique keys, no aliases and no explicit tags")
+apply_model = job_model(apply, "apply")
 
 def validation_stoop_contract(body):
     action = ("      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1\n"
@@ -410,11 +546,8 @@ require(public_release_contract(apply), "public gate, success conditions, or pro
 
 
 # Exercise the actual workflow step with both valid gate states and bad inputs.
-gate_step = step(apply, "Read the Try and Guides public gate")
-gate_lines = gate_step.splitlines()
-run_at = gate_lines.index("        run: |")
-gate_script = "\n".join(line[10:] if line.startswith("          ") else line
-                        for line in gate_lines[run_at + 1:]) + "\n"
+gate_item = step_model(apply_model, "Read the Try and Guides public gate")
+gate_script = gate_item["run"]
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     (root / "deploy").mkdir()
@@ -463,8 +596,7 @@ sys.exit(2)
         case_env = env | (overrides or {})
         if unset_bases:
             case_env.pop("TF_VAR_public_base_urls", None)
-        result = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=case_env,
-                                capture_output=True, text=True)
+        result = run_actions_script(script, env=case_env, cwd=root)
         return result, output.read_text(encoding="utf-8").strip(), calls.read_text(encoding="utf-8")
 
     for value, expected, success in (
@@ -695,18 +827,14 @@ def docs_result_contract(text):
 
 def docs_result(text, outputs):
     # Run the job's actual shell block with its actual output bindings, no credentials.
-    block = step(job_in(text, "docs-proof"), "Require the private Docs proof")
-    lines = block.splitlines()
-    env_at, run_at = lines.index("        env:"), lines.index("        run: |")
+    item = step_model(job_model(job_in(text, "docs-proof"), "docs-proof"), "Require the private Docs proof")
     env = {"PATH": os.environ["PATH"]}
-    for line in lines[env_at + 1:run_at]:
-        match = re.fullmatch(r"          ([A-Z_]+): \$\{\{ needs\.apply\.outputs\.([a-z_]+) \}\}", line)
+    for name, value in item["env"].items():
+        match = re.fullmatch(r"\$\{\{ needs\.apply\.outputs\.([a-z_]+) \}\}", value)
         if not match:
-            raise ValueError(f"unsupported Docs output binding: {line}")
-        env[match.group(1)] = outputs.get(match.group(2), "")
-    script = "\n".join(line[10:] for line in lines[run_at + 1:]) + "\n"
-    return subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script],
-                          env=env, capture_output=True, text=True).returncode == 0
+            raise ValueError(f"unsupported Docs output binding: {name}")
+        env[name] = outputs.get(match.group(1), "")
+    return run_actions_script(item["run"], env=env, cwd=None, shell=item.get("shell")).returncode == 0
 
 
 require(docs_result_contract(workflow), "Docs result job must be credentialless and depend only on apply")
@@ -769,7 +897,8 @@ def step_condition(expression, values):
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true",
                  try_ready="true", outputs_on_failure=(), mode="closed"):
-    """Replay actual YAML step guards and outcome masking with injected step results."""
+    """Replay the parsed apply job with injected step results: guards, masking and outputs."""
+    job = job_model(body, "apply")
     failed, outcomes, outputs, ran = False, {}, {}, []
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
@@ -785,27 +914,25 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
         "docs_proof_auth": {"id_token": "fake-token"},
     }
-    blocks = re.findall(r"(?ms)^      - (.*?)(?=^      - |\Z)", body.split("\n    steps:\n", 1)[1])
-    for block in blocks:
-        name = re.search(r"(?m)^(?:name|uses): (.+)$", block).group(1)
-        ident = re.search(r"(?m)^        id: (\S+)$", block)
-        ident = ident.group(1) if ident else None
-        guards = re.findall(r"(?m)^        if: \$\{\{ (.*) \}\}$", block)
-        masked = re.findall(r"(?m)^        continue-on-error: (\S+)$", block)
-        require(len(guards) <= 1 and masked in ([], ["true"]), f"unsupported step: {name}")
+    for item in job["steps"]:
+        name = item.get("name") or item.get("uses")
+        ident = item.get("id")
+        expression = item.get("if")
+        if expression is not None:
+            expression = re.sub(r"\A\$\{\{ (.*) \}\}\Z", r"\1", expression, flags=re.S)
         values = {"success()": not failed, "failure()": failed, "cancelled()": False, "always()": True}
         values.update({f"env.{key}": value for key, value in env.items()})
         values.update({f"steps.{key}.outcome": value for key, value in outcomes.items()})
-        for key, items in produced.items():
+        for key, fields in produced.items():
             values.setdefault(f"steps.{key}.outcome", "skipped")
-            for item in items:
-                values[f"steps.{key}.outputs.{item}"] = outputs.get(key, {}).get(item, "")
-        if not (step_condition(guards[0], values) if guards else not failed):
+            for field in fields:
+                values[f"steps.{key}.outputs.{field}"] = outputs.get(key, {}).get(field, "")
+        if not (step_condition(expression, values) if expression is not None else not failed):
             if ident:
                 outcomes[ident] = "skipped"
             continue
         ran.append(name)
-        bindings = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("if:"))
+        bindings = "\n".join(_strings({key: value for key, value in item.items() if key != "if"}))
         refs = re.findall(r"\$\{\{ (steps\.[A-Za-z0-9_]+\.outputs\.[A-Za-z0-9_]+) \}\}", bindings)
         missing = any(not values.get(ref) and not (
             name == "Recover Try release after failed or cancelled run" and
@@ -815,15 +942,12 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
             outcomes[ident] = outcome
             if outcome == "success" or ident in outputs_on_failure:
                 outputs[ident] = produced.get(ident, {})
-        failed = failed or (outcome == "failure" and not masked)
-    header = body.split("\n    steps:\n", 1)[0]
-    declared = re.search(r"(?ms)^    outputs:\n((?:^      [^\n]+\n)+)", header)
+        failed = failed or (outcome == "failure" and not masks_failure(item))
     job_outputs = {}
-    for line in declared.group(1).splitlines() if declared else []:
-        key, _, expression = line.strip().partition(": ")
+    for key, expression in job.get("outputs", {}).items():
         match = re.fullmatch(r"\$\{\{ ([A-Za-z0-9_.]+) \}\}", expression)
         if not match:
-            raise ValueError(f"unsupported apply output: {line}")
+            raise ValueError(f"unsupported apply output: {key}")
         parts = match.group(1).split(".")
         if parts[0] == "env" and len(parts) == 2:
             job_outputs[key] = env.get(parts[1], "")
@@ -832,7 +956,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         elif parts[0] == "steps" and len(parts) == 4 and parts[2] == "outputs":
             job_outputs[key] = outputs.get(parts[1], {}).get(parts[3], "")
         else:
-            raise ValueError(f"unsupported apply output: {line}")
+            raise ValueError(f"unsupported apply output: {key}")
     return "failure" if failed else "success", ran, job_outputs
 
 
@@ -964,6 +1088,7 @@ def mode_paths_hold(body):
 
 
 require(no_run_expressions(workflow), "workflow expressions cannot be interpolated inside shell commands")
+require(run_scalars_clean(workflow), "decoded run scripts must not carry Actions expressions")
 require(mode_paths_hold(apply), "closed and zero-downtime release paths differ from their contracts")
 for mode in ("closed", "zero-downtime"):
     expected_open = mode == "closed"
@@ -1077,12 +1202,6 @@ require(not no_run_expressions(interpolated), "multiline workflow interpolation 
 print("mutation detected: workflow expression in inline and multiline commands")
 
 
-def block_script(text):
-    lines = text.splitlines()
-    start = lines.index("        run: |") + 1
-    return "\n".join(line[10:] for line in lines[start:] if line.startswith("          ")) + "\n"
-
-
 def exercise_reconciliation(script, *, flag='{"zero_downtime": false}', status=0,
                             quarantine=False, reason="no active release", bad_verdict=False, tip_fail_at=0):
     """Execute the workflow shell with a fake driver and the real flag parser."""
@@ -1136,12 +1255,11 @@ sys.exit(2)
             "TIP_FAIL_AT": str(tip_fail_at),
             "CASE_REASON": reason, "CASE_BAD_VERDICT": str(bad_verdict).lower(),
         }
-        result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env,
-                                capture_output=True, text=True)
+        result = run_actions_script(script, env=env, cwd=root)
         return result.returncode, log.read_text(encoding="utf-8").splitlines(), output.read_text(encoding="utf-8")
 
 
-reconcile_script = block_script(step(apply, "Reconcile and classify Try release"))
+reconcile_script = step_model(apply_model, "Reconcile and classify Try release")["run"]
 def reconcile_tip_contract(script):
     status, calls, _ = exercise_reconciliation(script, tip_fail_at=1)
     if status == 0 or calls != ["main-tip"]:
@@ -1161,6 +1279,22 @@ require(first_ignored != reconcile_script and not reconcile_tip_contract(first_i
 require(second_ignored != reconcile_script and not reconcile_tip_contract(second_ignored),
         "ignored quarantine main-tip failure must be rejected")
 print("mutation detected: ignored reconciliation main-tip failures")
+# Actions runs an unconfigured run step as `bash -e` without pipefail, so a pipe after a failing
+# main-tip check reports cat's status and the step carries on into reconciliation or quarantine.
+first_piped = reconcile_script.replace(tip_command, tip_command + " | cat", 1)
+require(first_piped != reconcile_script and not reconcile_tip_contract(first_piped),
+        "pipeline after the first reconciliation main-tip check survived")
+second_piped = reconcile_script.replace(second_anchor, second_anchor + " | cat", 1)
+require(second_piped != reconcile_script and not reconcile_tip_contract(second_piped),
+        "pipeline after the quarantine main-tip check survived")
+print("mutation detected: pipelines after failing reconciliation main-tip checks")
+# The run shell itself: an unconfigured step is bash -e without pipefail, so a pipe hides the failing
+# command, while a step that names bash keeps pipefail and stops at it.
+piped = run_actions_script("false | true\necho reached\n", env=os.environ, cwd=None)
+named = run_actions_script("false | true\necho reached\n", env=os.environ, cwd=None, shell="bash")
+require(piped.returncode == 0 and "reached" in piped.stdout and named.returncode != 0 and "reached" not in named.stdout,
+        "unconfigured run steps must use bash -e without pipefail, and shell: bash must keep pipefail")
+print("replay: unconfigured run steps use bash -e without pipefail")
 status, calls, output = exercise_reconciliation(reconcile_script)
 require(status == 0 and calls == ["main-tip", "reconcile", "classify"] and output == "mode=closed\n",
         "the first closed reconciliation must make no quarantine write")
@@ -1202,13 +1336,12 @@ def exercise_plan(script, mode):
         env = os.environ | {"PATH": str(root / "bin") + os.pathsep + os.environ["PATH"],
                             "RUNNER_TEMP": str(root), "CALLS": str(root / "calls"),
                             "IYI_TRY_MODE": mode}
-        result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env,
-                                capture_output=True, text=True)
+        result = run_actions_script(script, env=env, cwd=root)
         calls = (root / "calls").read_text(encoding="utf-8").splitlines() if (root / "calls").exists() else []
         return result.returncode, calls
 
 
-plan_script = block_script(step(apply, "Create and check plan"))
+plan_script = step_model(apply_model, "Create and check plan")["run"]
 for mode, expected in (("closed", "any"), ("disabled", "any"), ("zero-downtime", "pinned")):
     status, args = exercise_plan(plan_script, mode)
     require(status == 0 and args[-2:] == ["--try-traffic", expected],
@@ -1295,13 +1428,24 @@ for bad in (
 ):
     require(not no_run_expressions(bad), "unsupported or interpolated YAML form was accepted")
 print("mutation detected: alternate YAML keys and folded run expressions")
+# A YAML double-quoted scalar decodes its escapes before Actions reads the run text, so the
+# raw line holds no literal "${{" while Actions still interpolates it.
+escaped_run = changed_step(workflow, "Smoke deployed services", "run: bash scripts/smoke.sh",
+                           'run: "bash scripts/smoke.sh \\x24\\x7B\\x7B github.sha }}"')
+require(escaped_run != workflow and not run_scalars_clean(escaped_run),
+        "hex-escaped Actions expression in a run scalar survived")
+unicode_run = changed_step(workflow, "Limit retained Hosting versions", "run: bash scripts/set-hosting-retention.sh",
+                           'run: "bash scripts/set-hosting-retention.sh \\u0024\\u007B\\u007B github.sha }}"')
+require(unicode_run != workflow and not run_scalars_clean(unicode_run),
+        "unicode-escaped Actions expression in a run scalar survived")
+print("mutation detected: escaped Actions expressions in run scalars")
 
 
 def zero_failures_hold(body):
     result, ran, _ = replay_apply(body, mode="zero-downtime")
     if result != "success" or "Read Try proof audiences" not in ran:
         return False
-    auth = "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2"
+    auth = "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed"
     for failure, name in (
         ("try_release", "Reconcile and classify Try release"),
         ("Pin Try traffic", "Pin Try traffic"),
@@ -1334,10 +1478,34 @@ mutant = changed_step(workflow, "Read Try proof audiences",
                       "env.TF_VAR_try_accounts_ready == 'true'",
                       "env.TF_VAR_try_accounts_ready == 'false'")
 require(not zero_failures_hold(job_in(mutant, "apply")), "skipped compatibility audience survived")
+# A YAML comment after a boolean does not change it: Actions still masks the failure.
+masked_by_comment = changed_step(workflow, "Deploy Hosting", "- name: Deploy Hosting\n",
+                                 "- name: Deploy Hosting\n        continue-on-error: true # keep the job going\n")
+require(masked_by_comment != workflow and not zero_failures_hold(job_in(masked_by_comment, "apply")),
+        "commented continue-on-error true on Deploy Hosting survived the zero-downtime replay")
+require(masked_by_comment != workflow and not scenarios_hold(masked_by_comment),
+        "commented continue-on-error true on Deploy Hosting survived the scenario replay")
+print("mutation detected: commented continue-on-error on Deploy Hosting")
+# A commented false keeps Deploy Hosting failures fatal: the typed value decides, never the comment.
+kept_fatal = changed_step(workflow, "Deploy Hosting", "- name: Deploy Hosting\n",
+                          "- name: Deploy Hosting\n        continue-on-error: false # keep failures fatal\n")
+require(kept_fatal != workflow and scenarios_hold(kept_fatal) and zero_failures_hold(job_in(kept_fatal, "apply")),
+        "a commented continue-on-error false must keep Deploy Hosting failures fatal")
+for source, expected in (
+    ("true # keep the job going", True), ("True", True), ("false # keep failures fatal", False),
+    ("yes # YAML 1.1 spelling", "yes"), ('"true"', "true"),
+):
+    typed = yaml_model(f"jobs:\n  j:\n    steps:\n      - continue-on-error: {source}\n")["jobs"]["j"]["steps"][0]
+    require(typed["continue-on-error"] == expected and type(typed["continue-on-error"]) is type(expected)
+            and masks_failure(typed) is (expected is not False),
+            f"continue-on-error typing is wrong for {source!r}")
+require(not yaml_valid("jobs:\n  j:\n    steps:\n      - continue-on-error: false\n        continue-on-error: true\n"),
+        "a duplicated continue-on-error key must be refused rather than resolved by position")
+print("replay: continue-on-error follows YAML typing and ignores comments")
 
 
 def closed_failures_hold(body):
-    auth = "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2"
+    auth = "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed"
     for failure, name in (
         ("try_release", "Reconcile and classify Try release"),
         ("Close Try and Guides to anonymous callers before deploy", "Close Try and Guides to anonymous callers before deploy"),
@@ -1363,12 +1531,10 @@ for name in ("Close Try and Guides to anonymous callers before deploy", "Release
     print(f"mutation detected: masked closed {name}")
 
 
-def run_step_script(body, fail_at=0):
-    """Run a workflow shell block against fail-at-call local command stubs."""
-    match = re.search(r"(?m)^        run: (.+)$", body)
-    if not match:
+def run_step_script(item, fail_at=0):
+    """Run a parsed step's run: body against fail-at-call local command stubs."""
+    if "run" not in item:
         return None, []
-    script = block_script(body) if match.group(1) == "|" else match.group(1)
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "scripts").mkdir()
@@ -1403,8 +1569,7 @@ esac
                             "STUB_RECORD": str(record), "CALLS": str(calls),
                             "FAIL_AT": str(fail_at), "GITHUB_SHA": "a" * 40,
                             "RUNNER_TEMP": str(root), "IYI_TRY_MODE": "zero-downtime"}
-        result = subprocess.run(["bash", "-e", "-c", script], cwd=root, env=env,
-                                capture_output=True, text=True)
+        result = run_actions_script(item["run"], env=env, cwd=root, shell=item.get("shell"))
         return result.returncode, calls.read_text(encoding="utf-8").splitlines()
 
 
@@ -1425,8 +1590,9 @@ def shell_guards_hold(body):
         "Smoke anonymous Try and Guides": ["public smoke"],
         "Recover Try release after failed or cancelled run": ["recover"],
     }
+    job = job_model(body, "apply")
     for name, calls in expected.items():
-        block = step(body, name)
+        block = step_model(job, name)
         code, observed = run_step_script(block)
         if code != 0 or observed != calls:
             return False
@@ -1455,53 +1621,157 @@ for description, name, old, new in (
     require(not shell_guards_hold(job_in(mutant, "apply")), f"shell guard mutant survived: {description}")
     print(f"mutation detected: {description}")
 
-recovery_step = step(recover, "Recover Try release after failed apply")
+recovery_text = step(recover, "Recover Try release after failed apply")
+recovery_step = step_from_fragment("Recover Try release after failed apply", recovery_text)
 code, calls = run_step_script(recovery_step)
 require(code == 0 and calls == ["recover --job"], "independent recovery must call the owned-record helper")
 code, calls = run_step_script(recovery_step, 1)
 require(code != 0 and calls == ["recover --job"], "independent recovery must propagate helper failure")
-bad_recovery = recovery_step.replace("bash scripts/try-recover.sh --job", "bash scripts/try-recover.sh --job || true", 1)
-require(bad_recovery != recovery_step and run_step_script(bad_recovery, 1)[0] == 0,
+bad_recovery_text = recovery_text.replace("bash scripts/try-recover.sh --job", "bash scripts/try-recover.sh --job || true", 1)
+require(bad_recovery_text != recovery_text and run_step_script(step_from_fragment(
+    "Recover Try release after failed apply", bad_recovery_text), 1)[0] == 0,
         "ignored independent recovery failure mutant must demonstrate the bypass")
 print("mutation detected: independent recovery failure ignored")
 
 
-def run_audience_step(script, mode, *, invalid=False):
+def describe_argv(service, project="iyi-lang"):
+    """The exact argv that the workflow's gcloud run services describe call must produce."""
+    return ["run", "services", "describe", service, f"--project={project}", "--region=us-central1",
+            "--format=value(status.url)"]
+
+
+# A gcloud stub that accepts only the expected argv for each service and can fail any one describe.
+GCLOUD_STUB = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+argv = sys.argv[1:]
+with Path(os.environ["CALLS"]).open("a", encoding="utf-8") as calls:
+    calls.write(json.dumps(argv) + "\n")
+expected = json.loads(os.environ["GCLOUD_EXPECT"])
+service = argv[3] if len(argv) > 3 else ""
+if service not in expected or argv != expected[service]:
+    sys.stderr.write("unexpected gcloud arguments: " + json.dumps(argv) + "\n")
+    sys.exit(2)
+if service == os.environ["GCLOUD_FAIL"]:
+    sys.stderr.write("ERROR: injected failure for " + service + "\n")
+    sys.exit(1)
+if service == os.environ["GCLOUD_BAD_URL"]:
+    print("https://invalid.example")
+else:
+    print("https://" + service + "-test.run.app")
+'''
+
+
+def run_gcloud_step(script, *, env, expected, fail=None, bad_url=None):
+    """Run an audience step against the gcloud stub: (exit code, argv of each call, GITHUB_OUTPUT text)."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        gcloud = root / "gcloud"
-        gcloud.write_text('''#!/bin/bash
-printf '%s\\n' "$4" >> "$CALLS"
-if [[ "$4" == iyi-try-proof && "$BAD_PROOF" == true ]]; then
-  echo https://invalid.example
-else
-  printf 'https://%s-test.run.app\\n' "$4"
-fi
-''', encoding="utf-8")
-        gcloud.chmod(0o755)
+        (root / "bin").mkdir()
+        stub = root / "bin/gcloud"
+        stub.write_text(GCLOUD_STUB, encoding="utf-8")
+        stub.chmod(0o755)
         calls, output = root / "calls", root / "output"
         calls.write_text("", encoding="utf-8")
         output.write_text("", encoding="utf-8")
-        env = os.environ | {"PATH": str(root) + os.pathsep + os.environ["PATH"], "CALLS": str(calls),
-                            "GITHUB_OUTPUT": str(output), "IYI_TRY_MODE": mode,
-                            "BAD_PROOF": str(invalid).lower()}
-        result = subprocess.run(["bash", "-e", "-c", script], env=env, capture_output=True, text=True)
-        return result.returncode, calls.read_text(encoding="utf-8").splitlines(), output.read_text(encoding="utf-8")
+        run_env = os.environ | env | {
+            "PATH": str(root / "bin") + os.pathsep + os.environ["PATH"],
+            "CALLS": str(calls), "GITHUB_OUTPUT": str(output), "GCLOUD_EXPECT": json.dumps(expected),
+            "GCLOUD_FAIL": fail or "", "GCLOUD_BAD_URL": bad_url or "",
+        }
+        result = run_actions_script(script, env=run_env, cwd=root)
+        logged = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+        return result.returncode, logged, output.read_text(encoding="utf-8")
+
+
+TRY_SERVICES = ("iyi-try", "iyi-guides")
+TRY_PROOF_SERVICES = (*TRY_SERVICES, "iyi-try-proof")
+TRY_URLS = "front=https://iyi-try-test.run.app\nguides=https://iyi-guides-test.run.app\n"
 
 
 def audience_contract(script):
-    code, calls, written = run_audience_step(script, "zero-downtime")
-    if code != 0 or calls != ["iyi-try", "iyi-guides", "iyi-try-proof"] or \
-            "proof=https://iyi-try-proof-test.run.app\n" not in written:
+    """Try audiences: exact argv per describe, exact outputs, and every describe able to stop the step."""
+    def run(mode, services, **failure):
+        expected = {service: describe_argv(service) for service in services}
+        return run_gcloud_step(script, env={"IYI_TRY_MODE": mode}, expected=expected, **failure)
+
+    code, calls, written = run("zero-downtime", TRY_PROOF_SERVICES)
+    if code != 0 or calls != [describe_argv(service) for service in TRY_PROOF_SERVICES] or \
+            written != TRY_URLS + "proof=https://iyi-try-proof-test.run.app\n":
         return False
-    code, calls, written = run_audience_step(script, "closed")
-    return (code == 0 and calls == ["iyi-try", "iyi-guides"] and written.endswith("proof=\n") and
-            run_audience_step(script, "zero-downtime", invalid=True)[0] != 0)
+    code, calls, written = run("closed", TRY_SERVICES)
+    if code != 0 or calls != [describe_argv(service) for service in TRY_SERVICES] or written != TRY_URLS + "proof=\n":
+        return False
+    for mode, services in (("zero-downtime", TRY_PROOF_SERVICES), ("closed", TRY_SERVICES)):
+        for service in services:
+            code, calls, written = run(mode, services, fail=service)
+            if code == 0 or written or not calls or calls[-1] != describe_argv(service):
+                return False
+            code, _, written = run(mode, services, bad_url=service)
+            if code == 0 or written:
+                return False
+    return True
 
 
-audience_script = block_script(step(apply, "Read Try proof audiences"))
+audience_script = step_model(apply_model, "Read Try proof audiences")["run"]
 require(audience_contract(audience_script), "proof audience discovery or output is unsafe")
 bad_audience = audience_script.replace('"$front" "$guides" "$proof"', '"$front" "$guides" ""', 1)
 require(bad_audience != audience_script and not audience_contract(bad_audience),
         "empty compatibility audience mutant must be rejected")
 print("mutation detected: compatibility audience output discarded")
+
+# Misspelled gcloud flags and a fabricated audience after a failed describe must never pass.
+misspelled_region = audience_script.replace("iyi-try --project=iyi-lang --region=us-central1",
+                                            "iyi-try --project=iyi-lang --regoin=us-central1", 1)
+require(misspelled_region != audience_script and not audience_contract(misspelled_region),
+        "misspelled region flag in Try audience discovery survived")
+misspelled_field = audience_script.replace(
+    "iyi-try-proof --project=iyi-lang --region=us-central1 --format='value(status.url)'",
+    "iyi-try-proof --project=iyi-lang --region=us-central1 --format='value(status.uri)'", 1)
+require(misspelled_field != audience_script and not audience_contract(misspelled_field),
+        "misspelled format field in proof audience discovery survived")
+fabricated = audience_script.replace(
+    "iyi-try-proof --project=iyi-lang --region=us-central1 --format='value(status.url)')",
+    "iyi-try-proof --project=iyi-lang --region=us-central1 --format='value(status.url)' "
+    "|| echo https://iyi-try-proof-test.run.app)", 1)
+require(fabricated != audience_script and not audience_contract(fabricated),
+        "fabricated proof audience after a failed gcloud describe survived")
+print("mutation detected: misspelled gcloud flags and fabricated proof audiences")
+
+# The Docs audience follows the same rules: one exact describe, one exact output, and a failed describe stops the step.
+docs_audience_script = step_model(apply_model, "Read Docs proof audience")["run"]
+DOCS_ENV = {"IYI_PROJECT_ID": "iyi-lang"}
+DOCS_IMAGE = json.dumps({"iyi-docs": "example.invalid/docs@sha256:0"})
+
+
+def docs_audience_contract(script):
+    expected = {"iyi-docs": describe_argv("iyi-docs")}
+
+    def run(images, **failure):
+        return run_gcloud_step(script, env=DOCS_ENV | {"TF_VAR_service_images": images}, expected=expected,
+                               **failure)
+
+    code, calls, written = run(DOCS_IMAGE)
+    if code != 0 or calls != [describe_argv("iyi-docs")] or written != "url=https://iyi-docs-test.run.app\nenabled=true\n":
+        return False
+    code, calls, written = run("{}")
+    if code != 0 or calls or written != "enabled=false\n":
+        return False
+    code, calls, written = run(DOCS_IMAGE, fail="iyi-docs")
+    if code == 0 or written or calls != [describe_argv("iyi-docs")]:
+        return False
+    code, _, written = run(DOCS_IMAGE, bad_url="iyi-docs")
+    return code != 0 and not written
+
+
+require(docs_audience_contract(docs_audience_script), "Docs audience discovery or output is unsafe")
+docs_misspelled = docs_audience_script.replace("--region=us-central1", "--regoin=us-central1", 1)
+require(docs_misspelled != docs_audience_script and not docs_audience_contract(docs_misspelled),
+        "misspelled region flag in Docs audience discovery survived")
+docs_fabricated = docs_audience_script.replace("--format='value(status.url)')",
+                                               "--format='value(status.url)' || echo https://iyi-docs-test.run.app)", 1)
+require(docs_fabricated != docs_audience_script and not docs_audience_contract(docs_fabricated),
+        "fabricated Docs audience after a failed gcloud describe survived")
+print("mutation detected: Docs audience flags and fabricated audiences")

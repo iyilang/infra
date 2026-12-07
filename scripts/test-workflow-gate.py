@@ -1812,7 +1812,9 @@ for description, name, old, new in (
 def standalone_recovery_steps_hold(body):
     """Check the parsed job and every step on the failed-main-push recovery path."""
     parsed = job_model(body, "recover-failed-apply")
-    if (parsed.get("needs") != ["validate", "build", "apply"] or
+    env = parsed.get("env")
+    if (not isinstance(env, dict) or env.get("IYI_TRY_MODE") != "${{ needs.apply.outputs.try_mode }}" or
+            parsed.get("needs") != ["validate", "build", "apply"] or
             parsed.get("if") != "${{ " + recovery_guard + " }}" or masks_failure(parsed)):
         return False
     expected = (
@@ -1826,7 +1828,8 @@ def standalone_recovery_steps_hold(body):
     steps = parsed.get("steps", [])
     if len(steps) != len(expected):
         return False
-    if any(item.get(key) != value or "if" in item or masks_failure(item)
+    if any(item.get(key) != value or "if" in item or masks_failure(item) or
+           not isinstance(item.get("env", {}), dict) or "IYI_TRY_MODE" in item.get("env", {})
            for item, (key, value) in zip(steps, expected)):
         return False
     admission, recovery = steps[1], steps[-1]
@@ -1842,14 +1845,43 @@ def in_job_recovery_steps_hold(body):
             if item.get("uses", "").startswith("google-github-actions/auth@")]
     recovery = step_model(parsed, "Recover Try release after failed or cancelled run")
     condition = containment_if.removeprefix("if: ")
-    return bool(auth and all(item.get("if") == condition and not masks_failure(item)
-                             for item in (auth[-1], recovery)))
+    if any(not isinstance(item.get("env", {}), dict) for item in parsed["steps"]):
+        return False
+    mode_steps = [(item.get("name"), item["env"]["IYI_TRY_MODE"]) for item in parsed["steps"]
+                  if "IYI_TRY_MODE" in item.get("env", {})]
+    expected = ("Create and check plan", "Read Try proof audiences", "Recover Try release after failed or cancelled run")
+    return (mode_steps == [(name, "${{ steps.try_release.outputs.mode }}") for name in expected] and
+            bool(auth and all(item.get("if") == condition and not masks_failure(item)
+                              for item in (auth[-1], recovery))))
+
+mode_binding = "IYI_TRY_MODE: ${{ needs.apply.outputs.try_mode }}"
+bad_job_mode = recover.replace(mode_binding, "IYI_TRY_MODE: zero-downtime", 1)
+require(bad_job_mode != recover and not standalone_recovery_steps_hold(bad_job_mode),
+        "standalone recovery must bind its job mode to the apply output")
+for step_name, marker in (
+    ("admission", "        run: bash scripts/try-recover.sh --admit-closed"),
+    ("recovery", "        run: bash scripts/try-recover.sh --job"),
+):
+    mutant = recover.replace(marker, "          IYI_TRY_MODE: zero-downtime\n" + marker, 1)
+    require(mutant != recover and not standalone_recovery_steps_hold(mutant),
+            f"standalone {step_name} must not override the job mode")
+checkout_marker = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+bad_checkout_mode = recover.replace(checkout_marker, checkout_marker + "\n        env:\n"
+                                    "          IYI_TRY_MODE: zero-downtime", 1)
+require(bad_checkout_mode != recover and not standalone_recovery_steps_hold(bad_checkout_mode),
+        "unrelated standalone steps must not override the job mode")
+print("mutation detected: standalone job mode binding and step overrides")
 
 
 require(standalone_recovery_steps_hold(recover),
         "standalone recovery must run every fatal step on a failed main push")
 require(in_job_recovery_steps_hold(apply),
         "in-job recovery authentication and recovery must run without masking failures")
+unexpected_mode = changed_step(workflow, "Pin Try traffic", "GH_TOKEN: ${{ github.token }}",
+                               "GH_TOKEN: ${{ github.token }}\n          IYI_TRY_MODE: closed")
+require(unexpected_mode != workflow and not in_job_recovery_steps_hold(job_in(unexpected_mode, "apply")),
+        "an unrelated apply step must not set the release mode")
+print("mutation detected: unexpected apply step mode")
 for results in (("failure", "success", "skipped"), ("success", "failure", "skipped"),
                 ("success", "success", "failure"), ("success", "success", "cancelled")):
     require(recovery_runs(recover, *results), f"standalone recovery skipped after {results}")

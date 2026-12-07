@@ -780,7 +780,7 @@ require("IYI_TRY_PROOF_TOKEN:" in apply and "IYI_GUIDES_PROOF_TOKEN:" in apply,
         "private preview proof must use scoped service identities")
 require("hosting/try-public.firebase.json" in deploy and "hosting/guides.firebase.json" in deploy and
         "hosting/try.firebase.json" not in deploy and "IYI_TRY_PUBLIC" in deploy,
-        "live Try and Guides Hosting must ship only behind the public gate, with Try's root redirect")
+        "live Try and Guides Hosting must ship only behind the public gate, with the Try playground")
 recovery_preflight = apply.find('python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"')
 require(apply.find('python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json"') < recovery_preflight <
         apply.find("terraform -chdir=terraform apply"),

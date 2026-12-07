@@ -32,6 +32,95 @@ try_valid_run_url() {
     *) return 1 ;;
   esac
 }
+# The src/content.iyi layout loads web/app.js, which requires these four
+# controls. Check those app markers, not the editable homepage copy.
+try_home_ok() {
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ {
+      code = $2
+      sub(/\r$/, "", code)
+      content_type = ""
+      count = 0
+      next
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (tolower(line) ~ /^content-type:[[:space:]]*/) {
+        sub(/^[^:]*:[[:space:]]*/, "", line)
+        content_type = tolower(line)
+        count++
+      }
+    }
+    END {
+      if (code != "200" || count != 1 || content_type !~ /^text\/html([;[:space:]]|$)/) exit 1
+    }
+  ' "$1" && python3 - "$2" <<'PY'
+from html.parser import HTMLParser
+import sys
+from urllib.parse import urlsplit
+
+class TryPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.opened = set()
+        self.closed = set()
+        self.controls = set()
+        self.main_depth = 0
+        self.app_script = False
+        self.inert = []
+        self.leading_text = False
+
+    def handle_starttag(self, tag, attrs):
+        names = {key for key, _ in attrs}
+        hidden = bool(self.inert) or tag in {"template", "script", "style", "noscript"} or bool(
+            names & {"inert", "hidden"})
+        if tag == "script" and not self.inert and not (names & {"inert", "hidden"}) and not self.app_script:
+            src = next((value for key, value in attrs if key == "src"), None)
+            if src:
+                try:
+                    url = urlsplit(src)
+                except ValueError:
+                    return
+                self.app_script = not url.scheme and not url.netloc and url.path == "/assets/app.js"
+        if hidden:
+            if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                           "link", "meta", "param", "source", "track", "wbr"}:
+                self.inert.append(tag)
+            return
+        self.opened.add(tag)
+        if self.main_depth:
+            control = next((value for key, value in attrs if key == "id"), None)
+            if control:
+                self.controls.add(control)
+        if tag == "main":
+            self.main_depth += 1
+
+    def handle_endtag(self, tag):
+        if self.inert:
+            if tag in self.inert:
+                while self.inert.pop() != tag:
+                    pass
+            return
+        self.closed.add(tag)
+        if tag == "main" and self.main_depth:
+            self.main_depth -= 1
+
+    def handle_data(self, data):
+        if not self.opened and data.strip():
+            self.leading_text = True
+
+page = TryPage()
+with open(sys.argv[1], encoding="utf-8") as source:
+    page.feed(source.read())
+page.close()
+required = {"html", "head", "body", "main", "title"}
+controls = {"source", "run", "out", "status"}
+if (page.leading_text or not required <= page.opened or not required <= page.closed or
+        not page.app_script or not controls <= page.controls):
+    sys.exit(1)
+PY
+}
 
 try_proof_init() {
   local deadline=${IYI_TRY_PROOF_DEADLINE:-} interval=${IYI_TRY_PROOF_INTERVAL:-2}

@@ -15,6 +15,8 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" != true || "${IYI_TRY_PUBLIC:-false}
 fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/try-proof-lib.sh
+source "$script_dir/try-proof-lib.sh"
 bases=$(bash "$script_dir/public-bases.sh") || exit 1
 read -r public_mode guides_base try_base <<<"$bases"
 mode=${1:-}
@@ -115,14 +117,10 @@ fetch() {
   shift 2
   : >"$tmp/$name.body"
   : >"$tmp/$name.headers"
-  status=$(curl --silent --show-error --connect-timeout 5 --max-time 20 \
+  status=$(curl --disable --silent --show-error --connect-timeout 5 --max-time 20 \
     --dump-header "$tmp/$name.headers" --output "$tmp/$name.body" --write-out '%{http_code}' "$@" "$url") || status=000
 }
 
-redirect_target() {
-  awk 'tolower($1) == "location:" { count++; if (NF == 2) { gsub("\r", "", $2); value = $2 } }
-    END { if (count == 1) print value }' "$tmp/$1.headers"
-}
 
 check_runner_refused() {
   local code runner_url=${1:-$runner}
@@ -156,10 +154,45 @@ check_guides_versions() {
     jq -e '.versions[0].version == "0.22.0"' "$tmp/guides-versions.body" >/dev/null
 }
 
-check_try_root_redirect() {
-  fetch try-root "${1:-https://iyi-try.web.app/}" && [[ "$status" == 302 ]] &&
-    [[ "$(redirect_target try-root)" == "$guides_base/" ]] &&
-    grep -Eiq '^x-robots-tag:.*noindex' "$tmp/try-root.headers"
+home_probe_serial=0
+fresh_headers() {
+  awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      separator = index(line, ":")
+      if (!separator) next
+      name = tolower(substr(line, 1, separator - 1))
+      value = tolower(substr(line, separator + 1))
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      if (name == "age") {
+        if (value !~ /^[0-9]+$/) bad = 1
+        else { sub(/^0+/, "", value); if (value != "") bad = 1 }
+      } else if (name == "via" || name == "cache-status" || name == "cf-cache-status" ||
+                 name == "x-proxy-cache" || name ~ /^x-cache/) {
+        if (value ~ /(^|[^[:alnum:]])hit([^[:alnum:]]|$)/) bad = 1
+        if (name == "x-cache-hits") {
+          count = split(value, hits, ",")
+          for (i = 1; i <= count; i++) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", hits[i])
+            if (hits[i] !~ /^[0-9]+$/) bad = 1
+            else { sub(/^0+/, "", hits[i]); if (hits[i] != "") bad = 1 }
+          }
+        }
+      }
+    }
+    END { exit bad }
+  ' "$1"
+}
+
+check_try_home() {
+  local nonce
+  home_probe_serial=$((home_probe_serial + 1))
+  nonce="$(date +%s)-$$-$RANDOM-$home_probe_serial"
+  fetch try-home "${1:-https://iyi-try.web.app/}" --header 'Cache-Control: no-cache' \
+    --get --data-urlencode "_iyi_try_home_$nonce=1" && [[ "$status" == 200 ]] &&
+    fresh_headers "$tmp/try-home.headers" && try_home_ok "$tmp/try-home.headers" "$tmp/try-home.body" &&
+    grep -Eiq '^x-robots-tag:.*noindex' "$tmp/try-home.headers"
 }
 
 check_try_hosting_health() {
@@ -219,11 +252,11 @@ smoke_hosting() {
   run_check guides-health check_guides_hosting_health
   run_check guides-home check_guides_home
   run_check guides-versions check_guides_versions
-  run_check try-root-redirect check_try_root_redirect
+  run_check try-home check_try_home
   run_check try-health check_try_hosting_health
   run_check try-openapi check_try_openapi
   if [[ "$public_mode" == custom ]]; then
-    run_check permanent-try-root-redirect check_try_root_redirect "$try_base/"
+    run_check permanent-try-home check_try_home "$try_base/"
     run_check permanent-try-health check_try_hosting_health "$try_base/health"
     run_check permanent-try-openapi check_try_openapi "$try_base/openapi.json"
     run_check permanent-guides-health check_guides_hosting_health "$guides_base/health"

@@ -68,17 +68,14 @@ class TryPage(HTMLParser):
         self.controls = set()
         self.main_depth = 0
         self.app_script = False
+        self.inert = []
         self.leading_text = False
 
     def handle_starttag(self, tag, attrs):
-        self.opened.add(tag)
-        if self.main_depth:
-            control = next((value for key, value in attrs if key == "id"), None)
-            if control:
-                self.controls.add(control)
-        if tag == "main":
-            self.main_depth += 1
-        if tag == "script" and not self.app_script:
+        names = {key for key, _ in attrs}
+        hidden = bool(self.inert) or tag in {"template", "script", "style", "noscript"} or bool(
+            names & {"inert", "hidden"})
+        if tag == "script" and not self.inert and not (names & {"inert", "hidden"}) and not self.app_script:
             src = next((value for key, value in attrs if key == "src"), None)
             if src:
                 try:
@@ -86,8 +83,25 @@ class TryPage(HTMLParser):
                 except ValueError:
                     return
                 self.app_script = not url.scheme and not url.netloc and url.path == "/assets/app.js"
+        if hidden:
+            if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                           "link", "meta", "param", "source", "track", "wbr"}:
+                self.inert.append(tag)
+            return
+        self.opened.add(tag)
+        if self.main_depth:
+            control = next((value for key, value in attrs if key == "id"), None)
+            if control:
+                self.controls.add(control)
+        if tag == "main":
+            self.main_depth += 1
 
     def handle_endtag(self, tag):
+        if self.inert:
+            if tag in self.inert:
+                while self.inert.pop() != tag:
+                    pass
+            return
         self.closed.add(tag)
         if tag == "main" and self.main_depth:
             self.main_depth -= 1

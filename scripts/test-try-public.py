@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -174,6 +175,23 @@ def option(*names):
         if arg in names and index + 1 < len(args):
             return args[index + 1]
     return None
+def redirect_options():
+    follow = os.environ.get("FAKE_CURLRC_FOLLOW") == "true" and (not args or args[0] != "--disable")
+    maximum = 50
+    for index, arg in enumerate(args):
+        if arg in ("--location", "--location-trusted"):
+            follow = True
+        elif arg in ("--no-location", "--no-location-trusted"):
+            follow = False
+        elif arg == "--max-redirs" and index + 1 < len(args):
+            maximum = int(args[index + 1])
+        elif arg.startswith("--max-redirs="):
+            maximum = int(arg.split("=", 1)[1])
+        elif arg.startswith("-") and not arg.startswith("--") and "L" in arg[1:]:
+            follow = True
+    return follow, maximum
+
+
 
 
 url = next((arg for arg in args if arg.startswith("https://")), "")
@@ -261,13 +279,54 @@ elif host in ("iyi-try.web.app", "iyi-try.firebaseapp.com", "try.iyi.dev"):
                 '<button id="run">Run</button><p id="status"></p><pre id="out"></pre>'
                 '</main></body></html>')
         bad = os.environ.get("BAD_HOME", "") if host == os.environ.get("BAD_HOME_HOST") else ""
-        if bad == "redirect" and not (
-                os.environ.get("FAKE_CURLRC_FOLLOW") == "true" and "--disable" not in args):
+        follow, maximum = redirect_options()
+        if bad == "redirect" and follow and maximum == 0:
+            print("Maximum redirects followed", file=sys.stderr)
+            sys.exit(47)
+        if bad == "redirect" and not follow:
             status = 302
             headers = ["HTTP/2 302", "location: https://guides.iyi.dev/", "x-robots-tag: noindex, nofollow"]
         elif bad == "status-code":
             status = 503
             headers[0] = "HTTP/2 503"
+        elif bad == "cached-down":
+            nonce = option("--data-urlencode") or ""
+            fresh = ("--get" in args and option("--header") == "Cache-Control: no-cache" and
+                     nonce.startswith("_iyi_try_home_") and nonce.endswith("=1"))
+            if fresh:
+                status = 503
+                headers[0] = "HTTP/2 503"
+        elif bad in ("template", "noscript", "inert", "hidden", "comment", "script-container"):
+            start, end = body.index("<textarea"), body.index("</main>")
+            opening, closing = {
+                "template": ("<template>", "</template>"),
+                "noscript": ("<noscript>", "</noscript>"),
+                "inert": ("<div inert>", "</div>"),
+                "hidden": ("<div hidden>", "</div>"),
+                "comment": ("<!--", "-->"),
+                "script-container": ("<script>", "</script>"),
+            }[bad]
+            body = body[:start] + opening + body[start:end] + closing + body[end:]
+        elif bad == "script-elements":
+            start, end = body.index("<textarea"), body.index("</main>")
+            controls = "".join('<script id="' + control + '"></script>'
+                               for control in ("source", "run", "out", "status"))
+            body = body[:start] + controls + body[end:]
+        elif bad == "cache-miss":
+            headers.extend(["Age: 0", "Via: 1.1 cache (MISS)", "X-Cache-Hits: 0"])
+        elif bad == "inert-siblings":
+            body = body.replace("<textarea", '<template><div id="source">shadow</div></template><textarea', 1)
+        elif bad.startswith("cache-"):
+            headers.append({
+                "cache-age": "Age: 1",
+                "cache-invalid-age": "Age: unknown",
+                "cache-via": "Via: 1.1 proxy (HIT)",
+                "cache-xcache": "X-Cache: HIT",
+                "cache-xhits": "X-Cache-Hits: 1",
+                "cache-cf": "CF-Cache-Status: HIT",
+                "cache-status": "Cache-Status: edge; hit",
+                "cache-xproxy": "X-Proxy-Cache: HIT",
+            }[bad])
         elif bad == "wrong-page":
             body = "<html><head><title>Guides</title></head><body><main>Guides</main></body></html>"
         elif bad in ("source", "run", "out", "status"):
@@ -278,6 +337,11 @@ elif host in ("iyi-try.web.app", "iyi-try.firebaseapp.com", "try.iyi.dev"):
             headers.append("Content-Type: application/json")
         if bad != "type":
             headers.append("Content-Type: text/html; charset=utf-8")
+        if host == os.environ.get("RETRY_HOME_HOST") and not state.get("home_retry_seen"):
+            state["home_retry_seen"] = True
+            pathlib.Path(os.environ["STATE"]).write_text(json.dumps(state), encoding="utf-8")
+            status = 503
+            headers[0] = "HTTP/2 503"
     elif path == "/health":
         status = int(os.environ.get("TRY_HEALTH_STATUS", "200")) if host == "try.iyi.dev" else 200
         body = json.dumps({"status": "ok"})
@@ -332,21 +396,56 @@ with tempfile.TemporaryDirectory() as directory:
     base.pop("TF_VAR_public_base_urls", None)
     permanent = {"iyi-guides": "https://guides.iyi.dev", "iyi-try": "https://try.iyi.dev"}
 
-    def run(mode, public=(), runner_public="", *, custom=False, **extra):
+    def run(mode, public=(), runner_public="", *, custom=False, target=script, **extra):
         state_path.write_text(json.dumps({"public": list(public), "runner_public": runner_public,
                                           "main_checks": 0, "hosting_closed": []}), encoding="utf-8")
         calls.write_text("", encoding="utf-8")
         options = {"TF_VAR_public_base_urls": json.dumps(permanent)} if custom else {}
-        result = subprocess.run(["bash", str(script), mode], cwd=ROOT, env=base | options | extra,
+        result = subprocess.run(["bash", str(target), mode], cwd=ROOT, env=base | options | extra,
                                 capture_output=True, text=True)
         return result, calls.read_text(encoding="utf-8"), json.loads(state_path.read_text(encoding="utf-8"))
+
+    def redirect_mutation_tests():
+        original = script.read_text(encoding="utf-8")
+        needle = "status=$(curl --disable --silent"
+        assert original.count(needle) == 1
+        mutant_dir = tmp / "redirect-mutants"
+        mutant_dir.mkdir()
+        for filename in ("public-bases.sh", "try-proof-lib.sh"):
+            shutil.copy2(ROOT / "scripts" / filename, mutant_dir / filename)
+        for flags in ("--location", "-L", "--location --max-redirs 5", "-sL"):
+            mutant = mutant_dir / "try-public.sh"
+            changed = original.replace(needle, "status=$(curl --disable " + flags + " --silent", 1)
+            assert changed != original
+            mutant.write_text(changed, encoding="utf-8")
+            result, log, _ = run("smoke-hosting", public=["iyi-try", "iyi-guides"], target=mutant,
+                                 BAD_HOME_HOST="iyi-try.web.app", BAD_HOME="redirect")
+            assert result.returncode == 0 and "Public Try Hosting smoke passed." in result.stdout, (
+                "fake curl must follow an explicit redirect option", flags, log, result.stdout, result.stderr)
+        for flags in ("--location --max-redirs 0", "-L --max-redirs=0"):
+            mutant = mutant_dir / "try-public.sh"
+            changed = original.replace(needle, "status=$(curl --disable " + flags + " --silent", 1)
+            assert changed != original
+            mutant.write_text(changed, encoding="utf-8")
+            result, log, _ = run("smoke-hosting", public=["iyi-try", "iyi-guides"], target=mutant,
+                                 BAD_HOME_HOST="iyi-try.web.app", BAD_HOME="redirect")
+            assert result.returncode != 0 and "Public check try-home failed." in result.stderr, (
+                "fake curl must refuse a redirect when the maximum is zero", flags, log, result.stderr)
+
+    if os.environ.get("IYI_TEST_FOCUS") == "redirect-mutations":
+        redirect_mutation_tests()
+        raise SystemExit(0)
+
     def home_contract_tests():
         case = os.environ.get("IYI_TEST_HOME_CASE", "")
         tested = 0
         for host, custom, check in (("iyi-try.web.app", False, "try-home"),
                                     ("try.iyi.dev", True, "permanent-try-home")):
             for bad in ("redirect", "status-code", "wrong-page", "source", "run", "out",
-                        "status", "script", "type", "noindex"):
+                        "status", "script", "type", "noindex", "cached-down", "template", "noscript",
+                        "inert", "hidden", "comment", "script-container", "script-elements", "cache-age",
+                        "cache-invalid-age", "cache-via", "cache-xcache", "cache-xhits", "cache-cf",
+                        "cache-status", "cache-xproxy"):
                 if case and case != f"{host}:{bad}":
                     continue
                 tested += 1
@@ -357,6 +456,23 @@ with tempfile.TemporaryDirectory() as directory:
                 assert result.returncode != 0 and f"Public check {check} failed." in result.stderr, (
                     "Hosting must reject a redirect or a broken playground response", host, bad, log,
                     result.stdout, result.stderr)
+            for good in ("cache-miss", "inert-siblings"):
+                if case and case != f"{host}:{good}":
+                    continue
+                tested += 1
+                result, log, _ = run("smoke-hosting", public=["iyi-try", "iyi-guides"], custom=custom,
+                                     BAD_HOME_HOST=host, BAD_HOME=good)
+                assert result.returncode == 0 and "Public Try Hosting smoke passed." in result.stdout, (
+                    "a fresh page with live controls must pass", host, good, log, result.stdout, result.stderr)
+        if not case or case == "retry":
+            tested += 1
+            result, log, _ = run("smoke-hosting", public=["iyi-try", "iyi-guides"],
+                                 RETRY_HOME_HOST="iyi-try.web.app", IYI_TRY_PUBLIC_WAIT="20")
+            requests = [line for line in log.splitlines() if "https://iyi-try.web.app/" in line and
+                        "--data-urlencode _iyi_try_home_" in line]
+            nonces = [line.split("--data-urlencode ", 1)[1].split()[0] for line in requests]
+            assert result.returncode == 0 and len(nonces) == 2 and len(set(nonces)) == 2, (
+                "each retry must use a fresh cache-busting query", nonces, log, result.stdout, result.stderr)
         assert tested, ("unknown Try home test case", case)
 
     if os.environ.get("IYI_TEST_FOCUS") == "home-contract":
@@ -472,10 +588,12 @@ with tempfile.TemporaryDirectory() as directory:
             assert result.returncode == 2 and "usage: try-public.sh open|smoke|smoke-direct|smoke-hosting" \
                 in result.stderr and not log, ("invalid mode must report usage", mode, log, result.stderr)
 
-    smoke_split_tests()
-    if os.environ.get("IYI_TEST_FOCUS") == "smoke-split":
-        raise SystemExit(0)
-    home_contract_tests()
+    if os.environ.get("IYI_TEST_FOCUS") != "quarantine-uniqueness":
+        smoke_split_tests()
+        if os.environ.get("IYI_TEST_FOCUS") == "smoke-split":
+            raise SystemExit(0)
+        redirect_mutation_tests()
+        home_contract_tests()
 
     def assert_contained(result, log, state):
         assert result.returncode != 0, ("the failed open must remain failed", result.stdout, result.stderr)
@@ -488,12 +606,18 @@ with tempfile.TemporaryDirectory() as directory:
             assert any(url in line and "--data-urlencode" in line and "--dump-header" in line and
                        "Cache-Control: no-cache" in line for line in log.splitlines()), (
                 "containment must check uncached dynamic routes", url, log, result.stderr)
-        probe_lines = [line for line in log.splitlines() if line.startswith("curl ") and "Cache-Control: no-cache" in line]
+        probe_lines = [line for line in log.splitlines() if line.startswith("curl ") and
+                       "Cache-Control: no-cache" in line and "--output /dev/null" in line]
         names = [next((part.split("=", 1)[0] for part in line.split()
                        if part.startswith("_iyi_quarantine_") and part.endswith("=1")), None) for line in probe_lines]
         assert names and None not in names and len(names) == len(set(names)), (
             "every quarantine probe must use a unique query parameter name", log)
         assert "quarantine failed" not in result.stderr, (log, result.stderr)
+    if os.environ.get("IYI_TEST_FOCUS") == "quarantine-uniqueness":
+        result, log, state = run("open", DRIFT_AFTER_FINAL_GRANT="true")
+        assert_contained(result, log, state)
+        raise SystemExit(0)
+
 
     result, log, _ = run("open", GITHUB_REF="refs/heads/feature")
     assert result.returncode != 0 and log == "", ("a non-main run must refuse before any cloud call", log, result.stderr)

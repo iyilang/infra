@@ -154,9 +154,44 @@ check_guides_versions() {
     jq -e '.versions[0].version == "0.22.0"' "$tmp/guides-versions.body" >/dev/null
 }
 
+home_probe_serial=0
+fresh_headers() {
+  awk '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      separator = index(line, ":")
+      if (!separator) next
+      name = tolower(substr(line, 1, separator - 1))
+      value = tolower(substr(line, separator + 1))
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      if (name == "age") {
+        if (value !~ /^[0-9]+$/) bad = 1
+        else { sub(/^0+/, "", value); if (value != "") bad = 1 }
+      } else if (name == "via" || name == "cache-status" || name == "cf-cache-status" ||
+                 name == "x-proxy-cache" || name ~ /^x-cache/) {
+        if (value ~ /(^|[^[:alnum:]])hit([^[:alnum:]]|$)/) bad = 1
+        if (name == "x-cache-hits") {
+          count = split(value, hits, ",")
+          for (i = 1; i <= count; i++) {
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", hits[i])
+            if (hits[i] !~ /^[0-9]+$/) bad = 1
+            else { sub(/^0+/, "", hits[i]); if (hits[i] != "") bad = 1 }
+          }
+        }
+      }
+    }
+    END { exit bad }
+  ' "$1"
+}
+
 check_try_home() {
-  fetch try-home "${1:-https://iyi-try.web.app/}" && [[ "$status" == 200 ]] &&
-    try_home_ok "$tmp/try-home.headers" "$tmp/try-home.body" &&
+  local nonce
+  home_probe_serial=$((home_probe_serial + 1))
+  nonce="$(date +%s)-$$-$RANDOM-$home_probe_serial"
+  fetch try-home "${1:-https://iyi-try.web.app/}" --header 'Cache-Control: no-cache' \
+    --get --data-urlencode "_iyi_try_home_$nonce=1" && [[ "$status" == 200 ]] &&
+    fresh_headers "$tmp/try-home.headers" && try_home_ok "$tmp/try-home.headers" "$tmp/try-home.body" &&
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/try-home.headers"
 }
 

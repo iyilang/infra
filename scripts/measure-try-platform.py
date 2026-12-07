@@ -15,6 +15,7 @@ import signal
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -116,10 +117,17 @@ def require_allowed(name):
         raise MeasurementError("service is outside the measurement allowlist")
 
 
+def require_operation(operation):
+    prefix = f"projects/{rollout.PROJECT}/locations/{rollout.REGION}/operations/"
+    if not isinstance(operation, str) or not operation.startswith(prefix):
+        raise MeasurementError("invalid Cloud Run operation")
+
+
 class Cloud:
     """Keep every service operation behind the same fixed allowlist."""
     def __init__(self, cloud=None):
-        self.cloud = cloud or rollout.Cloud()
+        self.cloud = cloud if cloud is not None else rollout.Cloud()
+
     @staticmethod
     def call(operation, permission, function, *args):
         try:
@@ -134,7 +142,6 @@ class Cloud:
             safe.operation, safe.permission = operation, permission
             raise safe from None
 
-
     def service(self, name):
         require_allowed(name)
         return self.call(f"GET service {name}", "run.services.get", self.cloud.service, name)
@@ -143,12 +150,22 @@ class Cloud:
         require_allowed(name)
         return self.call(f"GET service {name}", "run.services.get", self.cloud.settle, name)
 
-
     def patch(self, name, fields, etag):
         require_allowed(name)
         if not fields or set(fields) - {"traffic", "customAudiences", "annotations"}:
             raise MeasurementError("unsupported service mutation")
-        return self.call(f"PATCH service {name}", "run.services.update", self.cloud.patch, name, fields, etag)
+        if not isinstance(etag, str) or not etag:
+            raise MeasurementError("service etag unavailable")
+        operation, permission = f"PATCH service {name}", "run.services.update"
+        if not isinstance(self.cloud, rollout.Cloud):
+            return self.call(operation, permission, self.cloud.patch, name, fields, etag)
+        # The release writer has a different service and field allowlist.
+        query = urllib.parse.urlencode({"updateMask": ",".join(fields)})
+        response, _ = self.call(operation, permission, self.cloud.json, "PATCH",
+                                f"{rollout.RUN_BASE}/{name}?{query}", {"etag": etag, **fields})
+        result = response.get("name") if isinstance(response, dict) else None
+        require_operation(result)
+        return result
 
     def wait_operation(self, operation):
         return self.call("GET Cloud Run operation", "run.operations.get", self.cloud.wait_operation, operation)
@@ -159,9 +176,7 @@ class Cloud:
             if not hasattr(self.cloud, "json"):
                 self.wait_operation(operation)
                 return False, "stale etag write was accepted"
-            prefix = f"projects/{rollout.PROJECT}/locations/{rollout.REGION}/operations/"
-            if not isinstance(operation, str) or not operation.startswith(prefix):
-                raise MeasurementError("invalid Cloud Run operation")
+            require_operation(operation)
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 result, _ = self.call("GET Cloud Run operation", "run.operations.get", self.cloud.json,

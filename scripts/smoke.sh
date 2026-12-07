@@ -1,11 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Do not let the dirname or deadline subprocess inherit direct-mode credentials.
+if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then
+  export -n IYI_TRY_COMPAT_TOKEN
+  [[ -z "${IYI_TRY_PROOF_TOKEN:-}" && -z "${IYI_GUIDES_PROOF_TOKEN:-}" ]] ||
+    { echo 'Direct proof cannot use preview tokens.' >&2; exit 1; }
+fi
+# shellcheck source=scripts/try-proof-lib.sh
+source "$(dirname -- "${BASH_SOURCE[0]}")/try-proof-lib.sh"
+if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then
+  try_proof_init
+  IYI_TRY_PROOF_DEADLINE=$TRY_PROOF_DEADLINE
+fi
 curl() {
-  local arg url='' remaining max_time
+  local arg url='' remaining max_time connect_time meta status rc
   for arg in "$@"; do
     [[ "$arg" == https://* ]] && url=$arg
   done
-  if [[ -n "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
+  if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then
+    remaining=$((IYI_TRY_PROOF_DEADLINE - $(date +%s)))
+    (( remaining > 0 )) || { echo "Proof deadline expired before $url." >&2; return 1; }
+    max_time=30
+    connect_time=5
+    (( remaining < max_time )) && max_time=$remaining
+    (( remaining < connect_time )) && connect_time=$remaining
+    meta=$(mktemp)
+    rc=0
+    command curl --disable --connect-timeout "$connect_time" --max-time "$max_time" "$@" \
+      --write-out "%output{$meta}%{http_code}" || rc=$?
+    status=$(<"$meta")
+    rm -f "$meta"
+    if (( rc != 0 )) || ! [[ "$status" =~ ^[0-9]{3}$ ]] || [[ "$status" == 3* ]]; then
+      echo "curl failed: $url (HTTP ${status:-000})" >&2
+      return 1
+    fi
+  elif [[ -n "${IYI_TRY_PROOF_DEADLINE:-}" ]]; then
     remaining=$((IYI_TRY_PROOF_DEADLINE - $(date +%s)))
     if (( remaining <= 0 )); then
       echo "Proof deadline expired before $url." >&2
@@ -95,8 +124,124 @@ cache_policy_has() {
   done
   [[ ",$policy," != *",private,"* && ",$policy," != *",no-cache,"* && ",$policy," != *",no-store,"* ]]
 }
+# The src/content.iyi layout loads web/app.js, which requires these four
+# controls. Check those app markers, not the editable homepage copy.
+direct_home_ok() {
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ {
+      code = $2
+      sub(/\r$/, "", code)
+      content_type = ""
+      count = 0
+      next
+    }
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      if (tolower(line) ~ /^content-type:[[:space:]]*/) {
+        sub(/^[^:]*:[[:space:]]*/, "", line)
+        content_type = tolower(line)
+        count++
+      }
+    }
+    END {
+      if (code != "200" || count != 1 || content_type !~ /^text\/html([;[:space:]]|$)/) exit 1
+    }
+  ' "$1" && python3 - "$2" <<'PY'
+from html.parser import HTMLParser
+import sys
+from urllib.parse import urlsplit
+
+class TryPage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.opened = set()
+        self.closed = set()
+        self.controls = set()
+        self.main_depth = 0
+        self.app_script = False
+        self.leading_text = False
+
+    def handle_starttag(self, tag, attrs):
+        self.opened.add(tag)
+        if self.main_depth:
+            control = next((value for key, value in attrs if key == "id"), None)
+            if control:
+                self.controls.add(control)
+        if tag == "main":
+            self.main_depth += 1
+        if tag == "script" and not self.app_script:
+            src = next((value for key, value in attrs if key == "src"), None)
+            if src:
+                try:
+                    url = urlsplit(src)
+                except ValueError:
+                    return
+                self.app_script = not url.scheme and not url.netloc and url.path == "/assets/app.js"
+
+    def handle_endtag(self, tag):
+        self.closed.add(tag)
+        if tag == "main" and self.main_depth:
+            self.main_depth -= 1
+
+    def handle_data(self, data):
+        if not self.opened and data.strip():
+            self.leading_text = True
+
+page = TryPage()
+with open(sys.argv[1], encoding="utf-8") as source:
+    page.feed(source.read())
+page.close()
+required = {"html", "head", "body", "main", "title"}
+controls = {"source", "run", "out", "status"}
+if (page.leading_text or not required <= page.opened or not required <= page.closed or
+        not page.app_script or not controls <= page.controls):
+    sys.exit(1)
+PY
+}
+proof_mode=${IYI_TRY_PROOF_MODE:-false}
 images=${TF_VAR_service_images:?TF_VAR_service_images is required}
-if [[ "${IYI_TRY_PROOF_MODE:-false}" == true ]]; then
+if [[ "$proof_mode" == direct ]]; then
+  [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] ||
+    { echo 'Direct proof requires ready Try accounts.' >&2; exit 1; }
+  budget=${TF_VAR_try_daily_runner_seconds:-}
+  if ! [[ "$budget" =~ ^[1-9][0-9]{0,9}$ ]] || (( budget > 2147483647 )); then
+    echo 'Direct proof requires the configured runner budget.' >&2; exit 1
+  fi
+  case "${IYI_TRY_SMOKE_SECTIONS:-}" in
+    try)
+      section_service=iyi-try
+      # The Try candidate is a tagged revision. The runner is refused at its canonical URL or at its tag.
+      try_valid_run_url "${IYI_TRY_PROOF_URL:-}" iyi-try tag ||
+        { echo 'Direct Try proof requires a tagged iyi-try candidate run.app URL.' >&2; exit 1; }
+      [[ "${IYI_TRY_PROOF_URL:-}" == "${IYI_TRY_DIRECT_URL:-}" ]] ||
+        { echo 'Direct Try proof requires the same candidate run.app URL for both front URLs.' >&2; exit 1; }
+      runner_urls=${IYI_TRY_RUNNER_REFUSE_URLS:-}
+      [[ "$runner_urls" =~ [^[:space:]] ]] || { echo 'Direct Try proof requires runner refusal URLs.' >&2; exit 1; }
+      read -r -a runner_targets <<<"${runner_urls//$'\n'/ }"
+      for runner_url in "${runner_targets[@]}"; do
+        try_valid_run_url "$runner_url" iyi-try-runner service ||
+          try_valid_run_url "$runner_url" iyi-try-runner tag ||
+          { echo 'Invalid runner refusal URL.' >&2; exit 1; }
+      done
+      ;;
+    guides)
+      section_service=iyi-guides
+      # The Guides candidate is a tagged revision, and it calls the canonical, untagged live Try API.
+      try_valid_run_url "${IYI_GUIDES_PROOF_URL:-}" iyi-guides tag ||
+        { echo 'Direct Guides proof requires a tagged iyi-guides candidate run.app URL.' >&2; exit 1; }
+      try_valid_run_url "${IYI_GUIDES_API_URL:-}" iyi-try service ||
+        { echo 'Direct Guides proof requires the canonical live iyi-try run.app URL.' >&2; exit 1; }
+      ;;
+    *) echo 'Direct proof requires exactly one section: try or guides.' >&2; exit 1 ;;
+  esac
+  jq -e --arg service "$section_service" 'has($service)' <<<"$images" >/dev/null ||
+    { echo "Direct proof has no image for $section_service." >&2; exit 1; }
+  images=$(jq -c --arg service "$section_service" '{($service): .[$service]}' <<<"$images")
+elif [[ -n "${IYI_TRY_SMOKE_SECTIONS:-}" ]]; then
+  echo 'Smoke sections require direct proof mode.' >&2
+  exit 1
+elif [[ "$proof_mode" == true ]]; then
   images=$(jq -c 'with_entries(select(.key == "iyi-try" or .key == "iyi-guides"))' <<<"$images")
 fi
 if jq -e 'has("iyi-probe-public")' <<<"$images" >/dev/null; then
@@ -189,20 +334,35 @@ if jq -e 'has("iyi-newsletter")' <<<"$images" >/dev/null; then
   )
 fi
 
-if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-false}" == true ]] && jq -e 'has("iyi-try")' <<<"$images" >/dev/null; then
+if [[ "${TF_VAR_try_accounts_ready:-false}" == true && ( "$proof_mode" == true || "$proof_mode" == direct ) ]] && jq -e 'has("iyi-try")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     base=${IYI_TRY_PROOF_URL:?missing Try preview URL}
     try_curl --fail --silent --show-error "$base/health" | jq -e '.status == "ok"' >/dev/null
     try_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/" -o "$tmp/home"
-    grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
+    if [[ "$proof_mode" != direct ]]; then
+      grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
+    else
+      direct_home_ok "$tmp/headers" "$tmp/home" ||
+        { echo 'Direct Try homepage must be HTTP 200 text/html with the Try app script and controls.' >&2; exit 1; }
+    fi
     try_curl --fail --silent --show-error "$base/api/v1/versions" | jq -e '.versions[0].version == "0.22.0"' >/dev/null
 
-    runner_url=$(gcloud run services describe iyi-try-runner --project=iyi-lang --region=us-central1 --format='value(status.url)')
-    [[ "$runner_url" == https://*.run.app ]] || { echo 'Runner URL is unavailable.' >&2; exit 1; }
-    status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -X POST "$runner_url/execute")
-    [[ "$status" == 403 ]] || { echo "Anonymous runner request returned HTTP $status, not 403." >&2; exit 1; }
+    if [[ "$proof_mode" != direct ]]; then
+      runner_url=$(gcloud run services describe iyi-try-runner --project=iyi-lang --region=us-central1 --format='value(status.url)')
+      [[ "$runner_url" == https://*.run.app ]] || { echo 'Runner URL is unavailable.' >&2; exit 1; }
+      runner_targets=("$runner_url")
+    fi
+    for runner_url in "${runner_targets[@]}"; do
+      if [[ "$proof_mode" == direct ]]; then
+        try_request public POST "$runner_url/execute" 403 "$tmp/runner" ||
+          { echo 'Anonymous runner request returned a status that is not 403.' >&2; exit 1; }
+      else
+        status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -X POST "$runner_url/execute")
+        [[ "$status" == 403 ]] || { echo "Anonymous runner request returned HTTP $status, not 403." >&2; exit 1; }
+      fi
+    done
 
     try_curl --fail --silent --show-error -H 'Content-Type: application/json' \
       --data-binary '{"source":"puts \"hello, iyi\"\n","fresh":true}' \
@@ -222,8 +382,12 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     echo 'Try deployed hostile probe: passed against the pinned runner expectations.'
 
     # Every path shares the same identity, even with forged address headers.
-    front_url=$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')
-    [[ "$front_url" == https://*.run.app ]] || { echo 'Front URL is unavailable.' >&2; exit 1; }
+    if [[ "$proof_mode" == direct ]]; then
+      front_url=$IYI_TRY_DIRECT_URL
+    else
+      front_url=$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')
+      [[ "$front_url" == https://*.run.app ]] || { echo 'Front URL is unavailable.' >&2; exit 1; }
+    fi
     try_curl --ipv4 --fail --silent --show-error "$base/api/v1/limits" >"$tmp/ip-normal.json"
     try_curl --ipv4 --fail --silent --show-error -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7' \
       "$base/api/v1/limits" >"$tmp/ip-hosting-forged.json"
@@ -236,14 +400,16 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     done
     jq -e --argjson budget "${TF_VAR_try_daily_runner_seconds:-36000}" \
       '.global.daily_runner_seconds == $budget and .global.runner_slots == 1' "$tmp/ip-normal.json" >/dev/null
-    printf 'TRY-IP-001 Hosting normal: '; jq -c '.client | {ip, source}' "$tmp/ip-normal.json"
-    printf 'TRY-IP-001 Hosting forged headers: '; jq -c '.client | {ip, source}' "$tmp/ip-hosting-forged.json"
+    surface=Hosting
+    if [[ "$proof_mode" == direct ]]; then surface=Candidate; fi
+    printf 'TRY-IP-001 %s normal: ' "$surface"; jq -c '.client | {ip, source}' "$tmp/ip-normal.json"
+    printf 'TRY-IP-001 %s forged headers: ' "$surface"; jq -c '.client | {ip, source}' "$tmp/ip-hosting-forged.json"
     printf 'TRY-IP-001 direct run.app forged headers: '; jq -c '.client | {ip, source}' "$tmp/ip-direct-forged.json"
     echo 'TRY-IP-001 checks shared identity over IPv4; raw forwarded headers and IPv6 remain unverified.'
   )
 fi
 
-if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-false}" == true ]] && jq -e 'has("iyi-guides")' <<<"$images" >/dev/null; then
+if [[ "${TF_VAR_try_accounts_ready:-false}" == true && ( "$proof_mode" == true || "$proof_mode" == direct ) ]] && jq -e 'has("iyi-guides")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
@@ -251,7 +417,9 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
     health=$(guides_curl --fail --silent --show-error "$base/health")
     [[ "$health" == ok ]] || { echo 'Guides health did not return ok.' >&2; exit 1; }
     guides_curl --fail --silent --show-error --dump-header "$tmp/headers" "$base/installing" -o "$tmp/installing"
-    grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Guides noindex header missing.' >&2; exit 1; }
+    if [[ "$proof_mode" != direct ]]; then
+      grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Guides noindex header missing.' >&2; exit 1; }
+    fi
     cache_policy_has "$tmp/headers" public max-age=300 s-maxage=600 ||
       { echo 'Guides HTML cache policy differs from the public cache contract.' >&2; exit 1; }
     asset=$(python3 -c 'import re,sys; m=re.search(r"/assets/site\.[0-9a-f]+\.css", open(sys.argv[1], encoding="utf-8").read()); print(m.group(0) if m else "")' "$tmp/installing")
@@ -295,8 +463,14 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && "${IYI_TRY_PROOF_MODE:-fa
       echo 'Guides search q=0 failed: expected HTTP 200 with the HTML search page.' >&2; exit 1
     fi
     echo 'Guides search q=0: HTTP 200 text/html.'
-    try_curl --fail --silent --show-error "$base/api/v1/versions" |
-      jq -e '.versions[0].version == "0.22.0"' >/dev/null
-    echo 'Guides health, noindex, Markdown, content and same-origin API: passed.'
+    if [[ "$proof_mode" == direct ]]; then
+      curl --fail --silent --show-error "$IYI_GUIDES_API_URL/api/v1/versions" |
+        jq -e '.versions[0].version == "0.22.0"' >/dev/null
+      echo 'Guides candidate and live Try API: passed.'
+    else
+      try_curl --fail --silent --show-error "$base/api/v1/versions" |
+        jq -e '.versions[0].version == "0.22.0"' >/dev/null
+      echo 'Guides health, noindex, Markdown, content and same-origin API: passed.'
+    fi
   )
 fi

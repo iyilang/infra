@@ -62,9 +62,13 @@ jobs:
           stoop run -- python3 scripts/test-terraform-state.py
           stoop run -- python3 scripts/test-newsletter-credential.py
           stoop run -- python3 scripts/test-try-rollout.py
+          stoop run -- python3 scripts/test-try-rollout-progress.py
+          stoop run -- python3 scripts/test-try-proof-lib.py
+          stoop run -- python3 scripts/test-try-compat-proof.py
+          stoop run -- python3 scripts/test-try-live-smoke.py
           stoop run -- python3 scripts/test-measure-try-platform.py
           stoop run -- python3 scripts/test-try-recover.py
-          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh
+          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh
 
   build:
     runs-on: ubuntu-latest

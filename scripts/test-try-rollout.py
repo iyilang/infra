@@ -113,10 +113,15 @@ class FakeCloud:
             raise r.CloudError("not settled")
         return result
 
+    def terminal(self, name):
+        result = self.service(name)
+        if not result or not r.terminal_state(result):
+            raise r.CloudError("not terminal")
+        return result
+
     def patch(self, name, fields, etag):
         service = self.services[name]
-        if service["etag"] != etag:
-            raise r.CloudError("precondition", 412)
+        # The measured API accepts stale etags; it is not a CAS primitive.
         if self.verify_intents:
             active, _ = self.get_object(r.ACTIVE)
             events = active.get("events", []) if active else []
@@ -127,17 +132,31 @@ class FakeCloud:
                 intents += [step for step in obj.get("steps", []) if step.get("status") == "intent" and
                             step.get("service") == name and step.get("fields") == fields and step.get("etag_before") == etag]
             if not intents:
-                raise AssertionError("Cloud Run mutation lacked a saved intent with the current etag")
+                raise AssertionError("Cloud Run mutation lacked a saved intent with the observed etag")
         self.calls.append(("patch", name, copy.deepcopy(fields)))
         if self.fail_patch:
             raise r.CloudError("patch failed")
         generation = str(int(service["generation"]) + 1)
         service.update(generation=generation, observedGeneration=generation, etag="e" + generation)
+        if "template" in fields:
+            service["template"] = copy.deepcopy(fields["template"])
+            service["latestCreatedRevision"] = name + "-revision-" + generation
+            service["latestReadyRevision"] = service["latestCreatedRevision"]
+            if service["traffic"] == [r.latest_target()]:
+                service["trafficStatuses"] = [{"revision": service["latestCreatedRevision"], "percent": 100}]
         if "traffic" in fields:
             service["traffic"] = copy.deepcopy(fields["traffic"])
-            target = fields["traffic"][0]
-            revision = service["latestReadyRevision"] if target["type"] == r.LATEST_TYPE else target["revision"]
-            service["trafficStatuses"] = [{"revision": revision, "percent": 100}]
+            statuses = []
+            for target in fields["traffic"]:
+                revision = service["latestReadyRevision"] if target["type"] == r.LATEST_TYPE else target["revision"]
+                entry = {"revision": revision, "percent": target.get("percent", 0)}
+                if target.get("tag"):
+                    entry["tag"] = target["tag"]
+                    entry["uri"] = "https://" + target["tag"] + "---" + name + "-hash-uc.a.run.app"
+                statuses.append(entry)
+                if target.get("percent", 0) == 100:
+                    service["latestReadyRevision"] = revision
+            service["trafficStatuses"] = statuses
         if "customAudiences" in fields:
             service["customAudiences"] = copy.deepcopy(fields["customAudiences"])
         if self.lost_patch:
@@ -465,11 +484,10 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["services"][r.FRONTS[0]]["tags"], 1)
         self.assertIn("::add-mask::" + tag, errors.getvalue())
 
-    def test_unimplemented_progress_commands_are_usage_errors(self):
+    def test_progress_commands_refuse_without_owned_transaction(self):
         for args in (["stage"], ["release", r.SERVICES[0]], ["commit"]):
-            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
-                r.main(args, cloud=self.cloud, env=self.env, root=self.root)
-            self.assertEqual(caught.exception.code, 2)
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(r.main(args, cloud=self.cloud, env=self.env, root=self.root), 1)
 
     def test_unpin_refuses_foreign_tag_even_when_closed(self):
         self.close_fronts()
@@ -490,7 +508,7 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(self.cloud.get_object("try-release/history/123-1.json")[0]["outcome"], "committed")
         self.assertEqual(self.cloud.get_object(r.CURRENT)[0], record["current_after"])
 
-    def test_cloud_client_transmits_etag_and_generation_preconditions(self):
+    def test_cloud_client_uses_generation_cas_but_not_cloud_run_etag_cas(self):
         cloud = r.Cloud()
         requests = []
         def fake_json(method, url, body=None):
@@ -521,15 +539,13 @@ class RolloutTests(unittest.TestCase):
         self.close_fronts()
         self.cloud.services[r.FRONTS[0]]["traffic"] = [r.revision_target(r.FRONTS[0] + "-old")]
         self.cloud.lost_patch = True
-        with self.assertRaises(r.CloudError):
-            self.driver.unpin()
-        self.assertTrue(self.cloud.list_objects(r.UNPIN_PREFIX))
-        self.assertFalse(self.reload().reconcile()["quarantine"])
+        self.driver.unpin()
         self.assertFalse(self.cloud.list_objects(r.UNPIN_PREFIX))
         self.assertEqual(len([call for call in self.cloud.calls if call[0] == "patch"]), 1)
 
     def test_latest_created_runner_that_never_became_ready_forces_closed(self):
         self.cloud.services[r.SERVICES[0]]["latestCreatedRevision"] = r.SERVICES[0] + "-unready"
+        self.cloud.services[r.SERVICES[0]]["terminalCondition"] = {"state": "CONDITION_FAILED"}
         self.assertEqual(self.driver.classify()[0], "closed")
 
     def test_quarantined_incomplete_rollback_can_enter_closed_mode(self):

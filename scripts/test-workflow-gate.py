@@ -103,9 +103,11 @@ def validation_stoop_contract(body):
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py",
-            "test-try-rollout.py", "test-measure-try-platform.py", "test-try-recover.py",
+            "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
+            "test-try-compat-proof.py", "test-try-live-smoke.py",
+            "test-measure-try-platform.py", "test-try-recover.py",
         )],
-        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh",
+        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
     ]
 
 

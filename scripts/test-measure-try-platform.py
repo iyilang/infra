@@ -774,6 +774,214 @@ class MeasureTests(unittest.TestCase):
         self.assertFalse(any(entry.get("tag") for entry in self.raw_cloud.service(m.PUBLIC)["trafficStatuses"]))
 
 
+RUN_URL = m.rollout.RUN_BASE + "/"
+OP_NAME = f"projects/{m.rollout.PROJECT}/locations/{m.rollout.REGION}/operations/op-1"
+OP_URL = "https://run.googleapis.com/v2/" + OP_NAME
+PATCH_ANNOTATIONS = RUN_URL + m.INTERNAL + "?updateMask=annotations"
+PATCH_AUDIENCES = RUN_URL + m.INTERNAL + "?updateMask=customAudiences"
+
+
+class FakeHTTPResponse:
+    def __init__(self, payload):
+        self.payload = payload
+        self.headers = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, size=-1):
+        return self.payload if size < 0 else self.payload[:size]
+
+
+class FakeHTTP:
+    """The opener under rollout.Cloud: records each request and answers only the routes it was given."""
+    def __init__(self):
+        self.routes = {}
+        self.requests = []
+        self.errors = []
+
+    def open(self, request, timeout=None):
+        key = (request.get_method(), request.full_url)
+        body = json.loads(request.data) if request.data is not None else None
+        self.requests.append((*key, body, {name.lower(): value for name, value in request.header_items()}))
+        if key not in self.routes:
+            raise AssertionError(f"unexpected cloud request: {key[0]} {key[1]}")
+        status, reply = self.routes[key]
+        if callable(reply):
+            reply = reply(body)
+        payload = reply if isinstance(reply, bytes) else json.dumps(reply).encode()
+        if status >= 400:
+            error = HTTPError(request.full_url, status, "fake", {}, io.BytesIO(payload))
+            self.errors.append(error)
+            raise error
+        return FakeHTTPResponse(payload)
+
+    def close(self):
+        for error in self.errors:
+            error.close()
+
+
+class ProbeCloudTests(unittest.TestCase):
+    """The adapter's default network is rollout.Cloud's real HTTP layer, with urllib and the token faked."""
+
+    def setUp(self):
+        self.http = FakeHTTP()
+        self.addCleanup(self.http.close)
+        for mocked in (patch.object(m.rollout.urllib.request, "build_opener", return_value=self.http),
+                       patch.object(m.rollout.Cloud, "access_token", return_value="fake-token")):
+            mocked.start()
+            self.addCleanup(mocked.stop)
+        self.cloud = m.Cloud()
+
+    def test_probe_annotation_patch_reaches_cloud_run_through_the_real_transport(self):
+        self.http.routes[("PATCH", PATCH_ANNOTATIONS)] = (200, {"name": OP_NAME})
+        self.assertEqual(self.cloud.patch(m.INTERNAL, {"annotations": {m.OWNER: "123-1"}}, "etag-1"), OP_NAME)
+        self.assertEqual(len(self.http.requests), 1)
+        method, url, body, headers = self.http.requests[0]
+        self.assertEqual((method, url), ("PATCH", PATCH_ANNOTATIONS))
+        self.assertEqual(body, {"etag": "etag-1", "annotations": {m.OWNER: "123-1"}})
+        self.assertEqual(headers["authorization"], "Bearer fake-token")
+        self.assertEqual(headers["x-goog-user-project"], m.rollout.PROJECT)
+
+    def test_stale_etag_write_sends_the_stale_etag_and_reads_the_operation_error(self):
+        self.http.routes[("PATCH", PATCH_AUDIENCES)] = (200, {"name": OP_NAME})
+        self.http.routes[("GET", OP_URL)] = (200, {"done": True, "error": {"code": 10}})
+        self.assertEqual(self.cloud.stale_write(m.INTERNAL, {"customAudiences": []}, "stale-etag"),
+                         (True, "stale etag operation error code: 10"))
+        self.assertEqual([(method, url, body) for method, url, body, _ in self.http.requests], [
+            ("PATCH", PATCH_AUDIENCES, {"etag": "stale-etag", "customAudiences": []}),
+            ("GET", OP_URL, None),
+        ])
+
+    def test_stale_etag_success_is_reported_as_accepted(self):
+        self.http.routes[("PATCH", PATCH_AUDIENCES)] = (200, {"name": OP_NAME})
+        self.http.routes[("GET", OP_URL)] = (200, {"done": True, "response": {}})
+        self.assertEqual(self.cloud.stale_write(m.INTERNAL, {"customAudiences": []}, "stale-etag"),
+                         (False, "stale etag write was accepted"))
+        self.assertEqual(self.http.requests[0][2], {"etag": "stale-etag", "customAudiences": []})
+
+    def test_stale_etag_http_conflict_is_a_rejection(self):
+        self.http.routes[("PATCH", PATCH_AUDIENCES)] = (409, b"conflict")
+        self.assertEqual(self.cloud.stale_write(m.INTERNAL, {"customAudiences": []}, "stale-etag"),
+                         (True, "stale etag HTTP status: 409"))
+
+    def test_out_of_scope_services_and_fields_are_refused_before_any_request(self):
+        for name in ("iyi-try", "iyi-guides", "iyi-docs", "iyi-try-runner", "", m.INTERNAL + "/../iyi-try"):
+            for mask in ("traffic", "customAudiences"):
+                self.http.routes[("PATCH", RUN_URL + name + "?updateMask=" + mask)] = (200, {"name": OP_NAME})
+            with self.subTest(name=name):
+                with self.assertRaises(m.MeasurementError):
+                    self.cloud.patch(name, {"traffic": [m.latest()]}, "1")
+                with self.assertRaises(m.MeasurementError):
+                    self.cloud.stale_write(name, {"customAudiences": []}, "1")
+        for name, fields in (
+            (m.INTERNAL, {"template": {}}),
+            (m.PROOF, {"template": {}}),
+            (m.PUBLIC, {"env": []}),
+            (m.INTERNAL, {}),
+            (m.INTERNAL, {"traffic": [m.latest()], "template": {}}),
+        ):
+            with self.subTest(name=name, fields=fields), self.assertRaises(m.MeasurementError):
+                self.cloud.patch(name, fields, "1")
+        with self.assertRaises(m.MeasurementError):
+            self.cloud.patch(m.INTERNAL, {"annotations": {}}, "")
+        self.assertEqual(self.http.requests, [])
+
+    def test_operation_outside_the_probe_project_is_refused(self):
+        other = "projects/other/locations/us-central1/operations/op-1"
+        self.http.routes[("PATCH", PATCH_ANNOTATIONS)] = (200, {"name": other})
+        with self.assertRaises(m.MeasurementError) as error:
+            self.cloud.patch(m.INTERNAL, {"annotations": {m.OWNER: "123-1"}}, "etag-1")
+        self.assertEqual(str(error.exception), "invalid Cloud Run operation")
+        self.assertEqual(len(self.http.requests), 1)
+
+    def test_cloud_error_on_the_probe_patch_is_redacted(self):
+        canary = "response-body-canary"
+        self.http.routes[("PATCH", PATCH_ANNOTATIONS)] = (403, canary.encode())
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(m.rollout.CloudError) as error:
+            self.cloud.patch(m.INTERNAL, {"annotations": {m.OWNER: "123-1"}}, "etag-1")
+        text = str(error.exception) + stderr.getvalue()
+        for expected in ("PATCH service " + m.INTERNAL, "403", "run.services.update"):
+            self.assertIn(expected, text)
+        self.assertNotIn(canary, text)
+
+    def test_claim_and_restore_across_jobs_through_real_http(self):
+        backend = FakeCloud()
+        for item in backend.services.values():
+            item.update(generation="1", observedGeneration="1", annotations={"example": "preserve"})
+
+        def write_service(name, body):
+            fields = {key: value for key, value in body.items() if key != "etag"}
+            backend.patch(name, fields, body["etag"])
+            return {"name": OP_NAME}
+
+        masks = (("annotations",), ("traffic",), ("customAudiences",),
+                 ("traffic", "annotations"), ("traffic", "customAudiences", "annotations"))
+        for name in m.ALLOWED:
+            self.http.routes[("GET", RUN_URL + name)] = (200, lambda _, name=name: backend.service(name))
+            for mask in masks:
+                query = m.urllib.parse.urlencode({"updateMask": ",".join(mask)})
+                self.http.routes[("PATCH", RUN_URL + name + "?" + query)] = (
+                    200, lambda body, name=name: write_service(name, body))
+        self.http.routes[("GET", OP_URL)] = (200, {"done": True})
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"GITHUB_RUN_ID": "90210", "GITHUB_RUN_ATTEMPT": "1"}):
+            root = Path(directory)
+            driver = m.Measurement(self.cloud, root / "apply-state.json", root / "apply-results.json")
+            driver.run("pin")
+            driver.claim(m.PUBLIC)
+            driver.update(m.PUBLIC, {"traffic": [m.latest(), m.pinned(m.PUBLIC + "-old", 0, driver.tag)]})
+            _, tag_url = driver.prepare()
+            driver.update(m.PROOF, {"customAudiences": [tag_url]})
+
+            # The separate measurement job has no apply-job state file.
+            resumed = m.Measurement(self.cloud, root / "measure-state.json", root / "measure-results.json")
+            self.assertIsNone(resumed.state)
+            self.assertEqual(resumed.restore(), [])
+            for name in m.ALLOWED:
+                item = backend.service(name)
+                self.assertEqual(item["annotations"], {"example": "preserve"})
+                self.assertEqual(item["traffic"], [m.latest()])
+                self.assertEqual(item["customAudiences"], [])
+                self.assertFalse(any(entry.get("tag") for entry in item["trafficStatuses"]))
+
+            patches = [(url, body) for method, url, body, _ in self.http.requests if method == "PATCH"]
+            claim_url = RUN_URL + m.INTERNAL + "?updateMask=annotations"
+            self.assertEqual(patches[0], (claim_url, {"etag": "1",
+                             "annotations": {"example": "preserve", m.OWNER: "90210-1"}}))
+            restore_url = RUN_URL + m.PROOF + "?updateMask=traffic%2CcustomAudiences%2Cannotations"
+            self.assertIn((restore_url, {"etag": "4", "traffic": [m.latest()], "customAudiences": [],
+                                        "annotations": {"example": "preserve"}}), patches)
+            self.assertEqual(len(patches), 10)
+
+            public = backend.services[m.PUBLIC]
+            public["latestCreatedRevision"] = public["latestReadyRevision"] = m.PUBLIC + "-new"
+            public["trafficStatuses"] = [{"revision": m.PUBLIC + "-new", "percent": 100}]
+            resumed.state = {"touched": [], "public_previous": m.PUBLIC + "-old", "public_latest": m.PUBLIC + "-new"}
+            with patch.object(m, "probe_status", side_effect=[200, 404]) as probe:
+                resumed.run("measure_public")
+            public_url = f"https://{resumed.tag}---{m.PUBLIC}.a.run.app"
+            self.assertEqual([call.args[0] for call in probe.call_args_list], [public_url, public_url])
+            self.assertEqual(resumed.report["M6"]["result"], "PASS")
+            self.assertEqual(public["annotations"], {"example": "preserve"})
+            self.assertEqual(public["traffic"], [m.latest()])
+            self.assertEqual(len([request for request in self.http.requests if request[0] == "PATCH"]), 14)
+
+    def test_release_writer_still_rejects_probe_and_annotation_writes(self):
+        writer = m.rollout.Cloud()
+        for name, fields in ((m.INTERNAL, {"traffic": [m.latest()]}),
+                             (m.PUBLIC, {"traffic": [m.latest()]}),
+                             (m.PROOF, {"annotations": {m.OWNER: "90210-1"}})):
+            with self.subTest(name=name), self.assertRaises(m.rollout.Refused):
+                writer.patch(name, fields, "1")
+        self.assertEqual(self.http.requests, [])
+
+
 ROOT = Path(__file__).resolve().parent.parent
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "__child__":

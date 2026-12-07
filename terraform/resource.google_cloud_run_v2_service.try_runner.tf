@@ -40,6 +40,11 @@ resource "google_cloud_run_v2_service" "try_runner" {
         value = "cloudrun"
       }
 
+      env {
+        name  = "IYI_RELEASE_EPOCH"
+        value = "1"
+      }
+
       resources {
         limits = {
           cpu    = "2"

@@ -792,6 +792,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      # Closed recovery must admit the current main revision before authentication.
+      - name: Admit closed recovery
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/try-recover.sh --admit-closed
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}

@@ -1621,6 +1621,98 @@ for description, name, old, new in (
     require(not shell_guards_hold(job_in(mutant, "apply")), f"shell guard mutant survived: {description}")
     print(f"mutation detected: {description}")
 
+def standalone_recovery_steps_hold(body):
+    """Check the parsed job and every step on the failed-main-push recovery path."""
+    parsed = job_model(body, "recover-failed-apply")
+    if (parsed.get("needs") != ["validate", "build", "apply"] or
+            parsed.get("if") != "${{ " + recovery_guard + " }}" or masks_failure(parsed)):
+        return False
+    expected = (
+        ("uses", "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"),
+        ("name", "Admit closed recovery"),
+        ("uses", "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed"),
+        ("uses", "google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f"),
+        ("uses", "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020"),
+        ("name", "Recover Try release after failed apply"),
+    )
+    steps = parsed.get("steps", [])
+    if len(steps) != len(expected):
+        return False
+    if any(item.get(key) != value or "if" in item or masks_failure(item)
+           for item, (key, value) in zip(steps, expected)):
+        return False
+    admission, recovery = steps[1], steps[-1]
+    return (admission.get("run") == "bash scripts/try-recover.sh --admit-closed" and
+            admission.get("env", {}).get("GH_TOKEN") == "${{ github.token }}" and
+            recovery.get("run") == "bash scripts/try-recover.sh --job" and
+            recovery.get("env", {}).get("GH_TOKEN") == "${{ github.token }}")
+
+
+def in_job_recovery_steps_hold(body):
+    parsed = job_model(body, "apply")
+    auth = [item for item in parsed["steps"]
+            if item.get("uses", "").startswith("google-github-actions/auth@")]
+    recovery = step_model(parsed, "Recover Try release after failed or cancelled run")
+    condition = containment_if.removeprefix("if: ")
+    return bool(auth and all(item.get("if") == condition and not masks_failure(item)
+                             for item in (auth[-1], recovery)))
+
+
+require(standalone_recovery_steps_hold(recover),
+        "standalone recovery must run every fatal step on a failed main push")
+require(in_job_recovery_steps_hold(apply),
+        "in-job recovery authentication and recovery must run without masking failures")
+for results in (("failure", "success", "skipped"), ("success", "failure", "skipped"),
+                ("success", "success", "failure"), ("success", "success", "cancelled")):
+    require(recovery_runs(recover, *results), f"standalone recovery skipped after {results}")
+
+for item in job_model(recover, "recover-failed-apply")["steps"]:
+    key = "uses" if "uses" in item else "name"
+    anchors = list(re.finditer(rf"(?m)^      - {key}: {re.escape(item[key])}(?: +#.*)?\n", recover))
+    require(len(anchors) == 1, f"recovery step mutation anchor is ambiguous: {item[key]}")
+    for field in ("if: ${{ github.ref == 'refs/heads/master' }}",
+                  "continue-on-error: true # do not fail the job"):
+        point = anchors[0].end()
+        mutant = recover[:point] + "        " + field + "\n" + recover[point:]
+        require(not standalone_recovery_steps_hold(mutant),
+                f"standalone recovery mutation survived: {item[key]}, {field}")
+        print(f"mutation detected: standalone {item[key]} {field}")
+    fatal = recover[:point] + "        continue-on-error: false # keep failure fatal\n" + recover[point:]
+    require(standalone_recovery_steps_hold(fatal),
+            f"commented false must remain fatal for {item[key]}")
+
+masked_job = recover.replace("    runs-on: ubuntu-latest\n",
+                             "    continue-on-error: true # do not fail the job\n"
+                             "    runs-on: ubuntu-latest\n", 1)
+require(masked_job != recover and not standalone_recovery_steps_hold(masked_job),
+        "standalone recovery job must not mask failure")
+
+for target in ("auth", "recovery"):
+    if target == "auth":
+        matches = list(re.finditer(
+            r"(?ms)^      - uses: google-github-actions/auth@.*?(?=^      - (?:name|uses):|\Z)", apply))
+        match = matches[-1]
+    else:
+        match = re.search(r"(?ms)^      - name: Recover Try release after failed or cancelled run\n"
+                          r".*?(?=^      - (?:name|uses):|\Z)", apply)
+    require(match is not None and containment_if in match.group(0), f"missing in-job {target}")
+    block = match.group(0)
+    for description, changed in (
+        ("skipped on main", block.replace(containment_if,
+                                          "if: ${{ github.ref == 'refs/heads/master' }}", 1)),
+        ("failure masked", block.replace("\n", "\n        continue-on-error: true # do not fail the job\n", 1)),
+    ):
+        mutant = apply[:match.start()] + changed + apply[match.end():]
+        require(changed != block and not in_job_recovery_steps_hold(mutant),
+                f"in-job recovery {target} mutation survived: {description}")
+        print(f"mutation detected: in-job {target} {description}")
+
+admission_step = step_model(job_model(recover, "recover-failed-apply"), "Admit closed recovery")
+code, calls = run_step_script(admission_step)
+require(code == 0 and calls == ["recover --admit-closed"], "closed admission must call the helper")
+code, calls = run_step_script(admission_step, 1)
+require(code != 0 and calls == ["recover --admit-closed"], "closed admission must propagate helper failure")
+
 recovery_text = step(recover, "Recover Try release after failed apply")
 recovery_step = step_from_fragment("Recover Try release after failed apply", recovery_text)
 code, calls = run_step_script(recovery_step)

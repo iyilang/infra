@@ -64,6 +64,7 @@ sys.exit(int(os.environ.get("RECOVER_EXIT", "0")))
 '''
 MAIN_TIP_FAKE = ('echo tip >>"$CALLS"\n'
                  '[[ $# == 2 && $1 == --require && $2 == "$GITHUB_SHA" ]] || exit 97\n'
+                 'if ! grep -qx auth "$CALLS"; then exit "${TIP_PRE_EXIT:-${TIP_EXIT:-0}}"; fi\n'
                  'exit "${TIP_EXIT:-0}"\n')
 QUARANTINE_FAKE = 'echo quarantine >>"$CALLS"\nexit "${QUARANTINE_EXIT:-0}"\n'
 
@@ -78,12 +79,13 @@ class RecoveryTests(unittest.TestCase):
         (self.root / "scripts/try-rollout.py").write_text(ROLLOUT_FAKE)
         (self.root / "scripts/main-tip.sh").write_text(MAIN_TIP_FAKE)
         (self.root / "scripts/try-quarantine.sh").write_text(QUARANTINE_FAKE)
+        (self.root / "scripts/try-recover.sh").symlink_to(SCRIPT.resolve())
         self.calls = self.root / "calls"
         self.env = {"PATH": os.environ.get("PATH", ""), "CALLS": str(self.calls),
                     "RUNNER_TEMP": str(self.root), "GITHUB_SHA": "a" * 40,
                     "VERDICT": VERDICT_RESTORED}
 
-    def run_recovery(self, mode=None, flags=(OPEN_FLAG, OPEN_GATE), args=(), **extra):
+    def case_env(self, mode, flags, extra):
         for name, content in zip(("try-release.json", "try-guides.json"), flags):
             path = self.root / "deploy" / name
             if content is None:
@@ -94,22 +96,59 @@ class RecoveryTests(unittest.TestCase):
         if mode is not None:
             env["IYI_TRY_MODE"] = mode
         self.calls.write_text("")
-        done = subprocess.run(["bash", str(SCRIPT), *args], cwd=self.root, env=env,
-                              capture_output=True, text=True)
+        return env
+
+    def result(self, rc, stderr):
         raw = self.calls.read_text().splitlines()
         calls = ["recover" if line.startswith("recover ") else line for line in raw]
-        return Run(done.returncode, done.stderr, calls, raw)
+        return Run(rc, stderr, calls, raw)
+
+    def run_recovery(self, mode=None, flags=(OPEN_FLAG, OPEN_GATE), args=(), **extra):
+        env = self.case_env(mode, flags, extra)
+        done = subprocess.run(["bash", str(SCRIPT), *args], cwd=self.root, env=env,
+                              capture_output=True, text=True)
+        return self.result(done.returncode, done.stderr)
 
     def run_baseline(self, args=(), **extra):
-        """The baseline's direct steps: in-job quarantine, or --job main tip then quarantine."""
+        """Replay the main workflow's checkout, admission, setup and quarantine order."""
+        tip = 'bash scripts/main-tip.sh --require "$GITHUB_SHA"'
         steps = ["bash scripts/try-quarantine.sh"]
         if args:
-            steps.insert(0, 'bash scripts/main-tip.sh --require "$GITHUB_SHA"')
+            steps = ['echo checkout >> "$CALLS"', tip, 'echo auth >> "$CALLS"',
+                     '[[ "${AUTH_EXIT:-0}" == 0 ]]', 'echo cloud-setup >> "$CALLS"',
+                     'echo node-setup >> "$CALLS"', tip, *steps]
         self.calls.write_text("")
         done = subprocess.run(["bash", "-e", "-c", "\n".join(steps)], cwd=self.root,
                               env={**self.env, **extra}, capture_output=True, text=True)
-        raw = self.calls.read_text().splitlines()
-        return Run(done.returncode, done.stderr, raw, raw)
+        return self.result(done.returncode, done.stderr)
+
+    def run_standalone(self, mode=None, flags=(OPEN_FLAG, OPEN_GATE), **extra):
+        """Replay the actual parsed standalone steps, replacing only Actions with local markers."""
+        workflow = SCRIPT.resolve().parents[1] / ".github/workflows/terraform.yml"
+        parsed = subprocess.check_output(
+            ["ruby", "-rjson", "-ryaml", "-e",
+             "puts JSON.generate(YAML.safe_load_file(ARGV.fetch(0)))", str(workflow)], text=True)
+        steps = json.loads(parsed)["jobs"]["recover-failed-apply"]["steps"]
+        actions = {"actions/checkout": "checkout", "google-github-actions/auth": "auth",
+                   "google-github-actions/setup-gcloud": "cloud-setup",
+                   "actions/setup-node": "node-setup"}
+        env = self.case_env(mode, flags, extra)
+        for item in steps:
+            self.assertNotIn("if", item)
+            self.assertIs(item.get("continue-on-error", False), False)
+            if "uses" in item:
+                marker = actions[item["uses"].split("@", 1)[0]]
+                with self.calls.open("a") as log:
+                    log.write(marker + "\n")
+                if marker == "auth" and env.get("AUTH_EXIT", "0") != "0":
+                    return self.result(int(env["AUTH_EXIT"]), "authentication failed")
+            else:
+                self.assertNotIn("shell", item)
+                done = subprocess.run(["bash", "-e", "-c", item["run"]], cwd=self.root,
+                                      env=env, capture_output=True, text=True)
+                if done.returncode:
+                    return self.result(done.returncode, done.stderr)
+        return self.result(0, "")
 
     def assert_contained(self, run, job, stale):
         if job and stale:
@@ -177,10 +216,30 @@ class RecoveryTests(unittest.TestCase):
                             extra = {"TIP_EXIT": "1" if stale else "0",
                                      "QUARANTINE_EXIT": quarantine_exit}
                             baseline = self.run_baseline(args, **extra)
-                            wrapper = self.run_recovery(mode=mode, flags=flags, args=args,
-                                                        GCS_STATUS="503", **extra)
+                            runner = self.run_standalone if args else self.run_recovery
+                            wrapper = runner(mode=mode, flags=flags, GCS_STATUS="503", **extra)
                             self.assertEqual(wrapper.calls, baseline.calls)
                             self.assertEqual(wrapper.rc == 0, baseline.rc == 0, wrapper.stderr)
+
+    def test_closed_standalone_admission_matches_baseline_on_tip_transitions(self):
+        # Refusal at admission must remain fatal even if main is current after setup.
+        for before, after, auth in (("1", "0", "0"), ("19", "0", "0"),
+                                    ("0", "1", "0"), ("0", "19", "0"),
+                                    ("0", "0", "19"), ("0", "0", "0")):
+            with self.subTest(before=before, after=after, auth=auth):
+                extra = {"TIP_PRE_EXIT": before, "TIP_EXIT": after, "AUTH_EXIT": auth}
+                baseline = self.run_baseline(JOB, **extra)
+                candidate = self.run_standalone(mode="closed", GCS_STATUS="503", **extra)
+                self.assertEqual(candidate.calls, baseline.calls)
+                self.assertEqual(candidate.rc == 0, baseline.rc == 0)
+                if before != "0":
+                    self.assertEqual(candidate.calls, ["checkout", "tip"])
+                    self.assertNotEqual(candidate.rc, 0)
+
+    def test_standalone_owned_rollback_runs_on_stale_main(self):
+        run = self.run_standalone(mode="zero-downtime", TIP_PRE_EXIT="1", TIP_EXIT="1")
+        self.assertEqual(run.rc, 0, run.stderr)
+        self.assertEqual(run.calls, ["checkout", "auth", "cloud-setup", "node-setup", "recover"])
 
     def test_closed_containment_reports_quarantine_failure(self):
         for args, calls in ((IN_JOB, ["quarantine"]), (JOB, ["tip", "quarantine"])):

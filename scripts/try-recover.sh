@@ -2,10 +2,13 @@
 set -euo pipefail
 
 job=()
+admit_closed=false
 if [[ $# == 1 && $1 == --job ]]; then
   job=(--job)
+elif [[ $# == 1 && $1 == --admit-closed ]]; then
+  admit_closed=true
 elif [[ $# != 0 ]]; then
-  echo 'usage: try-recover.sh [--job]' >&2
+  echo 'usage: try-recover.sh [--job|--admit-closed]' >&2
   exit 2
 fi
 
@@ -44,15 +47,22 @@ except Exception:
   fi
 fi
 
-# Only a --job recovery checks that main still points here, and only before it
-# quarantines. The in-job step runs inside the admitted apply job, which holds the
-# apply group, so no newer apply can run and it quarantines without a tip check.
+# Standalone closed recovery admits main before authentication and rechecks it
+# before quarantine. Owned zero-downtime rollback is allowed even when stale.
+# In-job containment holds the apply group and does not need a tip check.
 main_current() {
   if ! bash scripts/main-tip.sh --require "${GITHUB_SHA:-}"; then
     echo 'Refusing quarantine for a stale or unknown main revision.' >&2
     return 1
   fi
 }
+
+if [[ "$admit_closed" == true ]]; then
+  if [[ "$closed_context" == true ]]; then
+    main_current || exit 1
+  fi
+  exit 0
+fi
 
 quarantine() {
   if ! bash scripts/try-quarantine.sh; then

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise staged releases and crash recovery against a stateful fake Cloud Run."""
+import contextlib
 import copy
 import importlib.util
 import json
@@ -220,6 +221,109 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(cloud.services[r.SERVICES[0]]["customAudiences"], [])
         self.assertEqual(cloud.policies, self.original_policies)
         self.assertFalse(any(tag for _, _, tag in r.signature(cloud.services[r.PROOF])))
+
+    def test_all_candidate_and_rollback_boundaries_round_trip(self):
+        states = set()
+        boundaries = 0
+        active_boundaries = 0
+        promoted = None
+
+        def trace(cloud, evolve):
+            def capture():
+                nonlocal boundaries, active_boundaries
+                boundaries += 1
+                active = cloud.get_object(r.ACTIVE)[0]
+                if active is not None:
+                    record = json.loads(json.dumps(active))
+                    self.assertEqual(record, active)
+                    r.validate_active_record(record)
+                    states.add(record["state"])
+                    active_boundaries += 1
+
+            def wrap(method):
+                def call(*args, **kwargs):
+                    result = method(*args, **kwargs)
+                    capture()
+                    return result
+                return call
+
+            with contextlib.ExitStack() as stack:
+                for method in ("put_object", "delete_object", "patch"):
+                    stack.enter_context(patch.object(cloud, method, wrap(getattr(cloud, method))))
+                stack.enter_context(patch.object(r.Rollout, "run_helper", lambda *args: capture()))
+                evolve(capture)
+
+        for mask in range(8):
+            with self.subTest(mask=mask):
+                cloud = base.FakeCloud()
+                def trajectory(capture):
+                    nonlocal promoted
+                    env = dict(self.env)
+                    r.Rollout(cloud, env, self.root).begin()
+                    for index, name in enumerate(r.SERVICES):
+                        service = cloud.services[name]
+                        if mask & (1 << index):
+                            service["template"] = base.template("abc"[index])
+                            service["latestCreatedRevision"] = name + "-new"
+                        elif mask in (0, 1, 3):
+                            service["latestCreatedRevision"] = name + "-incidental"
+                        generation = str(int(service["generation"]) + 1)
+                        service.update(generation=generation, observedGeneration=generation, etag="e" + generation)
+                    env["TF_VAR_service_images"] = json.dumps({
+                        name: r.image_of(r.template_of(cloud.services[name])) for name in r.SERVICES})
+                    capture()
+                    r.Rollout(cloud, env, self.root).stage()
+                    for name in r.SERVICES:
+                        r.Rollout(cloud, env, self.root).release(name)
+                    if mask == 7:
+                        promoted = base.FakeCloud()
+                        promoted.objects = copy.deepcopy(cloud.objects)
+                        promoted.services = copy.deepcopy(cloud.services)
+                        promoted.policies = copy.deepcopy(cloud.policies)
+                        promoted.next_generation = cloud.next_generation
+                    r.Rollout(cloud, env, self.root).commit()
+                trace(cloud, trajectory)
+        self.assertIsNotNone(promoted)
+        trace(promoted, lambda _: r.Rollout(promoted, self.env, self.root).recover())
+        self.assertTrue({"planned", "staged", "releasing", "rolling-back", "committed"} <= states)
+        self.assertGreater(boundaries, 0)
+        self.assertGreater(active_boundaries, 0)
+        print(f"validated {active_boundaries} active records across {boundaries} lifecycle boundaries")
+
+    def test_writer_records_round_trip_at_every_write(self):
+        original = self.cloud.put_object
+        states = set()
+        snapshots = []
+        def checked_write(name, value, generation):
+            if name == r.ACTIVE:
+                record = json.loads(json.dumps(value))
+                self.assertEqual(record, value)
+                r.validate_active_record(record)
+                states.add(record["state"])
+                snapshots.append(record)
+            return original(name, value, generation)
+        self.cloud.put_object = checked_write
+        self.run_all()
+        self.assertTrue({"planned", "staged", "releasing", "committed"} <= states)
+        self.assertGreater(len(snapshots), 20)
+
+    def test_stage_refuses_invalid_saved_environment_before_writes(self):
+        record, generation = self.cloud.objects[r.ACTIVE]
+        record["services"]["iyi-try"]["previous"]["template"]["containers"][0]["env"] = [None]
+        self.cloud.objects[r.ACTIVE] = (record, generation)
+        self.cloud.calls.clear()
+        with self.assertRaises(r.Refused):
+            self.driver.stage()
+        self.assertEqual(self.cloud.calls, [])
+
+    def test_stage_never_persists_invalid_candidate_environment(self):
+        self.cloud.services["iyi-try"]["template"]["containers"][0]["env"] = [None]
+        self.cloud.calls.clear()
+        with self.assertRaises(r.Refused):
+            self.driver.stage()
+        record = self.cloud.get_object(r.ACTIVE)[0]
+        r.validate_active_record(record)
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
 
     def test_full_release_uses_old_front_proof_and_promotes_in_dependency_order(self):
         self.driver.stage()
@@ -513,6 +617,10 @@ class ProgressTests(unittest.TestCase):
                         setattr(cloud, method, original)
                     self.assertGreaterEqual(counter[0], index)
                     state = cloud.get_object(r.ACTIVE)[0]
+                    if state is not None:
+                        round_trip = json.loads(json.dumps(state))
+                        self.assertEqual(round_trip, state)
+                        r.validate_active_record(round_trip)
                     history = cloud.get_object("try-release/history/123-1.json")[0]
                     committed = bool((state and state.get("state") == "committed") or
                                      (history and history.get("outcome") == "committed"))
@@ -536,6 +644,10 @@ class ProgressTests(unittest.TestCase):
                 self.assertEqual(child.returncode, 86, child.stderr)
                 cloud = load_cloud(path)
                 state = cloud.get_object(r.ACTIVE)[0]
+                if state is not None:
+                    round_trip = json.loads(json.dumps(state))
+                    self.assertEqual(round_trip, state)
+                    r.validate_active_record(round_trip)
                 history = cloud.get_object("try-release/history/123-1.json")[0]
                 committed = bool((state and state.get("state") == "committed") or
                                  (history and history.get("outcome") == "committed"))
@@ -920,6 +1032,24 @@ class ProgressTests(unittest.TestCase):
         self.assertTrue(r.ready(service))
         self.assert_clean(self.cloud, False)
         self.assertEqual(r.Rollout(self.cloud, self.env, self.root).classify()[0], "zero-downtime")
+
+    def test_legacy_null_default_proof_traffic_restores_failed_proof(self):
+        initial = self.fail_proof_stage(lag=True)
+        record, generation = self.cloud.objects[r.ACTIVE]
+        record["proof"]["previous"]["traffic"] = None
+        self.cloud.objects[r.ACTIVE] = (record, generation)
+        self.cloud.services[r.PROOF].pop("traffic")
+        patch_service = self.cloud.patch
+        def successful_restore(name, fields, etag):
+            result = patch_service(name, fields, etag)
+            if name == r.PROOF and fields.get("template") == initial["template"]:
+                self.cloud.services[name]["terminalCondition"] = {"state": "CONDITION_SUCCEEDED"}
+            return result
+        self.cloud.patch = successful_restore
+        result = r.Rollout(self.cloud, self.env, self.root).recover()
+        self.assertFalse(result["unverifiable"], result)
+        self.assertTrue(r.ready(self.cloud.services[r.PROOF]))
+        self.assert_clean(self.cloud, False)
 
     def test_failed_proof_observed_generation_change_after_intent_is_refused(self):
         self.fail_proof_stage(lag=True)

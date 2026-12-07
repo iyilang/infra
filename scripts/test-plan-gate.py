@@ -21,8 +21,8 @@ def private_check(plan, **kwargs):
 module.check = private_check
 
 
-def run_private_cli(args, **kwargs):
-    """Run the real CLI with an explicit private Docs configuration for unrelated fixtures."""
+def run_docs_cli(args, *, docs_public=False, **kwargs):
+    """Run the real CLI with an explicit Docs configuration for each fixture."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "scripts").mkdir()
@@ -31,7 +31,7 @@ def run_private_cli(args, **kwargs):
         cli.write_bytes(path.read_bytes())
         for name in ("newsletter.json", "custom-domains.json"):
             (root / "deploy" / name).write_bytes((path.parent.parent / "deploy" / name).read_bytes())
-        (root / "deploy" / "docs.json").write_text('{"public": false}\n', encoding="utf-8")
+        (root / "deploy" / "docs.json").write_text(json.dumps({"public": docs_public}) + "\n", encoding="utf-8")
         return subprocess.run(["python3", str(cli), *args], **kwargs)
 
 
@@ -267,8 +267,8 @@ for service in ("iyi-try", "iyi-guides"):
     with tempfile.TemporaryDirectory() as directory:
         plan_path = Path(directory) / "plan.json"
         plan_path.write_text(json.dumps(public_service), encoding="utf-8")
-        result = run_private_cli([str(plan_path)], capture_output=True, text=True,
-                                 env=os.environ | {"TF_VAR_try_public_access": "true"})
+        result = run_docs_cli([str(plan_path)], capture_output=True, text=True,
+                              env=os.environ | {"TF_VAR_try_public_access": "true"})
         assert result.returncode != 0, "environment flags must not make a public plan acceptable"
     for value in (True, None, "false"):
         candidate = copy.deepcopy(private_service)
@@ -410,8 +410,8 @@ output "readiness" {
         # A true ambient variable must never override the saved plan's false value.
         cli_env = clean_env | {"TF_VAR_service_images": json.dumps({"iyi-docs": fixture.IMAGE}),
                                "TF_VAR_docs_accounts_ready": "true"}
-        cli = subprocess.run(["python3", str(path), str(plan_path)], cwd=path.parent.parent,
-                             env=cli_env, capture_output=True, text=True)
+        cli = run_docs_cli([str(plan_path)], docs_public=True, cwd=path.parent.parent,
+                           env=cli_env, capture_output=True, text=True)
         assert cli.returncode == (0 if evaluated else 1), ("plan gate CLI", raw, cli.stderr)
 
     saved = saved_plan(typed=True)
@@ -857,7 +857,7 @@ def test_default_latest_and_cli_mode():
         plan_path.write_text(json.dumps(candidate), encoding="utf-8")
         for options, expected in (([], 0), (["--try-traffic", "any"], 0),
                                   (["--try-traffic", "pinned"], 1), (["--try-traffic", "invalid"], 2)):
-            result = run_private_cli([*options, str(plan_path)], capture_output=True, text=True)
+            result = run_docs_cli([*options, str(plan_path)], capture_output=True, text=True)
             assert result.returncode == expected, ("CLI traffic mode", options, result.stderr)
 
 
@@ -1088,7 +1088,7 @@ def test_review_cli_regressions():
         plan_path = Path(directory) / "plan.json"
         for name, raw in review_cli_cases():
             plan_path.write_text(raw, encoding="utf-8")
-            result = run_private_cli([str(plan_path)], capture_output=True, text=True)
+            result = run_docs_cli([str(plan_path)], capture_output=True, text=True)
             assert result.returncode == 1, (name, result.returncode, result.stdout, result.stderr)
 
 
@@ -1154,8 +1154,8 @@ def test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch():
         plan_path = Path(directory) / "public-probe-plan.json"
         plan_path.write_text(json.dumps(image), encoding="utf-8")
         for event, expected in (("push", 1), ("pull_request", 0)):
-            result = run_private_cli([str(plan_path)], env=os.environ | {"GITHUB_EVENT_NAME": event},
-                                     capture_output=True, text=True)
+            result = run_docs_cli([str(plan_path)], env=os.environ | {"GITHUB_EVENT_NAME": event},
+                                  capture_output=True, text=True)
             assert result.returncode == expected, (event, result.returncode, result.stdout, result.stderr)
     unknown_epoch = copy.deepcopy(candidate)
     unknown_epoch["resource_changes"][0]["change"]["after_unknown"]["template"] = [

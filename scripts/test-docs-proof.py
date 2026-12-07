@@ -254,12 +254,15 @@ echo domain-test-token
         assert result.returncode == 0, ("valid no-space cache fields rejected", result.stderr)
 
     def check_cached_store_paths():
+        for object_path in STORE:
+            target = "/" + object_path
+            options = public_options | {"MUTANT_HOST": "iyi-docs.web.app", "MUTANT_PATH": target}
+            result, requests = run(**options, MUTANT="store-cached")
+            relevant = [urlsplit(entry["url"]) for entry in requests
+                        if urlsplit(entry["url"]).hostname == "iyi-docs.web.app" and urlsplit(entry["url"]).path == target]
+            assert result.returncode == 0, ("cached canonical denial should be refreshed", target, result.stderr)
+            assert len(relevant) == 2 and not relevant[0].query and re.fullmatch(r"docs-proof=docs-proof-[0-9a-f]{32}", relevant[1].query), relevant
         options = public_options | {"MUTANT_HOST": "iyi-docs.web.app", "MUTANT_PATH": "/current"}
-        result, requests = run(**options, MUTANT="store-cached")
-        relevant = [urlsplit(entry["url"]) for entry in requests
-                    if urlsplit(entry["url"]).hostname == "iyi-docs.web.app" and urlsplit(entry["url"]).path == "/current"]
-        assert result.returncode == 0, ("cached canonical denial should be refreshed", result.stderr)
-        assert len(relevant) == 2 and not relevant[0].query and re.fullmatch(r"docs-proof=docs-proof-[0-9a-f]{32}", relevant[1].query), relevant
         for mutant in ("store-cached-canonical-unsafe", "store-cached-canonical-noindex",
                        "store-cached-fresh-unsafe", "store-cached-fresh-noindex",
                        "store-cached-fresh-hit", "store-cached-fresh-type", "store-cached-fresh-status"):

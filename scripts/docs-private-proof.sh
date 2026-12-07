@@ -56,6 +56,22 @@ csp=$(header_value content-security-policy) || fail 'Missing or duplicate Docs C
 nosniff=$(header_value x-content-type-options) || fail 'Missing or duplicate Docs nosniff header.'
 [[ "$nosniff" == nosniff ]] || fail 'Docs nosniff header is invalid.'
 grep -Fq '<h1 class="docs-type-name">Standard library</h1>' "$tmp/body" || fail 'Docs standard library index is missing.'
+grep -Fq 'in 17 groups' "$tmp/body" || fail 'Docs standard library index is missing its groups.'
+grep -Fq 'Text and strings' "$tmp/body" || fail 'Docs standard library index is missing its categories.'
+
+fetch /browse 200
+content_type /browse text/html
+grep -Fq '<h1 class="docs-type-name">Browse documentation</h1>' "$tmp/body" || fail 'Docs browse page is missing.'
+grep -Fq 'in 17 groups' "$tmp/body" || fail 'Docs browse page is missing its groups.'
+
+fetch /packages 200
+content_type /packages text/html
+grep -Fq 'No community packages are documented here yet.' "$tmp/body" || fail 'Docs packages page is missing its empty state.'
+
+fetch '/search?q=json' 200
+content_type /search text/html
+grep -Fq '<h1 class="docs-type-name">Search documentation</h1>' "$tmp/body" || fail 'Docs search page is missing.'
+grep -Fq 'href="/std/json"' "$tmp/body" || fail 'Docs search did not find the JSON module.'
 
 fetch /std/json 200
 content_type /std/json text/html

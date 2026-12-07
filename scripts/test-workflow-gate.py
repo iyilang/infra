@@ -39,39 +39,86 @@ def step(body, name):
 
 def public_release_contract(body):
     gate = step(body, "Read the Try and Guides public gate")
+    closed = step(body, "Close Try and Guides to anonymous callers before deploy")
+    unpin = step(body, "Release Try traffic pins")
+    begin = step(body, "Pin Try traffic")
+    staged = step(body, "Stage Try release candidates")
+    previews = step(body, "Prove private Try previews")
+    runner = step(body, "Release Try runner")
+    front = step(body, "Release Try front")
+    guides = step(body, "Release Guides")
+    commit = step(body, "Commit Try release")
     opened = step(body, "Open Try and Guides to anonymous callers")
     smoked = step(body, "Smoke anonymous Try and Guides")
-    expected_if = "if: ${{ success() && steps.public_gate.outputs.public == 'true' }}"
+    reconcile = step(body, "Reconcile and classify Try release")
+    plan_step = step(body, "Create and check plan")
+    audiences = step(body, "Read Try proof audiences")
+    compat_match = re.search(
+        r"(?ms)^      - uses: google-github-actions/auth@[^\n]+\n"
+        r"        id: try_compat_auth\n(.*?)(?=^      - (?:name|uses):|\Z)", body)
+    compat = compat_match.group(1) if compat_match else ""
+    expected_if = ("if: ${{ success() && steps.public_gate.outputs.public == 'true' && "
+                   "steps.try_release.outputs.mode != 'zero-downtime' }}")
+    zd_if = "if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}"
+    closed_if = "if: ${{ steps.try_release.outputs.mode != 'zero-downtime' }}"
     reads = re.findall(r"(?m)^\s*public=\$\(jq -r '\.public' ([^)]+)\)$", gate)
     schema = "jq -e 'keys == [\"public\"] and (.public | type == \"boolean\")' deploy/try-guides.json"
     names = (
-        "Resolve pinned image digests",
-        "Close Try and Guides to anonymous callers before deploy",
-        "Apply checked plan",
-        "Prove private Try previews",
-        "Deploy Hosting",
-        "Run configured ingestion jobs",
-        "Smoke deployed services",
-        "Limit retained Hosting versions",
-        "Provision newsletter database credential",
-        "Open Try and Guides to anonymous callers",
-        "Smoke anonymous Try and Guides",
-        "Close Try after failed or cancelled release",
+        "Resolve pinned image digests", "Read the Docs public gate",
+        "Reconcile and classify Try release", "Close Try and Guides to anonymous callers before deploy",
+        "Release Try traffic pins", "Pin Try traffic", "Create and check plan",
+        "Verify live runner recovery", "Apply checked plan", "Stage Try release candidates",
+        "Read Try proof audiences", "Prove private Try previews", "Release Try runner",
+        "Release Try front", "Release Guides", "Commit Try release",
+        "Read Docs proof audience", "Prove private Docs", "Deploy Hosting",
+        "Run configured ingestion jobs", "Smoke deployed services", "Limit retained Hosting versions",
+        "Provision newsletter database credential", "Open Try and Guides to anonymous callers",
+        "Smoke anonymous Try and Guides", "Recover Try release after failed or cancelled run",
     )
     positions = [body.find(f"      - name: {name}\n") for name in names]
-    return (
-        "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"] and
-        'TF_VAR_custom_domains_enabled' in gate and 'deploy/custom-domains.json' in gate and
-        'bash scripts/public-bases.sh)' in gate and 'bash scripts/public-bases.sh active' in gate and
-        "stoop run --allow-network -- terraform -chdir=terraform test" in validate and "stoop run -- python3 scripts/test-public-bases.py" in validate and
-        "scripts/public-bases.sh" in validate and
-        expected_if in opened and expected_if in smoked and
+    main_tip = 'bash scripts/main-tip.sh --require "$GITHUB_SHA"'
+    return all((
+        "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"],
+        "TF_VAR_custom_domains_enabled" in gate and "deploy/custom-domains.json" in gate,
+        "bash scripts/public-bases.sh)" in gate and "bash scripts/public-bases.sh active" in gate,
+        "stoop run --allow-network -- terraform -chdir=terraform test" in validate,
+        "stoop run -- python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
+        all(position >= 0 for position in positions) and positions == sorted(positions),
+        "id: try_release" in reconcile and "python3 scripts/try-rollout.py reconcile --verdict" in reconcile,
+        "python3 scripts/try-rollout.py classify" in reconcile,
+        closed_if in closed and closed_if in unpin and "python3 scripts/try-rollout.py unpin" in unpin,
+        all(zd_if in item for item in (begin, staged, runner, front, guides, commit)),
+        "python3 scripts/try-rollout.py begin" in begin and "python3 scripts/try-rollout.py stage" in staged,
+        "python3 scripts/try-rollout.py release iyi-try-runner" in runner,
+        "python3 scripts/try-rollout.py release iyi-try" in front,
+        "python3 scripts/try-rollout.py release iyi-guides" in guides,
+        commit.find("bash scripts/try-public.sh smoke") >= 0 and
+        commit.find("bash scripts/try-public.sh smoke") < commit.find("python3 scripts/try-rollout.py commit"),
+        all(main_tip in item and "GH_TOKEN: ${{ github.token }}" in item
+            for item in (reconcile, closed, unpin, begin, staged, runner)),
+        reconcile.count(main_tip) == 2 and reconcile.find(main_tip) <
+        reconcile.find("python3 scripts/try-rollout.py reconcile --verdict") <
+        reconcile.rfind(main_tip) < reconcile.find("bash scripts/try-quarantine.sh"),
+        all(main_tip not in item and "main-tip.sh" not in item for item in (front, guides, commit)),
+        "steps.try_release.outputs.mode != 'zero-downtime'" in previews and
+        "bash scripts/try-private-proof.sh" in previews,
+        "IYI_TRY_MODE: ${{ steps.try_release.outputs.mode }}" in plan_step and
+        "zero-downtime) traffic=pinned ;;" in plan_step and "closed|disabled) traffic=any ;;" in plan_step and
+        'python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json" --try-traffic "$traffic"' in plan_step,
+        expected_if in opened and expected_if in smoked,
         "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in opened and
-        "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in smoked and
-        "run: bash scripts/try-public.sh open" in opened and
-        "run: bash scripts/try-public.sh smoke" in smoked and
-        all(position >= 0 for position in positions) and positions == sorted(positions)
-    )
+        "IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}" in smoked,
+        "run: bash scripts/try-public.sh open" in opened and "run: bash scripts/try-public.sh smoke" in smoked,
+        "try_mode: ${{ steps.try_release.outputs.mode }}" in body,
+        "IYI_TRY_MODE: ${{ steps.try_release.outputs.mode }}" in audiences and
+        'if [[ "$IYI_TRY_MODE" == zero-downtime ]]; then' in audiences and
+        "gcloud run services describe iyi-try-proof" in audiences and "proof=%s" in audiences,
+        zd_if in compat and "id_token_audience: ${{ steps.try_audiences.outputs.proof }}" in compat and
+        "id_token_include_email: true" in compat and
+        body.find("      - name: Read Try proof audiences") < body.find("        id: try_compat_auth") <
+        body.find("      - name: Release Try runner"),
+        "IYI_TRY_COMPAT_TOKEN: ${{ steps.try_compat_auth.outputs.id_token }}" in runner,
+    ))
 
 
 validate = job("validate")
@@ -105,7 +152,7 @@ def validation_stoop_contract(body):
             "test-terraform-state.py", "test-newsletter-credential.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
             "test-try-compat-proof.py", "test-try-live-smoke.py",
-            "test-measure-try-platform.py", "test-try-recover.py",
+            "test-try-recover.py",
         )],
         "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
     ]
@@ -357,109 +404,6 @@ require(all(position >= 0 for position in proof_positions) and proof_positions =
         "Try must be quarantined, privately deployed and proven before other Hosting deploys")
 require(public_release_contract(apply), "public gate, success conditions, or proof order is unsafe")
 
-def token_argv_safe(body):
-    run_lines, in_run = [], False
-    for line in body.splitlines():
-        if line.startswith("        run:"):
-            in_run = line.endswith("|")
-            run_lines.append(line)
-        elif in_run and line.startswith("          "):
-            run_lines.append(line)
-        else:
-            in_run = False
-    commands = "\n".join(run_lines)
-    return not any(token in commands for token in (
-        "IYI_MEASURE_TAG_TOKEN", "IYI_MEASURE_SERVICE_TOKEN", ".outputs.id_token"))
-
-
-def token_argv_replay(body):
-    proof = step(body, "Measure public probe")
-    match = re.search(r"(?m)^        run: (.+)$", proof)
-    if not match:
-        return False
-    with tempfile.TemporaryDirectory() as directory:
-        executable = Path(directory) / "python3"
-        executable.write_text('#!/bin/bash\nfor arg in "$@"; do [[ "$arg" != *sensitive-canary* ]] || exit 19; done\n', encoding="utf-8")
-        executable.chmod(0o755)
-        env = os.environ | {"PATH": directory + ":" + os.environ["PATH"],
-                            "IYI_MEASURE_TAG_TOKEN": "tag-sensitive-canary",
-                            "IYI_MEASURE_SERVICE_TOKEN": "service-sensitive-canary"}
-        result = subprocess.run(["bash", "-e", "-c", match.group(1)], env=env, capture_output=True, text=True)
-        return result.returncode == 0
-
-
-def measurement_contract(body, measurement):
-    apply_names = ("Pin Try platform probes", "Create and check plan", "Perturb Try platform probes",
-                   "Apply checked plan", "Open Try and Guides to anonymous callers")
-    positions = [body.find(f"      - name: {name}\n") for name in apply_names]
-    if any(position < 0 for position in positions) or positions != sorted(positions):
-        return False
-    pin, perturb = (step(body, name) for name in ("Pin Try platform probes", "Perturb Try platform probes"))
-    names = ("Observe and restore Try platform probes", "Measure public probe",
-             "Prepare Try platform measurement artifact", "Upload Try platform measurements",
-             "Restore Try platform probes")
-    positions = [measurement.find(f"      - name: {name}\n") for name in names]
-    if any(position < 0 for position in positions) or positions != sorted(positions):
-        return False
-    observe, public, report, upload, restore = (step(measurement, name) for name in names)
-    return all((
-        body.count("scripts/measure-try-platform.py") == 2,
-        "if: ${{ hashFiles('deploy/try-measure.json') != '' }}" in pin,
-        "steps.measure_pin.outputs.run == 'true'" in perturb and "steps.measure_pin.outcome == 'success'" in perturb,
-        all("continue-on-error: true" in part and "timeout-minutes: 2" in part for part in (pin, perturb)),
-        "id: measure_reopen" in step(body, "Open Try and Guides to anonymous callers"),
-        "needs: [apply]" in measurement and "needs.apply.outputs.measure_run == 'true'" in measurement,
-        "measure_public_old: ${{ steps.measure_pin.outputs.public_old }}" in body,
-        "IYI_MEASURE_PUBLIC_OLD: ${{ needs.apply.outputs.measure_public_old }}" in measurement,
-        "timeout-minutes: 20" in measurement,
-        "needs.apply.result == 'success' && needs.apply.outputs.measure_reopen == 'success'" in measurement,
-        "needs.apply.outputs.measure_pin_outcome == 'success'" in measurement,
-        "needs.apply.result == 'success' && 'iyi-terraform-apply' || format('iyi-measure-cleanup-{0}', github.run_id)" in measurement,
-        "id-token: write" in measurement,
-        "python3 scripts/measure-try-platform.py observe" in observe and
-        "python3 scripts/measure-try-platform.py restore" in observe and "if: ${{ always() }}" in observe,
-        "env.IYI_MEASURE_EXPECT_RESULTS == 'true'" in public and "always()" in public,
-        all("continue-on-error: true" in part for part in (observe, public, report, upload)),
-        all(name not in measurement for name in ("Measure internal probe", "Prepare private proof measurement",
-                                                  "Measure Try proof audiences")),
-        "path: ${{ runner.temp }}/iyi-try-measure-results.json" in upload,
-        all(f"steps.{name}.outcome" in restore for name in
-            ("measure_observe", "measure_public", "measure_report", "measure_upload")),
-        all(name in restore for name in ("needs.apply.outputs.measure_pin_outcome",
-                                         "needs.apply.outputs.measure_perturb_outcome")),
-        "if: ${{ always() }}" in restore and "continue-on-error: true" not in restore,
-        measurement.rstrip().endswith("run: python3 scripts/measure-try-platform.py finish"),
-        token_argv_safe(measurement),
-    ))
-
-
-measurement = job("measure")
-require(measurement_contract(apply, measurement), "measurement must be bounded, isolated, gated, and restored")
-for target, old, new in (
-    ("apply", "hashFiles('deploy/try-measure.json') != ''", "true"),
-    ("apply", "steps.measure_pin.outcome == 'success'", "true"),
-    ("apply", "timeout-minutes: 2", "timeout-minutes: 30"),
-    ("apply", "measure_public_old: ${{ steps.measure_pin.outputs.public_old }}",
-     "measure_public_old: missing"),
-    ("measure", "IYI_MEASURE_PUBLIC_OLD: ${{ needs.apply.outputs.measure_public_old }}",
-     "IYI_MEASURE_PUBLIC_OLD: missing"),
-    ("measure", "timeout-minutes: 20", "timeout-minutes: 90"),
-    ("measure", "needs.apply.outputs.measure_run == 'true'", "true"),
-    ("measure", "public:${{ steps.measure_public.outcome }}", "public:success"),
-    ("measure", "if: ${{ always() }}\n        env:\n          IYI_MEASURE_STEP_OUTCOMES:",
-     "if: ${{ success() }}\n        env:\n          IYI_MEASURE_STEP_OUTCOMES:"),
-    ("measure", "run: python3 scripts/measure-try-platform.py measure_public\n",
-     'run: python3 scripts/measure-try-platform.py measure_public "$IYI_MEASURE_TAG_TOKEN"\n'),
-):
-    original = apply if target == "apply" else measurement
-    mutant = original.replace(old, new, 1)
-    require(mutant != original and not measurement_contract(mutant if target == "apply" else apply,
-                                                            mutant if target == "measure" else measurement),
-            f"measurement workflow must reject {old}")
-token_mutant = measurement.replace("run: python3 scripts/measure-try-platform.py measure_public\n",
-                                   'run: python3 scripts/measure-try-platform.py measure_public "$IYI_MEASURE_TAG_TOKEN"\n', 1)
-require(token_argv_replay(measurement) and not token_argv_replay(token_mutant),
-        "workflow replay must reject a token expanded into process arguments")
 
 # Exercise the actual workflow step with both valid gate states and bad inputs.
 gate_step = step(apply, "Read the Try and Guides public gate")
@@ -593,8 +537,9 @@ require(bad_gate != apply and not public_release_contract(bad_gate),
         "a gate that validates one file and reads another must be refused")
 print("mutation refused: gate reads a different file")
 
-safe_if = "if: ${{ success() && steps.public_gate.outputs.public == 'true' }}"
-bad_condition = apply.replace(safe_if, "if: ${{ always() && steps.public_gate.outputs.public == 'true' }}", 1)
+safe_if = ("if: ${{ success() && steps.public_gate.outputs.public == 'true' && "
+           "steps.try_release.outputs.mode != 'zero-downtime' }}")
+bad_condition = apply.replace(safe_if, safe_if.replace("success()", "always()"), 1)
 require(bad_condition != apply and not public_release_contract(bad_condition),
         "an open step that can run after failure must be refused")
 print("mutation refused: open runs after failed proof")
@@ -626,17 +571,17 @@ recovery_guard = ("always() && github.repository == 'iyilang/infra' && github.ev
 
 
 def recovery_contract(body):
+    recovery = step(body, "Recover Try release after failed apply")
     return (
         guard(body) == recovery_guard and "needs: [validate, build, apply]" in body and
         "group: iyi-terraform-apply" in body and "queue: max" in body and
         "cancel-in-progress: false" in body and "TF_VAR_try_accounts_ready: 'true'" in body and
+        "IYI_TRY_MODE: ${{ needs.apply.outputs.try_mode }}" in body and
         job_permissions(body) == {"contents": "read", "id-token": "write"} and
-        "bash scripts/try-quarantine.sh" in step(body, "Close Try and Guides after failed apply") and
-        'bash scripts/main-tip.sh --require "$GITHUB_SHA"' in step(body, "Admit only current main recovery") and
-        'bash scripts/main-tip.sh --require "$GITHUB_SHA"' in step(body, "Close Try and Guides after failed apply") and
-        body.find("      - name: Admit only current main recovery") <
+        "run: bash scripts/try-recover.sh --job" in recovery and
+        "GH_TOKEN: ${{ github.token }}" in recovery and "main-tip.sh" not in body and
         body.find("      - uses: google-github-actions/auth@") <
-        body.find("      - name: Close Try and Guides after failed apply")
+        body.find("      - name: Recover Try release after failed apply")
     )
 
 
@@ -710,10 +655,12 @@ containment_if = ("if: ${{ always() && (failure() || cancelled()) && "
 
 def containment_contract(body):
     auth = re.findall(r"(?ms)^      - uses: google-github-actions/auth@.*?(?=^      - (?:name|uses):|\Z)", body)
-    close = step(body, "Close Try after failed or cancelled release")
-    return bool(auth and containment_if in auth[-1] and containment_if in close and
-                "run: bash scripts/try-quarantine.sh" in close and
-                body.rstrip().endswith("run: bash scripts/try-quarantine.sh"))
+    recovery = step(body, "Recover Try release after failed or cancelled run")
+    return bool(auth and containment_if in auth[-1] and containment_if in recovery and
+                "IYI_TRY_MODE: ${{ steps.try_release.outputs.mode }}" in recovery and
+                "GH_TOKEN: ${{ github.token }}" in recovery and
+                "run: bash scripts/try-recover.sh" in recovery and "main-tip.sh" not in recovery and
+                body.rstrip().endswith("run: bash scripts/try-recover.sh"))
 
 
 require(containment_contract(apply), "final authentication and containment must cover failed and cancelled runs")
@@ -778,7 +725,7 @@ for values, expected in (
 
 
 STATUS = re.compile(r"\b(?:success|failure|cancelled|always)\(\)")
-REFERENCE = re.compile(r"\bhashFiles\('deploy/try-measure\.json'\)|\b(?:success|failure|cancelled|always)\(\)|\b(?:env|steps|github|needs)\.[A-Za-z0-9_.-]+|\b[A-Za-z]+\(")
+REFERENCE = re.compile(r"\b(?:success|failure|cancelled|always)\(\)|\b(?:env|steps|github|needs)\.[A-Za-z0-9_.-]+|\b[A-Za-z]+\(")
 
 
 def step_condition(expression, values):
@@ -817,15 +764,14 @@ def step_condition(expression, values):
 
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true",
-                 try_ready="true", outputs_on_failure=(), measure="true", measure_file="present"):
+                 try_ready="true", outputs_on_failure=(), mode="closed"):
     """Replay actual YAML step guards and outcome masking with injected step results."""
     failed, outcomes, outputs, ran = False, {}, {}, []
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
         "public_gate": {"public": public},
         "docs_gate": {"public": "false"},
-        "measure_pin": {"run": measure, "old": "probe-old", "before_latest": "probe-old"},
-        "measure_perturb": {"plan_ok": "true", "tagged": "true"},
+        "try_release": {"mode": mode, "quarantine": "false" if mode == "zero-downtime" else "true"},
         "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
         "docs_proof_auth": {"id_token": "fake-token"},
     }
@@ -840,7 +786,6 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         values = {"success()": not failed, "failure()": failed, "cancelled()": False, "always()": True}
         values.update({f"env.{key}": value for key, value in env.items()})
         values.update({f"steps.{key}.outcome": value for key, value in outcomes.items()})
-        values["hashFiles('deploy/try-measure.json')"] = measure_file
         for key, items in produced.items():
             values.setdefault(f"steps.{key}.outcome", "skipped")
             for item in items:
@@ -877,7 +822,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
 
 
 OPEN = "Open Try and Guides to anonymous callers"
-CLOSE = "Close Try after failed or cancelled release"
+CLOSE = "Recover Try release after failed or cancelled run"
 
 
 def replay(text, failing=(), **kwargs):
@@ -918,55 +863,6 @@ def scenarios_hold(text):
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
 
-def replay_measure(body, failing=(), *, expect="true"):
-    failed, outcomes, ran = False, {}, []
-    produced = ("measure_observe", "measure_public", "measure_report", "measure_upload")
-    mapped = re.findall(r":\$\{\{ steps\.([a-z_]+)\.outcome \}\}", step(body, "Restore Try platform probes"))
-    blocks = re.findall(r"(?ms)^      - (.*?)(?=^      - |\Z)", body.split("\n    steps:\n", 1)[1])
-    for block in blocks:
-        name = re.search(r"(?m)^(?:name|uses): (.+)$", block).group(1)
-        ident = re.search(r"(?m)^        id: (\S+)$", block)
-        ident = ident.group(1) if ident else None
-        guards = re.findall(r"(?m)^        if: \$\{\{ (.*) \}\}$", block)
-        masked = re.findall(r"(?m)^        continue-on-error: (\S+)$", block)
-        values = {"success()": not failed, "failure()": failed, "cancelled()": False, "always()": True,
-                  "env.IYI_MEASURE_EXPECT_RESULTS": expect}
-        values.update({f"steps.{key}.outcome": outcomes.get(key, "skipped") for key in produced})
-        if not (step_condition(guards[0], values) if guards else not failed):
-            if ident:
-                outcomes[ident] = "skipped"
-            continue
-        ran.append(name)
-        outcome = "failure" if name in failing or ident in failing else "success"
-        if ident == "measure_restore" and any(outcomes.get(key) == "failure" for key in mapped):
-            outcome = "failure"
-        if ident:
-            outcomes[ident] = outcome
-        failed = failed or (outcome == "failure" and not masked)
-    return ("failure" if failed else "success"), ran
-
-
-for failure in ("measure_pin", "measure_perturb"):
-    outcome, ran, _ = replay_apply(apply, (failure,))
-    require(outcome == "success" and OPEN in ran, f"measurement preparation affected the release: {failure}")
-for failure in ("measure_observe", "measure_public", "measure_restore"):
-    release, _ = replay(workflow)
-    result, ran = replay_measure(measurement, (failure,))
-    require(release == OK and result == "failure" and "Restore Try platform probes" in ran,
-            f"measurement failure must be red without closing or recovering Try: {failure}")
-missing_verdict = measurement.replace("public:${{ steps.measure_public.outcome }}", "public:success", 1)
-mutant_result, _ = replay_measure(missing_verdict, ("measure_public",))
-require(mutant_result == "success" and not measurement_contract(apply, missing_verdict),
-        "replay must expose a missing measurement failure in the final verdict")
-outcome, ran, _ = replay_apply(apply, ("Apply checked plan",))
-result, measured = replay_measure(measurement, expect="false")
-require(outcome == "failure" and OPEN not in ran and result == "success" and
-        "Restore Try platform probes" in measured and "Measure public probe" not in measured,
-        "failed apply must run cleanup without measuring before reopen")
-for failed, kwargs in ((("measure_pin",), {}), ((), {"measure": "false"}), ((), {"measure_file": ""})):
-    outcome, ran, outputs = replay_apply(apply, failed, **kwargs)
-    require(outcome == "success" and "Perturb Try platform probes" not in ran and
-            outputs.get("measure_run") != "true", "disabled or malformed gate must not admit the measurement job")
 state, output = replay(workflow, ("docs_proof_auth",), outputs_on_failure=("docs_proof_auth",))
 require(state == DOCS_FAILED and output["docs_auth"] == "failure" and output["docs_proof"] == "success",
         "an auth failure remains fatal to Docs even if it wrote a token and the proof succeeded")
@@ -996,3 +892,317 @@ for description, old, new in (
     mutant = workflow.replace(old, new, 1)
     require(mutant != workflow and not scenarios_hold(mutant), f"undetected workflow mutant: {description}")
     print(f"mutation detected: {description}")
+
+
+def no_run_expressions(text):
+    """Check inline and multiline run commands across every job."""
+    run_indent = None
+    for line in text.splitlines():
+        match = re.match(r"^(\s*)run:\s*(.*)$", line)
+        if match:
+            if "${{" in match.group(2):
+                return False
+            run_indent = len(match.group(1)) if match.group(2).startswith(("|", ">")) else None
+        elif run_indent is not None and line.strip():
+            if len(line) - len(line.lstrip()) <= run_indent:
+                run_indent = None
+            elif "${{" in line:
+                return False
+    return True
+
+
+def mode_paths_hold(body):
+    legacy = ("Close Try and Guides to anonymous callers before deploy", "Release Try traffic pins",
+              "Prove private Try previews", OPEN, "Smoke anonymous Try and Guides")
+    staged = ("Pin Try traffic", "Stage Try release candidates", "Release Try runner",
+              "Release Try front", "Release Guides", "Commit Try release")
+    for mode in ("closed", "zero-downtime"):
+        result, ran, outputs = replay_apply(body, mode=mode)
+        expected, excluded = (legacy, staged) if mode == "closed" else (staged, legacy)
+        if (result != "success" or outputs.get("try_mode") != mode or
+                any(name not in ran for name in expected) or any(name in ran for name in excluded) or
+                [ran.index(name) for name in expected] != sorted(ran.index(name) for name in expected)):
+            return False
+    return True
+
+
+require(no_run_expressions(workflow), "workflow expressions cannot be interpolated inside shell commands")
+require(mode_paths_hold(apply), "closed and zero-downtime release paths differ from their contracts")
+for mode in ("closed", "zero-downtime"):
+    expected_open = mode == "closed"
+    for failure in ("docs_audience", "docs_proof_auth", "docs_proof"):
+        state, _ = replay(workflow, (failure,), mode=mode)
+        require(state == dict(opened=expected_open, closed=False, apply="success", recovery=False, docs=False),
+                f"Docs failure affected Try in {mode}: {failure}")
+    for failure in ("Apply checked plan", "Deploy Hosting"):
+        state, _ = replay(workflow, (failure,), mode=mode)
+        require(state == TRY_FAILED, f"Try failure skipped recovery in {mode}: {failure}")
+    print(f"replay: {mode} release order and Docs isolation")
+
+
+def changed_step(text, name, old, new):
+    pattern = rf"(?ms)^      - name: {re.escape(name)}\n.*?(?=^      - (?:name|uses):|\Z)"
+    match = re.search(pattern, text)
+    require(match is not None and old in match.group(0), f"mutation anchor missing in {name}: {old}")
+    return text[:match.start()] + match.group(0).replace(old, new, 1) + text[match.end():]
+
+
+def move_before(text, name, target):
+    pattern = rf"(?ms)^      - name: {re.escape(name)}\n.*?(?=^      - (?:name|uses):|\Z)"
+    match = re.search(pattern, text)
+    require(match is not None, f"missing step to move: {name}")
+    block = match.group(0)
+    text = text[:match.start()] + text[match.end():]
+    point = text.find(f"      - name: {target}\n")
+    require(point >= 0, f"missing step target: {target}")
+    return text[:point] + block + text[point:]
+
+
+closed_if = "if: ${{ steps.try_release.outputs.mode != 'zero-downtime' }}"
+open_if = ("if: ${{ success() && steps.public_gate.outputs.public == 'true' && "
+           "steps.try_release.outputs.mode != 'zero-downtime' }}")
+main_tip = 'bash scripts/main-tip.sh --require "$GITHUB_SHA"'
+mutants = []
+for name, guard_text in (
+    ("Close Try and Guides to anonymous callers before deploy", closed_if),
+    (OPEN, open_if), ("Smoke anonymous Try and Guides", open_if),
+):
+    mutant = changed_step(workflow, name, guard_text, "if: ${{ success() }}")
+    mutants.append((f"{name} reachable in zero-downtime mode", mutant))
+    require(not mode_paths_hold(job_in(mutant, "apply")), f"replay missed reachable step: {name}")
+
+for name, target in (
+    ("Create and check plan", "Pin Try traffic"),
+    ("Stage Try release candidates", "Apply checked plan"),
+    ("Release Try front", "Release Try runner"),
+    ("Deploy Hosting", "Commit Try release"),
+    ("Create and check plan", "Release Try traffic pins"),
+    ("Read Docs proof audience", "Prove private Try previews"),
+):
+    mutants.append((f"{name} moved before {target}", move_before(workflow, name, target)))
+mutants.append(("unpin omitted", changed_step(workflow, "Release Try traffic pins",
+                                               "python3 scripts/try-rollout.py unpin", "true")))
+for name in ("Reconcile and classify Try release", "Close Try and Guides to anonymous callers before deploy",
+             "Release Try traffic pins", "Pin Try traffic", "Stage Try release candidates", "Release Try runner"):
+    mutants.append((f"main-tip check removed from {name}", changed_step(workflow, name, main_tip, "true")))
+mutants.append(("main-tip check removed from reconciliation quarantine",
+                changed_step(workflow, "Reconcile and classify Try release",
+                             'if [[ "$quarantine" == true ]]; then\n            ' + main_tip,
+                             'if [[ "$quarantine" == true ]]; then\n            true')))
+for name in ("Release Try front", "Release Guides", "Commit Try release"):
+    block = step(apply, name)
+    run_line = re.search(r"(?m)^        run: (.+)$", block).group(0)
+    replacement = ("        run: |\n          " + main_tip + "\n" +
+                   ("          " + run_line.removeprefix("        run: ") if run_line != "        run: |" else ""))
+    mutants.append((f"main-tip check added to {name}", changed_step(workflow, name, run_line, replacement)))
+for old, new in (("zero-downtime) traffic=pinned", "zero-downtime) traffic=any"),
+                 ("closed|disabled) traffic=any", "closed|disabled) traffic=pinned")):
+    mutants.append((f"wrong plan traffic: {old}", changed_step(workflow, "Create and check plan", old, new)))
+mutants.append(("compatibility token scoped to wrong service",
+                workflow.replace("id_token_audience: ${{ steps.try_audiences.outputs.proof }}",
+                                 "id_token_audience: ${{ steps.try_audiences.outputs.front }}", 1)))
+
+for description, mutant in mutants:
+    require(mutant != workflow and not public_release_contract(job_in(mutant, "apply")),
+            f"undetected rollout mutant: {description}")
+    print(f"mutation detected: {description}")
+
+for name in ("Recover Try release after failed or cancelled run", "Recover Try release after failed apply"):
+    mutant = changed_step(workflow, name, "bash scripts/try-recover.sh", "bash scripts/try-quarantine.sh")
+    contract = containment_contract if name.endswith("cancelled run") else recovery_contract
+    mutated_job = job_in(mutant, "apply" if name.endswith("cancelled run") else "recover-failed-apply")
+    require(not contract(mutated_job), f"recovery helper substitution survived: {name}")
+    print(f"mutation detected: recovery helper removed from {name}")
+    original = "run: bash scripts/try-recover.sh" + (" --job" if name.endswith("failed apply") else "")
+    replacement = "run: |\n          " + main_tip + "\n          bash scripts/try-recover.sh"
+    if name.endswith("failed apply"):
+        replacement += " --job"
+    mutant = changed_step(workflow, name, original, replacement)
+    mutated_job = job_in(mutant, "apply" if name.endswith("cancelled run") else "recover-failed-apply")
+    require(not contract(mutated_job), f"main-tip check must not block owned rollback: {name}")
+    print(f"mutation detected: main-tip check added before {name}")
+
+interpolated = changed_step(workflow, "Release Try front", "release iyi-try",
+                            "release ${{ github.event.head_commit.message }}")
+require(not no_run_expressions(interpolated), "inline workflow interpolation escaped the run check")
+interpolated = changed_step(workflow, "Pin Try traffic", "python3 scripts/try-rollout.py begin",
+                            "echo '${{ github.event.head_commit.message }}'")
+require(not no_run_expressions(interpolated), "multiline workflow interpolation escaped the run check")
+print("mutation detected: workflow expression in inline and multiline commands")
+
+
+def block_script(text):
+    lines = text.splitlines()
+    start = lines.index("        run: |") + 1
+    return "\n".join(line[10:] for line in lines[start:] if line.startswith("          ")) + "\n"
+
+
+def exercise_reconciliation(script, *, flag='{"zero_downtime": false}', status=0,
+                            quarantine=False, reason="no active release", bad_verdict=False):
+    """Execute the workflow shell with a fake driver and the real flag parser."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "deploy").mkdir()
+        (root / "scripts").mkdir()
+        (root / "deploy/try-release.json").write_text(flag, encoding="utf-8")
+        log, output = root / "calls", root / "output"
+        output.write_text("", encoding="utf-8")
+        for name, event in (("main-tip.sh", "main-tip"), ("try-quarantine.sh", "quarantine")):
+            (root / "scripts" / name).write_text(
+                f'#!/bin/bash\nprintf "{event}\\n" >> "$CALLS"\n', encoding="utf-8")
+        (root / "scripts/try-rollout.py").write_text('''\
+import json, os, runpy, sys
+from pathlib import Path
+with open(os.environ["CALLS"], "a", encoding="utf-8") as calls:
+    calls.write(sys.argv[1] + "\\n")
+rollout = runpy.run_path(os.environ["REAL_ROLLOUT"])
+try:
+    enabled = rollout["read_flag"](Path.cwd())
+except Exception:
+    enabled = False
+    status = 1
+    reason = "state unknown"
+    quarantine = False
+else:
+    status = int(os.environ["CASE_STATUS"])
+    reason = os.environ["CASE_REASON"]
+    quarantine = os.environ["CASE_QUARANTINE"] == "true"
+if sys.argv[1] == "reconcile":
+    value = {"quarantine": quarantine, "reason": reason, "unverifiable": ["failed"] if status else []}
+    if os.environ["CASE_BAD_VERDICT"] == "true":
+        value = {"quarantine": "yes"}
+    Path(sys.argv[-1]).write_text(json.dumps(value), encoding="utf-8")
+    sys.exit(status)
+if sys.argv[1] == "classify":
+    mode = "zero-downtime" if enabled else "closed"
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write("mode=" + mode + "\\n")
+    sys.exit(0)
+sys.exit(2)
+''', encoding="utf-8")
+        env = os.environ | {
+            "CALLS": str(log), "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(root),
+            "GITHUB_SHA": "a" * 40, "REAL_ROLLOUT": str(Path("scripts/try-rollout.py").resolve()),
+            "CASE_STATUS": str(status), "CASE_QUARANTINE": str(quarantine).lower(),
+            "CASE_REASON": reason, "CASE_BAD_VERDICT": str(bad_verdict).lower(),
+        }
+        result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env,
+                                capture_output=True, text=True)
+        return result.returncode, log.read_text(encoding="utf-8").splitlines(), output.read_text(encoding="utf-8")
+
+
+reconcile_script = block_script(step(apply, "Reconcile and classify Try release"))
+status, calls, output = exercise_reconciliation(reconcile_script)
+require(status == 0 and calls == ["main-tip", "reconcile", "classify"] and output == "mode=closed\n",
+        "the first closed reconciliation must make no quarantine write")
+status, calls, _ = exercise_reconciliation(reconcile_script, flag='{"zero_downtime": true}', status=1,
+                                            quarantine=True, reason="rollback incomplete")
+require(status == 1 and calls == ["main-tip", "reconcile", "main-tip", "quarantine"],
+        "a failed rollback's quarantine verdict must be consumed before refusing")
+discarded = reconcile_script.replace(' || status=$?', '', 1)
+status, calls, _ = exercise_reconciliation(discarded, flag='{"zero_downtime": true}', status=1,
+                                          quarantine=True, reason="rollback incomplete")
+require(status != 0 and "quarantine" not in calls, "the discarded-verdict mutant must expose the omission")
+print("mutation detected: failed reconciliation exits before consuming its quarantine verdict")
+status, calls, output = exercise_reconciliation(reconcile_script, status=1, quarantine=False,
+                                                reason="rollback unverifiable")
+require(status == 0 and calls == ["main-tip", "reconcile", "main-tip", "quarantine", "classify"] and
+        output == "mode=closed\n", "a disabled flag must quarantine before closed convergence")
+for flag, reason, bad_verdict in (
+    ('{"zero_downtime": true}', "rollback unverifiable", False),
+    ('{"zero_downtime": false}', "state unknown", False),
+    ('{"zero_downtime": false}', "rollback incomplete", True),
+    ('{"zero_downtime": "true"}', "no active release", False),
+    ('{"zero_downtime": false, "zero_downtime": true}', "no active release", False),
+):
+    status, calls, _ = exercise_reconciliation(reconcile_script, flag=flag, status=1,
+                                              reason=reason, bad_verdict=bad_verdict)
+    require(status != 0 and "classify" not in calls, f"unsafe reconciliation continued: {flag}, {reason}")
+
+
+def exercise_plan(script, mode):
+    """Execute the actual plan shell with fake Terraform and policy commands."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "bin").mkdir()
+        (root / "bin/terraform").write_text('#!/bin/bash\nprintf "{}\\n"\n', encoding="utf-8")
+        (root / "bin/python3").write_text(
+            '#!/bin/bash\nprintf "%s\\n" "$@" > "$CALLS"\n', encoding="utf-8")
+        for name in ("terraform", "python3"):
+            (root / "bin" / name).chmod(0o755)
+        env = os.environ | {"PATH": str(root / "bin") + os.pathsep + os.environ["PATH"],
+                            "RUNNER_TEMP": str(root), "CALLS": str(root / "calls"),
+                            "IYI_TRY_MODE": mode}
+        result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, env=env,
+                                capture_output=True, text=True)
+        calls = (root / "calls").read_text(encoding="utf-8").splitlines() if (root / "calls").exists() else []
+        return result.returncode, calls
+
+
+plan_script = block_script(step(apply, "Create and check plan"))
+for mode, expected in (("closed", "any"), ("disabled", "any"), ("zero-downtime", "pinned")):
+    status, args = exercise_plan(plan_script, mode)
+    require(status == 0 and args[-2:] == ["--try-traffic", expected],
+            f"incorrect plan traffic argument in {mode}: {args}")
+status, args = exercise_plan(plan_script, "unknown")
+require(status != 0 and not args, "an unknown mode must fail before the plan gate")
+bad_plan = plan_script.replace("zero-downtime) traffic=pinned", "zero-downtime) traffic=any", 1)
+require(exercise_plan(bad_plan, "zero-downtime")[1][-1] != "pinned",
+        "plan argument replay must expose an incorrect zero-downtime mapping")
+print("mutation detected: the plan receives the wrong traffic mode")
+
+
+def read_flag_test():
+    import runpy
+    driver = runpy.run_path("scripts/try-rollout.py")
+    fixture = runpy.run_path("scripts/test-try-rollout.py")
+    require(Path("deploy/try-release.json").read_text(encoding="utf-8").strip() == '{"zero_downtime": false}',
+            "the committed zero-downtime flag must remain exactly false")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "deploy").mkdir()
+        flag = root / "deploy/try-release.json"
+        flag.write_text('{"zero_downtime": true}', encoding="utf-8")
+        require(driver["read_flag"](root) is True and
+                flag.read_text(encoding="utf-8").strip() != '{"zero_downtime": false}',
+                "a true-default mutant must violate the committed false flag")
+        print("mutation detected: release flag defaults to true")
+        for value in ('{}', '{"zero_downtime": "false"}', '{"zero_downtime": 0}',
+                      '{"zero_downtime": false, "other": false}',
+                      '{"zero_downtime": false, "zero_downtime": true}', '{'):
+            flag.write_text(value, encoding="utf-8")
+            try:
+                driver["read_flag"](root)
+            except Exception:
+                pass
+            else:
+                raise SystemExit(f"malformed release flag accepted: {value}")
+        flag.write_text('{"zero_downtime": false}', encoding="utf-8")
+        cloud = fixture["FakeCloud"]()
+        for name in driver["FRONTS"]:
+            cloud.policies[name] = {"bindings": []}
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
+               "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+               "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": "a" * 40,
+               "IYI_PROJECT_ID": "iyi-lang", "IYI_TRY_PUBLIC": "true",
+               "TF_VAR_try_accounts_ready": "true"}
+        rollout = fixture["r"].Rollout(cloud, env, root)
+        require(rollout.reconcile() == fixture["r"].verdict(reason="no active release") and
+                rollout.classify() == ("closed", True), "initial closed classification is wrong")
+        rollout.unpin()
+        require(not cloud.calls and fixture["r"].ACTIVE not in cloud.objects,
+                "initial reconciliation and unpin must not mutate state or create active.json")
+        source = Path("scripts/try-rollout.py").read_text(encoding="utf-8")
+        old = ' or type(value["zero_downtime"]) is not bool'
+        mutant = source.replace(old, "", 1)
+        require(mutant != source, "flag mutation did not alter the parser")
+        mutant_path = root / "mutant.py"
+        mutant_path.write_text(mutant, encoding="utf-8")
+        flag.write_text('{"zero_downtime": "false"}', encoding="utf-8")
+        require(runpy.run_path(str(mutant_path))["read_flag"](root) == "false",
+                "flag mutant did not demonstrate the invalid value being accepted")
+    print("replay: flag false reconciles and unpins without writes or active.json")
+    print("mutation detected: malformed release flag accepted")
+
+
+read_flag_test()

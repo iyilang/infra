@@ -2,6 +2,7 @@
 """Exercise the private and public Docs proofs against controlled HTTP responses."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,6 +29,7 @@ from urllib.parse import urlsplit
 args = sys.argv[1:]
 url = args[-1]
 path = urlsplit(url).path
+query = urlsplit(url).query
 auth = "--config" in args
 public = os.environ.get("IYI_DOCS_PROOF_MODE", "private") == "public"
 host = urlsplit(url).hostname
@@ -43,6 +45,8 @@ if host == "firebasehosting.googleapis.com":
 if auth and config != 'header = "Authorization: Bearer proof-token"\\n':
     sys.exit(2)
 if not auth and not public and ("Cache-Control: no-cache" not in args or "Pragma: no-cache" not in args or "?docs-private-proof=" not in url):
+    sys.exit(2)
+if public and ("Cache-Control: no-cache" not in args or "Pragma: no-cache" not in args):
     sys.exit(2)
 mutant = os.environ.get("MUTANT", "")
 if public and auth:
@@ -71,8 +75,8 @@ body = ""
 if not auth and not public:
     status = 403
     if mutant == "anonymous-open": status = 200
-    if mutant == "anonymous-cache-age": headers["Age"] = "9"
-    if mutant == "anonymous-cache-hit": headers["X-Cache"] = "HIT"
+    if mutant in ("anonymous-cache-age", "anonymous-cache-age-nospace"): headers["Age"] = "9"
+    if mutant in ("anonymous-cache-hit", "anonymous-cache-hit-nospace"): headers["X-Cache"] = "HIT"
 elif path == "/health":
     body = "broken" if mutant == "health" else "ok"
 elif path == "/":
@@ -135,11 +139,11 @@ elif path == "/docs-assets/docs.css":
 else:
     status = 404
     body = renderer_404(path[1:])
-    if path == "/docs-proof-absent":
-        if mutant == "control-not-renderer": body = "<html>Not Found</html>"
+    if path.startswith("/docs-proof-"):
+        if mutant == "control-not-renderer": body = "<html>secret-probe::error::untrusted-body</html>"
         if mutant == "control-status": status = 200
         if mutant == "control-type": headers["Content-Type"] = "application/json"
-        if mutant == "control-extra-token": body = body.replace("</body>", "docs-proof-absent</body>")
+        if mutant == "control-extra-token": body = body.replace("</body>", path[1:] + "</body>")
         if mutant == "control-extra-byte": body += "x"
     if path in store:
         kind = {"/current": "current", "/" + record: "record", "/" + export: "export"}.get(path, "index")
@@ -149,9 +153,12 @@ else:
         if mutant == "mixed-" + kind: body += store[path]
         if mutant == "mixed-inside-" + kind: body = body.replace("</body>", store[path] + "</body>")
         if mutant == "detail-" + kind: body = body.replace("No module at", "No standard library module at")
+        if mutant == "diagnostic-store-body" and path == "/current": body += "secret-probe::error::untrusted-body"
 if public and host in ("iyi-docs.web.app", "iyi-docs.firebaseapp.com", "docs.iyi.dev"):
     headers["X-Robots-Tag"] = "noindex, nofollow"
-    target = host == os.environ.get("MUTANT_HOST", "iyi-docs.web.app") and path == os.environ.get("MUTANT_PATH", "/std")
+    wanted = os.environ.get("MUTANT_PATH", "/std")
+    target = host == os.environ.get("MUTANT_HOST", "iyi-docs.web.app") and (
+        path == wanted or (wanted == "@control" and path.startswith("/docs-proof-")))
     if target and mutant == "robots-invalid": headers["X-Robots-Tag"] = "index, x-noindex"
     if target and mutant == "robots-scoped": headers["X-Robots-Tag"] = "googlebot: noindex, nofollow"
     if target and mutant == "robots-late-scope": headers["X-Robots-Tag"] = "nofollow, googlebot: follow, noindex"
@@ -160,7 +167,39 @@ if public and host in ("iyi-docs.web.app", "iyi-docs.firebaseapp.com", "docs.iyi
     if target and mutant == "redirect" and not ({"-L", "--location", "--location-trusted"} & set(args)):
         status = 302
         headers["Location"] = "https://elsewhere.example/"
+    if target and mutant in ("cache-age", "cache-age-nospace"): headers["Age"] = "9"
+    if target and mutant in ("cache-hit", "cache-hit-nospace"): headers["X-Cache"] = "HIT"
+    if target and mutant in ("cache-proxy-hit", "cache-proxy-hit-nospace"): headers["X-Proxy-Cache"] = "HIT"
+    if target and mutant in ("cache-miss", "cache-miss-nospace"):
+        headers["Age"] = "0"
+        headers["X-Cache"] = "MISS"
+    if target and path in store and mutant.startswith("store-cached"):
+        if not query:
+            headers["X-Cache"] = "HIT"
+            if mutant == "store-cached-canonical-unsafe": body = store[path]
+            if mutant == "store-cached-canonical-noindex": headers.pop("X-Robots-Tag")
+        else:
+            if mutant == "store-cached-fresh-unsafe": body = store[path]
+            if mutant == "store-cached-fresh-noindex": headers.pop("X-Robots-Tag")
+            if mutant == "store-cached-fresh-hit": headers["X-Cache"] = "HIT"
+            if mutant == "store-cached-fresh-type": headers["Content-Type"] = "application/json"
+            if mutant == "store-cached-fresh-status": status = 200
+    if host == "iyi-docs.web.app" and path == "/docs-proof-absent":
+        headers.pop("X-Robots-Tag")
+        headers["Age"] = "900"
+        headers["X-Cache"] = "HIT"
+        body = "<html>Stale Hosting 404</html>"
+if mutant == "diagnostic-redirect" and auth and path == "/std":
+    status = 302
+    headers["Location"] = "https://elsewhere.example/?token=secret-probe::error::redirect"
+    headers["Cache-Control"] = "secret-probe::warning::header"
+    headers["X-Cache"] = "MISS secret-probe::error::cache"
+if mutant == "diagnostic-content-type" and auth and path == "/std":
+    headers["Content-Type"] = "secret-probe::error::content-type"
 header_text = 'HTTP/1.1 ' + str(status) + ' Status\\r\\n' + ''.join(k + ': ' + v + '\\r\\n' for k, v in headers.items())
+if mutant.endswith("-nospace"):
+    for name in ("Age", "X-Cache", "X-Proxy-Cache"):
+        header_text = header_text.replace(name + ": ", name + ":")
 if mutant == "duplicate-csp" and path == "/std": header_text += 'Content-Security-Policy: default-src *\\r\\n'
 Path(args[args.index("--dump-header") + 1]).write_bytes((header_text + '\\r\\n').encode())
 Path(args[args.index("--output") + 1]).write_text(body, encoding="utf-8")
@@ -194,6 +233,59 @@ echo domain-test-token
 
     public_options = {"IYI_DOCS_PROOF_MODE": "public", "IYI_DOCS_PROOF_TOKEN": "",
                       "TF_VAR_custom_domains_enabled": "false"}
+
+    def check_safe_diagnostics():
+        for mutant in ("diagnostic-redirect", "diagnostic-content-type"):
+            result, _ = run(MUTANT=mutant)
+            output = result.stdout + result.stderr
+            assert result.returncode != 0 and "Docs response:" in output, (mutant, output)
+            assert "secret-probe" not in output and "::error::" not in output and "::warning::" not in output, (mutant, output)
+            if mutant == "diagnostic-redirect":
+                assert "Docs redirect location: present." in output, output
+
+    def check_no_space_cache_headers():
+        for mutant in ("cache-age-nospace", "cache-hit-nospace", "cache-proxy-hit-nospace"):
+            result, _ = run(**public_options, MUTANT=mutant, MUTANT_PATH="@control")
+            assert result.returncode != 0 and "may have been cached" in result.stderr, (mutant, result.stderr)
+        for mutant in ("anonymous-cache-age-nospace", "anonymous-cache-hit-nospace"):
+            result, _ = run(MUTANT=mutant)
+            assert result.returncode != 0 and "Anonymous Docs refusal may have been cached" in result.stderr, (mutant, result.stderr)
+        result, _ = run(**public_options, MUTANT="cache-miss-nospace", MUTANT_PATH="@control")
+        assert result.returncode == 0, ("valid no-space cache fields rejected", result.stderr)
+
+    def check_cached_store_paths():
+        for object_path in STORE:
+            target = "/" + object_path
+            options = public_options | {"MUTANT_HOST": "iyi-docs.web.app", "MUTANT_PATH": target}
+            result, requests = run(**options, MUTANT="store-cached")
+            relevant = [urlsplit(entry["url"]) for entry in requests
+                        if urlsplit(entry["url"]).hostname == "iyi-docs.web.app" and urlsplit(entry["url"]).path == target]
+            assert result.returncode == 0, ("cached canonical denial should be refreshed", target, result.stderr)
+            assert len(relevant) == 2 and not relevant[0].query and re.fullmatch(r"docs-proof=docs-proof-[0-9a-f]{32}", relevant[1].query), relevant
+        options = public_options | {"MUTANT_HOST": "iyi-docs.web.app", "MUTANT_PATH": "/current"}
+        for mutant in ("store-cached-canonical-unsafe", "store-cached-canonical-noindex",
+                       "store-cached-fresh-unsafe", "store-cached-fresh-noindex",
+                       "store-cached-fresh-hit", "store-cached-fresh-type", "store-cached-fresh-status"):
+            result, requests = run(**options, MUTANT=mutant)
+            relevant = [urlsplit(entry["url"]) for entry in requests
+                        if urlsplit(entry["url"]).hostname == "iyi-docs.web.app" and urlsplit(entry["url"]).path == "/current"]
+            assert result.returncode != 0, ("unsafe cached store response accepted", mutant)
+            assert len(relevant) == (1 if "canonical" in mutant else 2), (mutant, relevant)
+            assert not relevant[0].query and (len(relevant) == 1 or relevant[1].query), (mutant, relevant)
+
+    def check_404_failure_diagnostics():
+        for mutant, marker in (("control-not-renderer", "absent"), ("control-type", "present"),
+                               ("diagnostic-store-body", "present")):
+            result, _ = run(MUTANT=mutant)
+            output = result.stdout + result.stderr
+            assert result.returncode != 0 and "Docs response: 404" in output, (mutant, output)
+            assert f"renderer title marker: {marker}" in output, (mutant, output)
+            assert "secret-probe" not in output and "::error::" not in output, (mutant, output)
+
+    for check in (check_safe_diagnostics, check_no_space_cache_headers,
+                  check_cached_store_paths, check_404_failure_diagnostics):
+        check()
+
     result, log = run(**public_options)
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert any(urlsplit(entry["url"]).hostname == "firebasehosting.googleapis.com" for entry in log), log
@@ -204,28 +296,54 @@ echo domain-test-token
     assert result.returncode != 0, "a later agent-scoped noindex is not a general directive"
     required = {"/health", "/", "/std", "/browse", "/packages", "/search", "/std/json",
                 "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
-                "/std/-/exports.json", "/docs-proof-absent"}
+                "/std/-/exports.json"}
+    controls = set()
     for host in hosts:
         requests = [entry for entry in log if urlsplit(entry["url"]).hostname == host]
-        assert required <= {urlsplit(entry["url"]).path for entry in requests}, (host, requests)
+        paths = {urlsplit(entry["url"]).path for entry in requests}
+        assert required <= paths, (host, requests)
+        missing = {path for path in paths if re.fullmatch(r"/docs-proof-[0-9a-f]{32}", path)}
+        assert len(missing) == 1, (host, missing)
+        controls.update(missing)
         assert any(urlsplit(entry["url"]).query == "q=json" for entry in requests), host
         assert all(not entry["auth"] and "-q" in entry["args"] and
+                   "Cache-Control: no-cache" in entry["args"] and "Pragma: no-cache" in entry["args"] and
                    not ({"-k", "--insecure", "-L", "--location", "--location-trusted"} & set(entry["args"]))
                    for entry in requests), host
+    assert len(controls) == len(hosts), controls
+    result, again = run(**public_options)
+    assert result.returncode == 0, result.stderr
+    repeated = {urlsplit(entry["url"]).path for entry in again
+                if re.fullmatch(r"/docs-proof-[0-9a-f]{32}", urlsplit(entry["url"]).path)}
+    assert len(repeated) == len(hosts) and controls.isdisjoint(repeated), (controls, repeated)
 
     hosting_paths = ["/", "/std", "/browse", "/packages", "/search", "/std/json",
                      "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
-                     "/docs-proof-absent"]
+                     "@control", *("/" + path for path in STORE)]
     targets = [("iyi-docs.web.app", path) for path in hosting_paths]
-    targets += [("iyi-docs.firebaseapp.com", "/std"), ("docs.iyi.dev", "/std")]
+    targets += [(host, path) for host in ("iyi-docs.firebaseapp.com", "docs.iyi.dev")
+                for path in ("/std", "@control", "/current")]
     for host, path in targets:
         result, _ = run(**public_options, MUTANT="robots-invalid", MUTANT_HOST=host, MUTANT_PATH=path)
         assert result.returncode != 0, ("invalid noindex accepted", host, path)
-    for mutant in ("robots-scoped", "robots-missing", "redirect", "tls-invalid"):
+    for host in ("iyi-docs.web.app", "iyi-docs.firebaseapp.com", "docs.iyi.dev"):
+        for path in ("@control", "/current"):
+            for mutant in ("robots-scoped", "robots-missing", "redirect"):
+                result, _ = run(**public_options, MUTANT=mutant, MUTANT_HOST=host, MUTANT_PATH=path)
+                assert result.returncode != 0, ("unsafe public 404 accepted", host, path, mutant)
+                if mutant.startswith("robots-"):
+                    assert "lacks an unscoped noindex directive" in result.stderr
+                    assert "Docs response: 404" in result.stderr and "renderer title marker: present" in result.stderr
+    for mutant in ("cache-age", "cache-hit", "cache-proxy-hit"):
+        for path in ("@control", "/current"):
+            result, _ = run(**public_options, MUTANT=mutant, MUTANT_PATH=path)
+            assert result.returncode != 0 and "may have been cached" in result.stderr, (mutant, path, result.stderr)
+    for mutant in ("control-not-renderer", "tls-invalid"):
         result, _ = run(**public_options, MUTANT=mutant)
         assert result.returncode != 0, ("unsafe public response accepted", mutant)
-    result, _ = run(**public_options, MUTANT="robots-reordered")
-    assert result.returncode == 0, ("valid reordered directives refused", result.stderr)
+    for mutant in ("robots-reordered", "cache-miss"):
+        result, _ = run(**public_options, MUTANT=mutant, MUTANT_PATH="@control")
+        assert result.returncode == 0, ("valid response refused", mutant, result.stderr)
     for mode in ("nxdomain", "empty"):
         result, entries = run(**public_options, IYI_TEST_DNS_MODE=mode)
         assert result.returncode == 0 and "docs.iyi.dev not exposed yet: skipped" in result.stdout, (mode, result.stderr)
@@ -251,6 +369,15 @@ echo domain-test-token
         ("scoped robots treated as global",
          'if (!scoped && directive == "noindex") found = 1',
          'if (directive == "noindex") found = 1', {"MUTANT": "robots-late-scope"}, True),
+        ("cached 404 accepted",
+         'if [[ "$expected" == 404 && "${3:-}" != allow-cached ]] && ! require_uncached; then',
+         'if false; then', {"MUTANT": "cache-hit", "MUTANT_PATH": "@control"}, True),
+        ("missing noindex accepted",
+         'if [[ "$mode" == public && "$base" != "$origin" ]] && ! require_noindex; then',
+         'if false; then', {"MUTANT": "robots-missing", "MUTANT_PATH": "@control"}, True),
+        ("fixed control path hits stale 404",
+         """token="docs-proof-$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')" """.rstrip(),
+         "token=docs-proof-absent", {}, False),
     ):
         mutant = source.replace(old, new, 1)
         assert mutant != source, ("proof mutation did not apply", label)
@@ -258,6 +385,12 @@ echo domain-test-token
         path.write_text(mutant, encoding="utf-8")
         result, _ = run(script=path, **(public_options | options))
         assert (result.returncode == 0) == must_pass, (label, result.stderr)
+        if label == "fixed control path hits stale 404":
+            assert "Docs cache indicator: cached or invalid." in result.stderr
+            assert "Docs unscoped noindex: absent." in result.stderr
+            assert "Age: 900" not in result.stderr and "X-Cache: HIT" not in result.stderr
+            assert "renderer title marker: absent" in result.stderr
+            assert "lacks an unscoped noindex directive" in result.stderr
         print("mutation detected:", label)
     for overrides in ({"IYI_DOCS_PROOF_URL": "https://evil.example"},
                       {"IYI_DOCS_PROOF_TOKEN": "unexpected"}):
@@ -267,9 +400,11 @@ echo domain-test-token
     result, log = run()
     assert result.returncode == 0, (result.stdout, result.stderr)
     paths = [entry["url"].split(".app", 1)[1].split("?", 1)[0] for entry in log]
-    assert paths == ["/health", "/std", "/browse", "/packages", "/search", "/std/json",
-                     "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
-                     "/std/-/exports.json", "/docs-proof-absent", *("/" + p for p in STORE), "/health"], paths
+    assert paths[:10] == ["/health", "/std", "/browse", "/packages", "/search", "/std/json",
+                          "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                          "/std/-/exports.json"], paths
+    assert re.fullmatch(r"/docs-proof-[0-9a-f]{32}", paths[10]), paths
+    assert paths[11:] == [*("/" + p for p in STORE), "/health"], paths
     assert all(entry["auth"] for entry in log[:-1]) and not log[-1]["auth"], log
     assert all("proof-token" not in json.dumps(entry["args"]) for entry in log), "token leaked in argv"
 

@@ -76,12 +76,68 @@ require_noindex() {
       }
     }
     END { if (!found) exit 1 }
-  ' "$tmp/headers" || fail "Docs $base$1 lacks an unscoped noindex directive."
+  ' "$tmp/headers"
+}
+
+require_uncached() {
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ { count = 0; bad = 0; next }
+    index($0, ":") {
+      name = tolower(substr($0, 1, index($0, ":") - 1))
+      value = substr($0, index($0, ":") + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      if (name == "age") { count++; if (value !~ /^0+$/) bad = 1 }
+      if (name ~ /^x-(cache|proxy-cache)$/ && tolower(value) ~ /hit/) bad = 1
+    }
+    END { if (count > 1 || bad) exit 1 }
+  ' "$tmp/headers"
+}
+
+describe_response() {
+  local path=$1 status=$2 media_type
+  printf 'Docs response: %s %s%s\n' "$status" "$base" "$path" >&2
+  if require_noindex; then
+    echo 'Docs unscoped noindex: present.' >&2
+  else
+    echo 'Docs unscoped noindex: absent.' >&2
+  fi
+  if require_uncached; then
+    echo 'Docs cache indicator: no hit or nonzero age reported.' >&2
+  else
+    echo 'Docs cache indicator: cached or invalid.' >&2
+  fi
+  if media_type=$(header_value content-type); then
+    media_type=$(printf '%s\n' "$media_type" | awk -F ';' '{ gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print tolower($1) }')
+    if [[ "$media_type" == text/html ]]; then
+      echo 'Docs content-type: text/html.' >&2
+    else
+      echo 'Docs content-type: other.' >&2
+    fi
+  else
+    echo 'Docs content-type: missing or duplicate.' >&2
+  fi
+  if awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ { found = 0; next }
+    index($0, ":") && tolower(substr($0, 1, index($0, ":") - 1)) == "location" { found = 1 }
+    END { if (!found) exit 1 }
+  ' "$tmp/headers"; then
+    echo 'Docs redirect location: present.' >&2
+  else
+    echo 'Docs redirect location: absent.' >&2
+  fi
+  if [[ "$status" == 404 ]]; then
+    if grep -Fq '<title>Page not found | iyi docs</title>' "$tmp/body"; then
+      echo 'Docs 404 renderer title marker: present.' >&2
+    else
+      echo 'Docs 404 renderer title marker: absent.' >&2
+    fi
+  fi
 }
 
 fetch() {
   local path=$1 expected=$2 status
   local -a options=(-q --silent --show-error --connect-timeout 5 --max-time 30
+    --header 'Cache-Control: no-cache' --header 'Pragma: no-cache'
     --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}')
   if [[ "$mode" == private ]]; then
     status=$(printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_PROOF_TOKEN" |
@@ -89,15 +145,33 @@ fetch() {
   else
     status=$(curl "${options[@]}" "$base$path") || fail "Docs request failed: $base$path"
   fi
-  [[ "$status" == "$expected" ]] || fail "Docs $base$path returned HTTP $status, expected $expected."
-  if [[ "$mode" == public && "$base" != "$origin" ]]; then require_noindex "$path"; fi
+  response_path=$path
+  response_status=$status
+  if [[ "$status" != "$expected" ]]; then
+    describe_response "$path" "$status"
+    fail "Docs $base$path returned HTTP $status, expected $expected."
+  fi
+  if [[ "$mode" == public && "$base" != "$origin" ]] && ! require_noindex; then
+    describe_response "$path" "$status"
+    fail "Docs $base$path lacks an unscoped noindex directive."
+  fi
+  if [[ "$expected" == 404 && "${3:-}" != allow-cached ]] && ! require_uncached; then
+    describe_response "$path" "$status"
+    fail "Docs $base$path may have been cached."
+  fi
 }
 
 content_type() {
   local actual
-  actual=$(header_value content-type) || fail "Missing or duplicate Content-Type for $1."
+  actual=$(header_value content-type) || {
+    describe_response "$response_path" "$response_status"
+    fail "Missing or duplicate Content-Type for $1."
+  }
   actual=$(printf '%s\n' "$actual" | awk -F ';' '{ gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print tolower($1) }')
-  [[ "$actual" == "$2" ]] || fail "Unexpected Content-Type for $1: $actual."
+  [[ "$actual" == "$2" ]] || {
+    describe_response "$response_path" "$response_status"
+    fail "Unexpected Content-Type for $1."
+  }
 }
 
 for base in "${bases[@]}"; do
@@ -172,8 +246,8 @@ while IFS= read -r line; do
 done <<<"$store"
 [[ ${#objects[@]} == 4 ]] || fail 'Docs index does not name the baked store objects.'
 
-# The 404 frame varies only by this token in the paragraph and two links.
-token=docs-proof-absent
+# Use a fresh path per host so a cached 404 cannot stand in for the renderer.
+token="docs-proof-$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
 fetch "/$token" 404
 content_type "/$token" text/html
 cp "$tmp/body" "$tmp/control"
@@ -181,17 +255,30 @@ if ! grep -Fq '<title>Page not found | iyi docs</title>' "$tmp/control" ||
   ! grep -Fq "<p class=\"build-state-copy\">No module at $token.</p>" "$tmp/control" ||
   ! jq -Rse --arg token "$token" 'split($token) | length == 4' "$tmp/control" >/dev/null ||
   [[ $(tail -c 14 "$tmp/control") != '</body></html>' ]]; then
+  describe_response "$response_path" "$response_status"
   fail "Docs /$token did not return the renderer's 404 page."
 fi
 # The current pointer names the generation; the other store objects are JSON.
 if grep -Eq '[{}]' "$tmp/control" || grep -Fq "$generation" "$tmp/control"; then
+  describe_response "$response_path" "$response_status"
   fail 'Docs 404 page contains store bytes.'
 fi
-for object in "${objects[@]}"; do
-  fetch "/$object" 404
+check_store_response() {
+  local object=$1
   content_type "/$object" text/html
+  cmp -s "$tmp/expected" "$tmp/body" || {
+    describe_response "$response_path" "$response_status"
+    fail "Docs /$object did not return the renderer's exact 404 page."
+  }
+}
+for object in "${objects[@]}"; do
   jq -Rjs --arg token "$token" --arg path "$object" 'split($token) | join($path)' "$tmp/control" >"$tmp/expected"
-  cmp -s "$tmp/expected" "$tmp/body" || fail "Docs /$object did not return the renderer's exact 404 page."
+  fetch "/$object" 404 allow-cached
+  check_store_response "$object"
+  if ! require_uncached; then
+    fetch "/$object?docs-proof=$token" 404
+    check_store_response "$object"
+  fi
 done
 done
 
@@ -203,11 +290,6 @@ status=$(curl -q --silent --show-error --connect-timeout 5 --max-time 30 \
   --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' \
   "$base/health?docs-private-proof=${GITHUB_RUN_ID:-$$}-${RANDOM}") || fail 'Anonymous Docs request failed.'
 [[ "$status" == 403 ]] || fail "Anonymous Docs returned HTTP $status, expected 403."
-awk '
-  /^HTTP\/[0-9.]+[[:space:]]/ { count = 0; bad = 0; next }
-  tolower($1) == "age:" { count++; value = $2; gsub(/\r/, "", value); if (value !~ /^0+$/) bad = 1 }
-  tolower($1) ~ /^x-(cache|proxy-cache):$/ && tolower($0) ~ /hit/ { bad = 1 }
-  END { if (count > 1 || bad) exit 1 }
-' "$tmp/headers" || fail 'Anonymous Docs refusal may have been cached.'
+require_uncached || fail 'Anonymous Docs refusal may have been cached.'
 fi
 echo "Docs $mode health, renderer, exports, assets and store boundaries passed."

@@ -76,12 +76,44 @@ require_noindex() {
       }
     }
     END { if (!found) exit 1 }
-  ' "$tmp/headers" || fail "Docs $base$1 lacks an unscoped noindex directive."
+  ' "$tmp/headers"
+}
+
+require_uncached() {
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ { count = 0; bad = 0; next }
+    tolower($1) == "age:" { count++; value = $2; gsub(/\r/, "", value); if (value !~ /^0+$/) bad = 1 }
+    tolower($1) ~ /^x-(cache|proxy-cache):$/ && tolower($0) ~ /hit/ { bad = 1 }
+    END { if (count > 1 || bad) exit 1 }
+  ' "$tmp/headers"
+}
+
+describe_response() {
+  local path=$1 status=$2
+  printf 'Docs response: %s %s%s\n' "$status" "$base" "$path" >&2
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ { selected = ""; next }
+    index($0, ":") {
+      name = tolower(substr($0, 1, index($0, ":") - 1))
+      if (name ~ /^(age|cache-control|content-type|location|server|via|x-cache|x-proxy-cache|x-robots-tag|x-served-by)$/) {
+        line = $0; gsub(/\r/, "", line); selected = selected "  " line "\n"
+      }
+    }
+    END { printf "%s", selected }
+  ' "$tmp/headers" >&2
+  if [[ "$status" == 404 ]]; then
+    if grep -Fq '<title>Page not found | iyi docs</title>' "$tmp/body"; then
+      echo 'Docs 404 renderer title marker: present.' >&2
+    else
+      echo 'Docs 404 renderer title marker: absent.' >&2
+    fi
+  fi
 }
 
 fetch() {
   local path=$1 expected=$2 status
   local -a options=(-q --silent --show-error --connect-timeout 5 --max-time 30
+    --header 'Cache-Control: no-cache' --header 'Pragma: no-cache'
     --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}')
   if [[ "$mode" == private ]]; then
     status=$(printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_PROOF_TOKEN" |
@@ -89,8 +121,18 @@ fetch() {
   else
     status=$(curl "${options[@]}" "$base$path") || fail "Docs request failed: $base$path"
   fi
-  [[ "$status" == "$expected" ]] || fail "Docs $base$path returned HTTP $status, expected $expected."
-  if [[ "$mode" == public && "$base" != "$origin" ]]; then require_noindex "$path"; fi
+  if [[ "$status" != "$expected" ]]; then
+    describe_response "$path" "$status"
+    fail "Docs $base$path returned HTTP $status, expected $expected."
+  fi
+  if [[ "$mode" == public && "$base" != "$origin" ]] && ! require_noindex; then
+    describe_response "$path" "$status"
+    fail "Docs $base$path lacks an unscoped noindex directive."
+  fi
+  if [[ "$expected" == 404 ]] && ! require_uncached; then
+    describe_response "$path" "$status"
+    fail "Docs $base$path may have been cached."
+  fi
 }
 
 content_type() {
@@ -172,8 +214,8 @@ while IFS= read -r line; do
 done <<<"$store"
 [[ ${#objects[@]} == 4 ]] || fail 'Docs index does not name the baked store objects.'
 
-# The 404 frame varies only by this token in the paragraph and two links.
-token=docs-proof-absent
+# Use a fresh path per host so a cached 404 cannot stand in for the renderer.
+token="docs-proof-$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
 fetch "/$token" 404
 content_type "/$token" text/html
 cp "$tmp/body" "$tmp/control"

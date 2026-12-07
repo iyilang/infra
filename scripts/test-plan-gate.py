@@ -362,7 +362,71 @@ fixture = importlib.util.module_from_spec(fixture_spec)
 fixture_spec.loader.exec_module(fixture)
 complete = fixture.valid_plan()
 assert not _check(complete, docs_public=True, docs_image=fixture.IMAGE), "complete public baseline must pass"
-for readiness in (False, None, "missing"):
+
+# Terraform saves TF_VAR bool inputs as strings in its real plan JSON, while a
+# JSON tfvars file preserves a JSON boolean. Exercise both through show -json.
+with tempfile.TemporaryDirectory(prefix="iyi-docs-real-plan-") as directory:
+    root = Path(directory)
+    (root / "main.tf").write_text('''variable "docs_accounts_ready" {
+  type = bool
+  nullable = false
+  default = false
+}
+output "readiness" {
+  value = var.docs_accounts_ready
+}
+''', encoding="utf-8")
+    (root / "ready.tfvars.json").write_text('{"docs_accounts_ready":true}', encoding="utf-8")
+    clean_env = {key: value for key, value in os.environ.items()
+                 if not key.startswith(("TF_VAR_", "TF_CLI_ARGS")) and
+                 key not in ("TF_WORKSPACE", "TF_DATA_DIR", "TF_CLI_CONFIG_FILE")}
+    clean_env.update(TF_IN_AUTOMATION="true", CHECKPOINT_DISABLE="1")
+    subprocess.run(["terraform", "init", "-backend=false", "-input=false", "-no-color"],
+                   cwd=root, env=clean_env, capture_output=True, text=True, check=True)
+
+    def saved_plan(value=None, *, typed=False):
+        env = clean_env | ({"TF_VAR_docs_accounts_ready": value} if value is not None else {})
+        args = ["terraform", "plan", "-input=false", "-lock=false", "-no-color", "-out=saved.plan"]
+        if typed:
+            args.insert(-1, "-var-file=ready.tfvars.json")
+        subprocess.run(args, cwd=root, env=env, capture_output=True, text=True, check=True)
+        result = subprocess.run(["terraform", "show", "-json", "saved.plan"],
+                                cwd=root, env=env, capture_output=True, text=True, check=True)
+        return json.loads(result.stdout)
+
+    for raw, evaluated in (("true", True), ("false", False)):
+        saved = saved_plan(raw)
+        assert saved["variables"]["docs_accounts_ready"]["value"] == raw, saved["variables"]
+        assert saved["output_changes"]["readiness"]["after"] is evaluated
+        candidate = copy.deepcopy(complete)
+        candidate["variables"] = saved["variables"]
+        errors = _check(candidate, docs_public=True, docs_image=fixture.IMAGE)
+        expected = [] if evaluated else ["public docs require bootstrapped accounts"]
+        assert errors == expected, ("real saved Terraform plan", raw, errors)
+        if evaluated:
+            real_ready = copy.deepcopy(candidate)
+        plan_path = root / "real-shape-plan.json"
+        plan_path.write_text(json.dumps(candidate), encoding="utf-8")
+        # A true ambient variable must never override the saved plan's false value.
+        cli_env = clean_env | {"TF_VAR_service_images": json.dumps({"iyi-docs": fixture.IMAGE}),
+                               "TF_VAR_docs_accounts_ready": "true"}
+        cli = subprocess.run(["python3", str(path), str(plan_path)], cwd=path.parent.parent,
+                             env=cli_env, capture_output=True, text=True)
+        assert cli.returncode == (0 if evaluated else 1), ("plan gate CLI", raw, cli.stderr)
+
+    saved = saved_plan(typed=True)
+    assert saved["variables"]["docs_accounts_ready"]["value"] is True
+    assert saved["output_changes"]["readiness"]["after"] is True
+    typed_ready = copy.deepcopy(complete)
+    typed_ready["variables"] = saved["variables"]
+    assert not _check(typed_ready, docs_public=True, docs_image=fixture.IMAGE), "typed true plan refused"
+    saved = saved_plan()
+    assert saved["output_changes"]["readiness"]["after"] is False
+    default_plan = copy.deepcopy(complete)
+    default_plan["variables"] = saved.get("variables")
+    assert _check(default_plan, docs_public=True, docs_image=fixture.IMAGE) == [
+        "public docs require bootstrapped accounts"], "default or absent readiness must fail"
+for readiness in (False, "false", None, "missing", "TRUE", " true", "true ", "yes", "1", 1, 0, {}, [], {"unknown": True}):
     candidate = copy.deepcopy(complete)
     if readiness == "missing":
         del candidate["variables"]["docs_accounts_ready"]
@@ -370,10 +434,19 @@ for readiness in (False, None, "missing"):
         candidate["variables"]["docs_accounts_ready"]["value"] = readiness
     errors = _check(candidate, docs_public=True, docs_image=fixture.IMAGE)
     assert errors == ["public docs require bootstrapped accounts"], (readiness, errors)
+for variables in (None, [], {}, {"docs_accounts_ready": True}, {"docs_accounts_ready": {}},
+                  {"docs_accounts_ready": {"unknown": True}},
+                  {"docs_accounts_ready": {"value": True, "unknown": True}},
+                  {"docs_accounts_ready": {"value": "true", "unknown": True}}):
+    candidate = copy.deepcopy(complete)
+    candidate["variables"] = variables
+    assert _check(candidate, docs_public=True, docs_image=fixture.IMAGE) == [
+        "public docs require bootstrapped accounts"], ("malformed or unknown readiness", variables)
 
 # This is a negative control for the test, not a replacement policy.
 source = path.read_text(encoding="utf-8")
-predicate = 'if not isinstance(readiness, dict) or readiness.get("value") is not True:'
+predicate = ('if (not isinstance(readiness, dict) or set(readiness) != {"value"} or\n'
+             '                (readiness["value"] is not True and readiness["value"] != "true")):')
 mutated = source.replace(predicate, "if False:", 1)
 assert mutated != source, "readiness mutation did not apply"
 namespace = {"__name__": "mutated_check_plan", "__file__": str(path)}
@@ -381,6 +454,21 @@ exec(compile(mutated, str(path), "exec"), namespace)
 assert not namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE), \
     "removing readiness must admit this otherwise valid public plan"
 print("mutation detected: removing public Docs readiness admits an unready complete plan")
+strict = source.replace('(readiness["value"] is not True and readiness["value"] != "true")',
+                        'readiness["value"] is not True', 1)
+assert strict != source, "strict-only mutation did not apply"
+strict_namespace = {"__name__": "strict_check_plan", "__file__": str(path)}
+exec(compile(strict, str(path), "exec"), strict_namespace)
+assert strict_namespace["check"](real_ready, docs_public=True, docs_image=fixture.IMAGE) == [
+    "public docs require bootstrapped accounts"], "real saved-plan regression must detect strict-only guard"
+print("mutation detected: strict-only guard rejects the real saved Terraform plan")
+unknown_mutant = source.replace('set(readiness) != {"value"}', 'False', 1)
+assert unknown_mutant != source, "unknown readiness mutation did not apply"
+unknown_namespace = {"__name__": "unknown_check_plan", "__file__": str(path)}
+exec(compile(unknown_mutant, str(path), "exec"), unknown_namespace)
+assert not unknown_namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE), \
+    "removing the exact readiness shape guard must admit an unknown input"
+print("mutation detected: readiness with an unknown flag is accepted without the shape guard")
 assert module.check(docs_service(docs), docs_public=True), "public mode must match the service IAM setting"
 
 docs_invoker = {**invoker, "name": "iyi-docs",

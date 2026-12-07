@@ -587,7 +587,9 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
     if docs_public:
         variables = plan.get("variables")
         readiness = variables.get("docs_accounts_ready") if isinstance(variables, dict) else None
-        if not isinstance(readiness, dict) or readiness.get("value") is not True:
+        # Terraform show preserves the raw TF_VAR string even for a bool input.
+        if (not isinstance(readiness, dict) or set(readiness) != {"value"} or
+                (readiness["value"] is not True and readiness["value"] != "true")):
             errors.append("public docs require bootstrapped accounts")
     if any(field in plan and type(plan[field]) is not bool for field in ("errored", "complete")):
         errors.append("invalid plan bookkeeping")

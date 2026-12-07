@@ -87,11 +87,13 @@ preflight and `--apply`, set the repository variable
 `IYI_TRY_ACCOUNTS_READY` to `true` and merge a reviewed infra change. Changing
 the variable alone does not trigger CI.
 
-Before Terraform apply, an admitted main run removes public IAM members from both fronts and verifies that uncached requests to their origins are refused. After the private previews pass, the deploy step publishes live Try and Guides Hosting only when the public gate is `true`. The Try root redirect is public as soon as that Hosting release is published; dynamic origin requests remain behind invoker IAM until the grants below.
+`deploy/try-release.json` selects the release path and currently sets `zero_downtime` to `false`. In closed mode, the main run removes public IAM members from both fronts, verifies that uncached origin requests are refused, releases any traffic pins, plans and applies Terraform, and proves private previews. Hosting publishes Try and Guides only when the public gate is true; with ready accounts and that gate true, the run opens the fronts and checks the anonymous paths after the existing checks. If traffic already follows LATEST and there is no pending release, reconciliation and unpin leave it unchanged.
 
-The `Open Try and Guides to anonymous callers` step runs after deployed smoke and the newsletter credential step. It grants `allUsers` invoker access to `iyi-try`, then `iyi-guides`, after checking the current main revision and the runner's private IAM. The runner's service-level policy must contain the Try service account as its only principal. Anonymous access to each direct `run.app` URL begins when its grant takes effect. The open script checks the public paths, shared identity, and current main revision before it returns; the following smoke step checks the public paths again. Neither proof starts a run.
+When `zero_downtime` is enabled and both fronts and the runner meet the driver's safety checks, the run pins their serving revisions before planning. After apply, it stages candidates and proves and releases the runner, Try, and Guides in that order. The runner compatibility proof uses the old Try image against the candidate runner; the candidate Try image is proven through its tag after the runner is promoted. A direct-service smoke precedes transaction commit. Hosting deploys after commit, followed by a Hosting route smoke. Hosting is outside the traffic transaction, so a Hosting failure does not roll back the committed service revisions. The flag remains false until a separate reviewed change enables it.
 
-Failed and normally cancelled main runs attempt closure both in the apply job and in a separate recovery job, including when validation or the image build fails. Apply and recovery share a serialized queue. Both refuse stale main revisions. The next admitted main run closes before applying. If a force-cancel stops every job, GitHub is unavailable, or authentication fails, a grant can remain until the next successful main run or an operator closes it. This is an unproven-revision window on the two public-by-design fronts, not a new exposure class. Independent rollback outside GitHub is out of scope for this launch.
+With the flag enabled, first launch, closed or mixed fronts, and other non-eligible states use the closed path. An unverifiable prior rollback refuses the zero-downtime path. The release driver records active work in the state bucket; recovery checks record ownership before rolling back. The main revision is checked through the start of the runner release and before quarantine, but not between runner promotion and commit.
+
+Failed and normally cancelled admitted apply jobs attempt in-job recovery. A separate recovery runner also handles failed validation, build, or apply jobs, serialized with apply. In closed mode, recovery checks the main revision and quarantines without reading the state bucket. In zero-downtime mode, recovery rolls back only the run's own active record without a main-tip check; quarantine still requires the current main revision. If GitHub or cloud authentication is unavailable, quarantine may be impossible. If the state store is unavailable, zero-downtime recovery cannot read the record, and the next main run must reconcile it. A force-cancel can prevent both recovery jobs from running.
 
 The deployer receives invoker access to the two private services for this
 proof. Run 47009769314 verified that Hosting forwards the proof identity to a
@@ -123,9 +125,9 @@ expected to disappear when the old service is deleted; verify it on the new
 service. Revoking an already absent binding is a no-op. The unbound custom role
 remains in the project.
 
-The recovery job uses a separate runner, but it still depends on GitHub Actions,
-the current main-ref read, and cloud authentication. If it cannot run or close
-both fronts, use the incident commands below. Do not set
+The recovery job uses a separate runner and depends on GitHub Actions and cloud
+authentication. Quarantine also depends on the current main-ref read; zero-downtime
+rollback needs the state store. If it cannot close both fronts, use the incident commands below. Do not set
 `try_accounts_ready` false as containment: that asks Terraform to delete the
 protected Hosting sites.
 
@@ -164,7 +166,11 @@ For the later custom-domain cutover:
 
 ### Rollback
 
-Set `"public": false` in `deploy/try-guides.json` in a reviewed change and merge it. The main apply closes both fronts before applying. If validation, build, or apply fails, the independent recovery job attempts the same closure on a fresh runner.
+To close the public release, merge a reviewed change setting `"public": false` in `deploy/try-guides.json`. To leave the zero-downtime path while keeping the public release enabled, set `"zero_downtime": false` in `deploy/try-release.json` instead. The next main run reconciles the prior transaction, closes both fronts, verifies and removes recorded pins, then deploys through the closed path. An unknown tag, audience, or unreadable state can still refuse the run and needs investigation.
+
+For a failed zero-downtime run, inspect `try-release/active.json`, `current.json`, and the run's history in `gs://iyi-lang-tfstate` and verify the serving revisions. The recovery helper rolls an owned uncommitted record back in reverse service order; a committed record stays committed. A failed rollback can require quarantine, and a verdict that cannot identify a safe state refuses rather than patching an unknown revision. A Hosting failure after commit requires its own corrective deployment.
+
+Before enabling zero-downtime, capture the current Cloud Run traffic, IAM, audience and Hosting rewrite state. On the first staged run, monitor the public Try and Guides paths and check the run's step outcomes, single 100% revision targets, absence of temporary tags and runner audiences, unchanged IAM, the committed history record and absence of `active.json`. An inert-template-change run is needed to exercise candidate proofs and promotions; a no-candidate rehearsal cannot prove those paths.
 
 If CI cannot close the release, an authorized incident operator can run the following in Cloud Shell. It removes every service-level public IAM member and enables invoker checks on both fronts.
 

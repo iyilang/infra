@@ -761,6 +761,111 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(runner["traffic"], [r.latest_target()])
         self.assertEqual(runner["customAudiences"], [])
 
+    def never_ready_service(self, name):
+        result = service(name, "1")
+        result.pop("observedGeneration")
+        result.update(uri="", latestReadyRevision="", trafficStatuses=[],
+                      terminalCondition={"state": "CONDITION_FAILED"})
+        return result
+
+    def test_unpin_accepts_never_ready_runner_without_writes(self):
+        self.flag(False)
+        for traffic in ([r.latest_target()], [], None):
+            with self.subTest(traffic=traffic):
+                self.cloud = FakeCloud()
+                self.close_fronts()
+                runner = self.never_ready_service(r.SERVICES[0])
+                if traffic is None:
+                    runner.pop("traffic")
+                    runner.pop("invokerIamDisabled")
+                else:
+                    runner["traffic"] = traffic
+                    if traffic:
+                        runner["observedGeneration"] = ""
+                    else:
+                        runner.pop("reconciling")
+                self.cloud.services[r.SERVICES[0]] = runner
+                self.reload().unpin()
+                self.assertEqual(self.cloud.calls, [])
+
+    def test_unpin_refuses_unsafe_never_ready_runner_variants(self):
+        self.flag(False)
+        cases = {
+            "reconciling": {"reconciling": True},
+            "unknown reconciling": {"reconciling": None},
+            "nonboolean reconciling": {"reconciling": 0},
+            "unknown invoker flag": {"invokerIamDisabled": None},
+            "nonboolean invoker flag": {"invokerIamDisabled": 0},
+            "disabled invoker check": {"invokerIamDisabled": True},
+            "invalid generation": {"generation": "0"},
+            "zero-padded generation": {"generation": "01"},
+            "boolean generation": {"generation": True},
+            "unknown generation": {"generation": ""},
+            "observed earlier generation": {"observedGeneration": "0"},
+            "observed current generation": {"observedGeneration": "1"},
+            "usable URI": {"uri": "https://runner.a.run.app"},
+            "ready revision": {"latestReadyRevision": "iyi-try-runner-ready"},
+            "unknown condition": {"terminalCondition": {}},
+            "reconciling condition": {"terminalCondition": {"state": "CONDITION_RECONCILING"}},
+            "missing traffic statuses": {"trafficStatuses": None},
+            "tagged status": {"trafficStatuses": [{"revision": "candidate", "percent": 0, "tag": "foreign"}]},
+            "unknown audiences": {"customAudiences": None},
+            "custom audience": {"customAudiences": ["https://foreign.example"]},
+            "unknown traffic": {"traffic": None},
+            "revision pinned": {"traffic": [r.revision_target("iyi-try-runner-old")]},
+            "tagged latest": {"traffic": [{**r.latest_target(), "tag": "foreign"}]},
+        }
+        for label, changes in cases.items():
+            with self.subTest(label=label):
+                self.cloud = FakeCloud()
+                self.close_fronts()
+                runner = self.never_ready_service(r.SERVICES[0])
+                runner.update(changes)
+                self.cloud.services[r.SERVICES[0]] = runner
+                with self.assertRaises(r.Refused):
+                    self.reload().unpin()
+                self.assertEqual(self.cloud.calls, [])
+
+    def test_unpin_never_skips_a_front(self):
+        self.flag(False)
+        self.close_fronts()
+        self.cloud.services[r.FRONTS[0]] = self.never_ready_service(r.FRONTS[0])
+        with self.assertRaises(r.Refused):
+            self.reload().unpin()
+        self.assertEqual(self.cloud.calls, [])
+
+    def test_unpin_never_skips_runner_with_active_record(self):
+        self.flag(False)
+        self.close_fronts()
+        record = handwritten_record()
+        self.store_record(record)
+        self.cloud.services[r.SERVICES[0]] = self.never_ready_service(r.SERVICES[0])
+        with self.assertRaises(r.Refused):
+            self.reload().unpin()
+        self.assertEqual(self.cloud.get_object(r.ACTIVE)[0], record)
+        self.assertEqual(self.cloud.calls, [])
+
+    def test_unpin_never_skips_runner_with_committed_record(self):
+        self.flag(False)
+        self.close_fronts()
+        record = handwritten_record(state="committed")
+        record["current_after"] = {
+            "schema": r.CURRENT_SCHEMA, "kind": "committed", "tx": record["tx"],
+            "services": {name: record["services"][name]["previous"] for name in r.SERVICES},
+        }
+        self.store_record(record)
+        self.cloud.services[r.SERVICES[0]] = self.never_ready_service(r.SERVICES[0])
+        with self.assertRaises(r.Refused):
+            self.reload().unpin()
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
+
+    def test_unpin_never_ready_runner_refuses_open_front(self):
+        self.flag(False)
+        self.cloud.services[r.SERVICES[0]] = self.never_ready_service(r.SERVICES[0])
+        with self.assertRaises(r.Refused):
+            self.reload().unpin()
+        self.assertEqual(self.cloud.calls, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

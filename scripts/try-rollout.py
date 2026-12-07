@@ -456,6 +456,18 @@ def desired_fields(service, fields):
     return True
 
 
+def never_ready_runner(service):
+    """A newly created runner whose first reconciliation failed. It has served nothing."""
+    condition = service.get("terminalCondition") if isinstance(service, dict) else None
+    return (isinstance(service, dict) and service.get("reconciling", False) is False and
+            re.fullmatch(r"[1-9][0-9]*", str(service.get("generation", ""))) is not None and
+            service.get("observedGeneration") in (None, "") and
+            not service.get("uri") and not service.get("latestReadyRevision") and
+            service.get("trafficStatuses", []) == [] and service.get("customAudiences", []) == [] and
+            service.get("traffic", []) in ([], [latest_target()]) and
+            isinstance(condition, dict) and condition.get("state") == "CONDITION_FAILED")
+
+
 def verdict(quarantine=False, reason="ok", problems=None):
     return {"quarantine": quarantine, "reason": reason, "unverifiable": problems or []}
 
@@ -1459,6 +1471,7 @@ class Rollout:
         if any(x not in ("CLOSED", "ABSENT") for x in self.fronts()):
             raise Refused("both fronts must be closed before unpin")
         active = self.load_active(False)
+        active_record_present = active is not None
         if active and active.get("state") == "committed":
             self.bookkeeping()
             active = None
@@ -1467,6 +1480,14 @@ class Rollout:
             service = self.cloud.service(name)
             if service is None:
                 continue
+            if name == SERVICES[0]:
+                if (not active_record_present and service.get("invokerIamDisabled", False) is False and
+                        never_ready_runner(service)):
+                    continue
+                condition = service.get("terminalCondition")
+                if (isinstance(condition, dict) and condition.get("state") == "CONDITION_FAILED" and
+                        not service.get("latestReadyRevision") and service.get("trafficStatuses", []) == []):
+                    raise Refused("failed runner has no ready revision or observed traffic")
             self.validate_unpin_service(name, service, active)
             if not status_entries(service) and short_revision(service.get("latestReadyRevision")):
                 raise Refused("ready service has no observed traffic")

@@ -2,15 +2,21 @@
 set -euo pipefail
 
 job=()
+admit_closed=false
 if [[ $# == 1 && $1 == --job ]]; then
   job=(--job)
+elif [[ $# == 1 && $1 == --admit-closed ]]; then
+  admit_closed=true
 elif [[ $# != 0 ]]; then
-  echo 'usage: try-recover.sh [--job]' >&2
+  echo 'usage: try-recover.sh [--job|--admit-closed]' >&2
   exit 2
 fi
 
-# Reject a malformed release flag before recovery or quarantine can write.
-if ! gate=$(python3 -c '
+# Closed context is IYI_TRY_MODE=closed, or a release or public flag that is false,
+# missing, malformed, wrong-typed or duplicated. It is decided from local files only.
+# It never calls GCS or the driver, and it quarantines whatever the flags say.
+closed_context=true
+if [[ "${IYI_TRY_MODE:-}" != closed ]] && gates=$(python3 -c '
 import json, sys
 
 def unique(pairs):
@@ -31,14 +37,57 @@ try:
         or not isinstance(gate, dict) or set(gate) != {"public"}
         or type(gate["public"]) is not bool):
         raise ValueError("invalid gate")
-    print("true" if gate["public"] else "false")
-except (OSError, ValueError):
+    print(" ".join("true" if value else "false" for value in (flag["zero_downtime"], gate["public"])))
+except Exception:
     sys.exit(1)
 '); then
-  echo 'Invalid Try release or public gate.' >&2
-  exit 1
+  read -r zero_downtime gate <<<"$gates"
+  if [[ "$zero_downtime" == true && "$gate" == true ]]; then
+    closed_context=false
+  fi
 fi
 
+# Standalone closed recovery admits main before authentication and rechecks it
+# before quarantine. Owned zero-downtime rollback is allowed even when stale.
+# In-job containment holds the apply group and does not need a tip check.
+main_current() {
+  if ! bash scripts/main-tip.sh --require "${GITHUB_SHA:-}"; then
+    echo 'Refusing quarantine for a stale or unknown main revision.' >&2
+    return 1
+  fi
+}
+
+if [[ "$admit_closed" == true ]]; then
+  if [[ "$closed_context" == true ]]; then
+    main_current || exit 1
+  fi
+  exit 0
+fi
+
+quarantine() {
+  if ! bash scripts/try-quarantine.sh; then
+    echo 'Try quarantine failed after recovery.' >&2
+    return 1
+  fi
+}
+
+contain() {
+  if [[ ${#job[@]} -gt 0 ]]; then
+    main_current || return 1
+  fi
+  quarantine
+}
+
+if [[ "$closed_context" == true ]]; then
+  if ! contain; then
+    echo 'Try release recovery did not finish.' >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+# Zero-downtime context: the own record rolls back without a main-tip check. A
+# quarantine verdict then goes through contain, which checks main only under --job.
 tmp=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/iyi-try-recover.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 verdict="$tmp/verdict.json"
@@ -51,22 +100,10 @@ if ! jq -e 'type == "object" and (.quarantine | type == "boolean") and
     (.reason | type == "string") and (.unverifiable | type == "array") and
     all(.unverifiable[]; type == "string")' "$verdict" >/dev/null 2>&1; then
   echo 'Try release state unknown: recovery produced no valid verdict.' >&2
-  if [[ "$gate" == true ]]; then
-    exit 1
-  fi
-  quarantine=true
-else
-  quarantine=$(jq -r '.quarantine' "$verdict")
+  exit 1
 fi
-
-if [[ "$quarantine" == true || "$gate" == false ]]; then
-  if ! bash scripts/main-tip.sh --require "${GITHUB_SHA:-}"; then
-    echo 'Refusing quarantine for a stale or unknown main revision.' >&2
-    failed=1
-  elif ! bash scripts/try-quarantine.sh; then
-    echo 'Try quarantine failed after recovery.' >&2
-    failed=1
-  fi
+if [[ "$(jq -r '.quarantine' "$verdict")" == true ]] && ! contain; then
+  failed=1
 fi
 if (( failed )); then
   echo 'Try release recovery did not finish.' >&2

@@ -66,7 +66,6 @@ jobs:
           stoop run -- python3 scripts/test-try-proof-lib.py
           stoop run -- python3 scripts/test-try-compat-proof.py
           stoop run -- python3 scripts/test-try-live-smoke.py
-          stoop run -- python3 scripts/test-measure-try-platform.py
           stoop run -- python3 scripts/test-try-recover.py
           stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-private-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh
 
@@ -250,7 +249,7 @@ jobs:
     if: ${{ github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     needs: [validate, build]
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     # Preserve step outcomes without passing the Docs token to another job.
     outputs:
       docs_ready: ${{ env.TF_VAR_docs_accounts_ready }}
@@ -258,15 +257,7 @@ jobs:
       docs_enabled: ${{ steps.docs_audience.outputs.enabled }}
       docs_auth: ${{ steps.docs_proof_auth.outcome }}
       docs_proof: ${{ steps.docs_proof.outcome }}
-      measure_run: ${{ steps.measure_pin.outputs.run }}
-      measure_old: ${{ steps.measure_pin.outputs.old }}
-      measure_latest: ${{ steps.measure_pin.outputs.before_latest }}
-      measure_public_old: ${{ steps.measure_pin.outputs.public_old }}
-      measure_plan_ok: ${{ steps.measure_perturb.outputs.plan_ok }}
-      measure_tagged: ${{ steps.measure_perturb.outputs.tagged }}
-      measure_pin_outcome: ${{ steps.measure_pin.outcome }}
-      measure_perturb_outcome: ${{ steps.measure_perturb.outcome }}
-      measure_reopen: ${{ steps.measure_reopen.outcome }}
+      try_mode: ${{ steps.try_release.outputs.mode }}
     permissions:
       contents: read
       id-token: write
@@ -469,21 +460,75 @@ jobs:
             exit 1
           fi
           printf 'public=%s\n' "$public" >> "$GITHUB_OUTPUT"
+      # Reconcile any previous transaction before deciding which release path is safe.
+      - name: Reconcile and classify Try release
+        id: try_release
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          verdict="$RUNNER_TEMP/iyi-try-reconcile.json"
+          rm -f "$verdict"
+          status=0
+          python3 scripts/try-rollout.py reconcile --verdict "$verdict" || status=$?
+          if ! jq -e 'type == "object" and (.quarantine | type == "boolean") and
+              (.reason | type == "string") and (.unverifiable | type == "array") and
+              all(.unverifiable[]; type == "string")' "$verdict" >/dev/null 2>&1; then
+            echo '::error::Try reconciliation did not produce a valid verdict.'
+            exit 1
+          fi
+          quarantine=$(jq -r '.quarantine' "$verdict")
+          fallback=false
+          if (( status == 1 )) &&
+             jq -e '(.reason == "rollback incomplete" or .reason == "rollback unverifiable") and
+               (.unverifiable | length > 0)' "$verdict" >/dev/null &&
+             [[ $(jq -r '.zero_downtime' deploy/try-release.json) == false ]]; then
+            # The driver has already validated the flag. Closed mode can supersede
+            # a prior incomplete rollback after quarantine and unpin preflight.
+            quarantine=true
+            fallback=true
+          fi
+          if [[ "$quarantine" == true ]]; then
+            bash scripts/main-tip.sh --require "$GITHUB_SHA"
+            bash scripts/try-quarantine.sh
+          fi
+          if (( status != 0 )) && [[ "$fallback" != true ]]; then
+            echo '::error::Try reconciliation did not finish.'
+            exit "$status"
+          fi
+          python3 scripts/try-rollout.py classify
+      # Closed mode retains the existing quarantine and private-preview path.
       # Quarantine changes cloud IAM and must run on every admitted deployment.
       - name: Close Try and Guides to anonymous callers before deploy
+        if: ${{ steps.try_release.outputs.mode != 'zero-downtime' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
           bash scripts/try-quarantine.sh
-      - name: Pin Try platform probes
-        id: measure_pin
-        if: ${{ hashFiles('deploy/try-measure.json') != '' }}
-        continue-on-error: true
-        timeout-minutes: 2
-        run: python3 scripts/measure-try-platform.py pin
-      # Plan, show, and policy check consume current cloud state and write the checked plan.
+      - name: Release Try traffic pins
+        if: ${{ steps.try_release.outputs.mode != 'zero-downtime' }}
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          python3 scripts/try-rollout.py unpin
+      - name: Pin Try traffic
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          python3 scripts/try-rollout.py begin
       - name: Create and check plan
+        env:
+          IYI_TRY_MODE: ${{ steps.try_release.outputs.mode }}
         run: |
           if ! terraform -chdir=terraform plan -input=false -no-color -out="$RUNNER_TEMP/iyi.tfplan" >"$RUNNER_TEMP/iyi-plan.log" 2>&1; then
             echo '::error::Terraform plan failed. Check deployer permissions, state access and Terraform configuration.'
@@ -495,7 +540,12 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-show.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1
           fi
-          python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json"
+          case "$IYI_TRY_MODE" in
+            zero-downtime) traffic=pinned ;;
+            closed|disabled) traffic=any ;;
+            *) echo '::error::Unknown Try release mode.'; exit 1 ;;
+          esac
+          python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json" --try-traffic "$traffic"
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -504,12 +554,6 @@ jobs:
       # Recovery verification checks current cloud IAM state.
       - name: Verify live runner recovery
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
-      - name: Perturb Try platform probes
-        id: measure_perturb
-        if: ${{ steps.measure_pin.outputs.run == 'true' && steps.measure_pin.outcome == 'success' }}
-        continue-on-error: true
-        timeout-minutes: 2
-        run: python3 scripts/measure-try-platform.py perturb
       # Apply changes cloud infrastructure using this run's checked plan.
       - name: Apply checked plan
         env:
@@ -521,6 +565,15 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-apply.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1
           fi
+      - name: Stage Try release candidates
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          python3 scripts/try-rollout.py stage
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -530,11 +583,18 @@ jobs:
       - name: Read Try proof audiences
         id: try_audiences
         if: ${{ env.TF_VAR_try_accounts_ready == 'true' }}
+        env:
+          IYI_TRY_MODE: ${{ steps.try_release.outputs.mode }}
         run: |
           front=$(gcloud run services describe iyi-try --project=iyi-lang --region=us-central1 --format='value(status.url)')
           guides=$(gcloud run services describe iyi-guides --project=iyi-lang --region=us-central1 --format='value(status.url)')
           [[ "$front" == https://*.run.app && "$guides" == https://*.run.app ]] || { echo 'Invalid Try proof audiences.' >&2; exit 1; }
-          printf 'front=%s\nguides=%s\n' "$front" "$guides" >> "$GITHUB_OUTPUT"
+          proof=
+          if [[ "$IYI_TRY_MODE" == zero-downtime ]]; then
+            proof=$(gcloud run services describe iyi-try-proof --project=iyi-lang --region=us-central1 --format='value(status.url)')
+            [[ "$proof" == https://*.run.app ]] || { echo 'Invalid compatibility proof audience.' >&2; exit 1; }
+          fi
+          printf 'front=%s\nguides=%s\nproof=%s\n' "$front" "$guides" "$proof" >> "$GITHUB_OUTPUT"
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         id: try_proof_auth
         if: ${{ env.TF_VAR_try_accounts_ready == 'true' }}
@@ -557,13 +617,54 @@ jobs:
           token_format: id_token
           id_token_audience: ${{ steps.try_audiences.outputs.guides }}
           id_token_include_email: true
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: try_compat_auth
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.try_audiences.outputs.proof }}
+          id_token_include_email: true
       # This proof checks the currently deployed services and live endpoints.
       - name: Prove private Try previews
-        if: ${{ env.TF_VAR_try_accounts_ready == 'true' }}
+        if: ${{ env.TF_VAR_try_accounts_ready == 'true' && steps.try_release.outputs.mode != 'zero-downtime' }}
         env:
           IYI_TRY_PROOF_TOKEN: ${{ steps.try_proof_auth.outputs.id_token }}
           IYI_GUIDES_PROOF_TOKEN: ${{ steps.guides_proof_auth.outputs.id_token }}
         run: bash scripts/try-private-proof.sh
+      - name: Release Try runner
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 12
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+          IYI_TRY_COMPAT_TOKEN: ${{ steps.try_compat_auth.outputs.id_token }}
+        run: |
+          bash scripts/main-tip.sh --require "$GITHUB_SHA"
+          python3 scripts/try-rollout.py release iyi-try-runner
+      - name: Release Try front
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 10
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: python3 scripts/try-rollout.py release iyi-try
+      - name: Release Guides
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 8
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: python3 scripts/try-rollout.py release iyi-guides
+      - name: Commit Try release
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 30
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: |
+          bash scripts/try-public.sh smoke-direct
+          python3 scripts/try-rollout.py commit
       # Docs proof uses an ID token scoped only to the deployed Docs audience.
       - name: Read Docs proof audience
         id: docs_audience
@@ -614,6 +715,12 @@ jobs:
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
           bash scripts/deploy.sh
+      - name: Smoke published Try and Guides routes
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 15
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: bash scripts/try-public.sh smoke-hosting
       # Executing ingestion jobs changes cloud data.
       - name: Run configured ingestion jobs
         run: |
@@ -638,15 +745,14 @@ jobs:
         run: python3 scripts/provision-newsletter-db.py
       # Opening the services changes public IAM access.
       - name: Open Try and Guides to anonymous callers
-        id: measure_reopen
-        if: ${{ success() && steps.public_gate.outputs.public == 'true' }}
+        if: ${{ success() && steps.public_gate.outputs.public == 'true' && steps.try_release.outputs.mode != 'zero-downtime' }}
         env:
           GH_TOKEN: ${{ github.token }}
           IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
         run: bash scripts/try-public.sh open
       # Smoke checks must observe the currently deployed public endpoints.
       - name: Smoke anonymous Try and Guides
-        if: ${{ success() && steps.public_gate.outputs.public == 'true' }}
+        if: ${{ success() && steps.public_gate.outputs.public == 'true' && steps.try_release.outputs.mode != 'zero-downtime' }}
         env:
           IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
         run: bash scripts/try-public.sh smoke
@@ -656,78 +762,14 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-      # Quarantine changes cloud IAM after a failed or cancelled deployment.
-      - name: Close Try after failed or cancelled release
+      # Recovery rolls back this run's record or quarantines when its verdict requires it.
+      - name: Recover Try release after failed or cancelled run
         if: ${{ always() && (failure() || cancelled()) && steps.admit.outcome == 'success' && env.TF_VAR_try_accounts_ready == 'true' }}
-        run: bash scripts/try-quarantine.sh
-
-  measure:
-    if: ${{ always() && github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.apply.outputs.measure_run == 'true' }}
-    needs: [apply]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
-    concurrency:
-      group: ${{ needs.apply.result == 'success' && 'iyi-terraform-apply' || format('iyi-measure-cleanup-{0}', github.run_id) }}
-      cancel-in-progress: false
-      queue: max
-    env:
-      IYI_MEASURE_EXPECT_RESULTS: ${{ needs.apply.result == 'success' && needs.apply.outputs.measure_reopen == 'success' && needs.apply.outputs.measure_pin_outcome == 'success' }}
-      IYI_MEASURE_OLD: ${{ needs.apply.outputs.measure_old }}
-      IYI_MEASURE_LATEST: ${{ needs.apply.outputs.measure_latest }}
-      IYI_MEASURE_PUBLIC_OLD: ${{ needs.apply.outputs.measure_public_old }}
-      IYI_MEASURE_PLAN_OK: ${{ needs.apply.outputs.measure_plan_ok }}
-      IYI_MEASURE_TAGGED: ${{ needs.apply.outputs.measure_tagged }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          project_id: ${{ vars.IYI_PROJECT_ID }}
-          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
-          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
-      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
-        with:
-          version: '580.0.0'
-      - name: Observe and restore Try platform probes
-        id: measure_observe
-        if: ${{ always() }}
-        continue-on-error: true
-        run: |
-          if [[ "$IYI_MEASURE_EXPECT_RESULTS" == true ]]; then
-            python3 scripts/measure-try-platform.py observe
-          else
-            python3 scripts/measure-try-platform.py restore
-          fi
-      - name: Measure public probe
-        id: measure_public
-        if: ${{ always() && env.IYI_MEASURE_EXPECT_RESULTS == 'true' }}
-        continue-on-error: true
-        run: python3 scripts/measure-try-platform.py measure_public
-      - name: Prepare Try platform measurement artifact
-        id: measure_report
-        if: ${{ always() }}
-        continue-on-error: true
-        run: python3 scripts/measure-try-platform.py report
-      - name: Upload Try platform measurements
-        id: measure_upload
-        if: ${{ always() }}
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: iyi-try-platform-measurements
-          path: ${{ runner.temp }}/iyi-try-measure-results.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Restore Try platform probes
-        id: measure_restore
-        if: ${{ always() }}
         env:
-          IYI_MEASURE_STEP_OUTCOMES: "pin:${{ needs.apply.outputs.measure_pin_outcome }},perturb:${{ needs.apply.outputs.measure_perturb_outcome }},observe:${{ steps.measure_observe.outcome }},public:${{ steps.measure_public.outcome }},report:${{ steps.measure_report.outcome }},artifact:${{ steps.measure_upload.outcome }}"
-        run: python3 scripts/measure-try-platform.py finish
+          GH_TOKEN: ${{ github.token }}
+          IYI_TRY_MODE: ${{ steps.try_release.outputs.mode }}
+        run: bash scripts/try-recover.sh
+
 
   recover-failed-apply:
     if: ${{ always() && github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (needs.validate.result != 'success' || needs.build.result != 'success' || needs.apply.result != 'success') }}
@@ -744,16 +786,17 @@ jobs:
     env:
       IYI_PROJECT_ID: ${{ vars.IYI_PROJECT_ID }}
       TF_VAR_try_accounts_ready: 'true'
+      IYI_TRY_MODE: ${{ needs.apply.outputs.try_mode }}
       TF_VAR_custom_domains_enabled: ${{ vars.IYI_CUSTOM_DOMAINS_ENABLED || 'false' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      # Admission checks the live main ref and must run before authentication.
-      - name: Admit only current main recovery
+      # Closed recovery must admit the current main revision before authentication.
+      - name: Admit closed recovery
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/main-tip.sh --require "$GITHUB_SHA"
+        run: bash scripts/try-recover.sh --admit-closed
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -763,13 +806,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-      # Recovery changes cloud IAM and must run after an admitted failed apply.
-      - name: Close Try and Guides after failed apply
+      # Ownership guards rollback; the helper checks main only before quarantine.
+      - name: Recover Try release after failed apply
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          bash scripts/main-tip.sh --require "$GITHUB_SHA"
-          bash scripts/try-quarantine.sh
+        run: bash scripts/try-recover.sh --job
 
   docs-proof:
     if: ${{ github.repository == 'iyilang/infra' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}

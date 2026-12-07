@@ -90,7 +90,7 @@ if args[:4] == ["run", "services", "describe", "iyi-try-runner"] and "--format=j
                       "metadata": {"name": "iyi-try-runner", "annotations": annotations}}))
     sys.exit(0)
 if args[:3] == ["run", "services", "describe"] and args[3] in urls and "--format=value(status.url)" in args:
-    print(urls[args[3]])
+    print(json.loads(os.environ.get("SERVICE_URLS_JSON", "{}")).get(args[3], urls[args[3]]))
     sys.exit(0)
 if args[:3] == ["run", "services", "get-iam-policy"] and args[3] in urls:
     service = args[3]
@@ -319,6 +319,118 @@ with tempfile.TemporaryDirectory() as directory:
         result = subprocess.run(["bash", str(script), mode], cwd=ROOT, env=base | options | extra,
                                 capture_output=True, text=True)
         return result, calls.read_text(encoding="utf-8"), json.loads(state_path.read_text(encoding="utf-8"))
+
+    def smoke_split_tests():
+        opened = ["iyi-try", "iyi-guides"]
+        old_redirect = "https://iyi-guides.web.app/"
+
+        def assert_only_direct(log):
+            requests = [line for line in log.splitlines() if line.startswith("curl ")]
+            assert not any("web.app" in line or "iyi.dev" in line for line in requests), (
+                "direct smoke must not request Hosting or permanent origins", log)
+            return requests
+
+        def assert_only_hosting(log):
+            assert not any(line.startswith("gcloud ") or
+                           (line.startswith("curl ") and ".run.app" in line)
+                           for line in log.splitlines()), (
+                "Hosting smoke must not call gcloud or request run.app", log)
+
+        result, log, _ = run("smoke-direct", public=opened, custom=True, REDIRECT_LOCATION=old_redirect)
+        requests = assert_only_direct(log)
+        assert result.returncode == 0 and "Public Try direct smoke passed." in result.stdout, (
+            "direct smoke must work before the configured redirect is published", log, result.stdout, result.stderr)
+        for url in ("https://runner-test.run.app/execute", "https://front-test.run.app/health",
+                    "https://guides-test.run.app/health", "https://front-test.run.app/api/v1/limits"):
+            assert any(url in line for line in requests), ("missing direct smoke request", url, log)
+        assert any("https://runner-test.run.app/execute" in line and "-X POST" in line for line in requests), log
+        assert any("https://front-test.run.app/api/v1/limits" in line and
+                   "Fastly-Client-IP:" in line and "X-Forwarded-For:" in line for line in requests), log
+
+        for extra, public, failure in (
+            ({"RUNNER_POST_STATUS": "200"}, opened, "runner-refused"),
+            ({}, ["iyi-try"], "guides-run-health"),
+            ({"SPOOF_DIRECT": "true"}, opened, "identity-direct-forged"),
+            ({}, [], "front-health"),
+        ):
+            result, log, _ = run("smoke-direct", public=public, custom=True, **extra)
+            assert_only_direct(log)
+            assert result.returncode != 0 and f"Public check {failure} failed." in result.stderr, (
+                "direct smoke must refuse a broken direct path", extra, public, log, result.stderr)
+        for service in ("iyi-try", "iyi-guides", "iyi-try-runner"):
+            result, log, _ = run("smoke-direct", public=opened, custom=True,
+                                 SERVICE_URLS_JSON=json.dumps({service: "https://invalid.example"}))
+            assert result.returncode != 0 and "Invalid public Try service URLs." in result.stderr and \
+                "curl " not in log, ("invalid service URL must be refused", service, log, result.stderr)
+
+        result, log, _ = run("smoke-hosting", public=opened, custom=True, REDIRECT_LOCATION=old_redirect)
+        assert_only_hosting(log)
+        assert result.returncode != 0 and "Public check try-root-redirect failed." in result.stderr, (
+            "Hosting smoke must reject the old redirect", log, result.stderr)
+
+        result, log, _ = run("smoke-hosting", public=opened, custom=True)
+        assert_only_hosting(log)
+        assert result.returncode == 0 and "Public Try Hosting smoke passed." in result.stdout, (
+            "Hosting smoke must accept the published redirect", log, result.stdout, result.stderr)
+        for url in ("https://iyi-try.web.app/", "https://iyi-try.web.app/health",
+                    "https://iyi-try.web.app/openapi.json", "https://iyi-guides.web.app/health",
+                    "https://iyi-guides.web.app/", "https://iyi-guides.web.app/api/v1/versions",
+                    "https://iyi-guides.web.app/api/v1/limits", "https://try.iyi.dev/",
+                    "https://try.iyi.dev/health", "https://try.iyi.dev/openapi.json",
+                    "https://guides.iyi.dev/health", "https://guides.iyi.dev/",
+                    "https://guides.iyi.dev/api/v1/versions", "https://guides.iyi.dev/api/v1/limits"):
+            assert any(line.startswith("curl ") and url in line for line in log.splitlines()), (
+                "missing Hosting smoke request", url, log)
+        for check in ("guides-health", "guides-home", "guides-versions", "try-root-redirect", "try-health",
+                      "try-openapi", "permanent-try-root-redirect", "permanent-try-health",
+                      "permanent-try-openapi", "permanent-guides-health", "permanent-guides-home",
+                      "permanent-guides-versions", "identity-permanent-normal", "identity-permanent-forged",
+                      "identity-hosting-normal", "identity-hosting-forged"):
+            assert f"Public check {check} passed." in result.stdout, ("missing Hosting check", check, result.stdout)
+
+        result, log, _ = run("smoke-hosting", public=opened, REDIRECT_LOCATION=old_redirect)
+        assert_only_hosting(log)
+        assert result.returncode == 0 and "Public Try Hosting smoke passed." in result.stdout and \
+            "https://guides.iyi.dev/" not in log and "https://try.iyi.dev/" not in log, (
+                "default Hosting smoke must skip permanent origins", log, result.stdout, result.stderr)
+        for extra, failure in (
+            ({"SPOOF_HOSTING": "true"}, "identity-hosting-forged"),
+            ({"SPOOF_PERMANENT": "true"}, "identity-permanent-forged"),
+            ({"GUIDES_DEST_STATUS": "503"}, "permanent-guides-home"),
+        ):
+            result, log, _ = run("smoke-hosting", public=opened, custom=True, **extra)
+            assert_only_hosting(log)
+            assert result.returncode != 0 and f"Public check {failure} failed." in result.stderr, (
+                "Hosting smoke must refuse a broken Hosting path", extra, log, result.stderr)
+
+        result, log, _ = run("smoke", public=opened, custom=True)
+        assert result.returncode == 0 and all(message in result.stdout for message in (
+            "Public Try direct smoke passed.", "Public Try Hosting smoke passed.", "Public Try smoke passed:")), (
+                "combined smoke must run both checks", log, result.stdout, result.stderr)
+        assert "https://runner-test.run.app/execute" in log and "https://iyi-try.web.app/" in log, log
+        result, log, _ = run("smoke", public=opened, custom=True, REDIRECT_LOCATION=old_redirect)
+        assert result.returncode != 0 and "Public Try direct smoke passed." in result.stdout and \
+            "Public check try-root-redirect failed." in result.stderr, (
+                "combined smoke must still reject a stale Hosting redirect", log, result.stdout, result.stderr)
+
+        result, log, state = run("open", custom=True)
+        assert result.returncode == 0 and sorted(state["public"]) == sorted(opened) and \
+            "Public Try smoke passed:" in result.stdout, (
+                "open must still grant and run the combined smoke", log, state, result.stdout, result.stderr)
+        result, log, state = run("open", custom=True, REDIRECT_LOCATION=old_redirect)
+        assert result.returncode != 0 and state["public"] == [] and \
+            "Public check try-root-redirect failed." in result.stderr and \
+            "Open failed or was interrupted; quarantining Try and Guides." in result.stderr, (
+                "open must still quarantine both services when Hosting smoke fails", log, state, result.stderr)
+
+        for mode in ("", "unknown"):
+            result, log, _ = run(mode, public=opened, custom=True)
+            assert result.returncode == 2 and "usage: try-public.sh open|smoke|smoke-direct|smoke-hosting" \
+                in result.stderr and not log, ("invalid mode must report usage", mode, log, result.stderr)
+
+    smoke_split_tests()
+    if os.environ.get("IYI_TEST_FOCUS") == "smoke-split":
+        raise SystemExit(0)
 
     def assert_contained(result, log, state):
         assert result.returncode != 0, ("the failed open must remain failed", result.stdout, result.stderr)

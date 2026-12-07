@@ -12,6 +12,14 @@ elif [[ $# != 0 ]]; then
   exit 2
 fi
 
+# Modes the workflow writes: empty when no classification ran, closed, zero-downtime, and
+# disabled, which classify writes while Try accounts are not ready. Anything else refuses.
+mode=${IYI_TRY_MODE:-}
+case "$mode" in
+  ""|closed|zero-downtime|disabled) ;;
+  *) echo 'Unknown Try release mode; refusing recovery.' >&2; exit 1 ;;
+esac
+
 # Closed context is IYI_TRY_MODE=closed, or a release or public flag that is false,
 # missing, malformed, wrong-typed or duplicated. It is decided from local files only.
 # It never calls GCS or the driver, and it quarantines whatever the flags say.
@@ -83,6 +91,13 @@ if [[ "$closed_context" == true ]]; then
     echo 'Try release recovery did not finish.' >&2
     exit 1
   fi
+  exit 0
+fi
+
+# With both flags enabled, an empty mode means this run started no transaction.
+# Reconciliation owns any interrupted earlier transaction.
+if [[ -z "$mode" ]]; then
+  printf '%s\n' '{"quarantine":false,"reason":"no transaction started by this run","unverifiable":[]}'
   exit 0
 fi
 

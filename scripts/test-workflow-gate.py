@@ -1203,7 +1203,8 @@ print("mutation detected: workflow expression in inline and multiline commands")
 
 
 def exercise_reconciliation(script, *, flag='{"zero_downtime": false}', status=0,
-                            quarantine=False, reason="no active release", bad_verdict=False, tip_fail_at=0):
+                            quarantine=False, reason="no active release", bad_verdict=False, tip_fail_at=0,
+                            fault_stage="", fault="", missing_mode=False, recovery_entry=None):
     """Execute the workflow shell with a fake driver and the real flag parser."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -1212,6 +1213,7 @@ def exercise_reconciliation(script, *, flag='{"zero_downtime": false}', status=0
         (root / "deploy/try-release.json").write_text(flag, encoding="utf-8")
         log, output = root / "calls", root / "output"
         output.write_text("", encoding="utf-8")
+        log.write_text("", encoding="utf-8")
         (root / "scripts/main-tip.sh").write_text('''#!/bin/bash
 echo main-tip >> "$CALLS"
 count=$(grep -cx main-tip "$CALLS")
@@ -1224,6 +1226,25 @@ from pathlib import Path
 with open(os.environ["CALLS"], "a", encoding="utf-8") as calls:
     calls.write(sys.argv[1] + "\\n")
 rollout = runpy.run_path(os.environ["REAL_ROLLOUT"])
+if sys.argv[1] == os.environ["CASE_FAULT_STAGE"]:
+    fixture = runpy.run_path(os.environ["ROLLOUT_TEST"])
+    r = fixture["r"]
+    class FaultCloud(fixture["FakeCloud"]):
+        def get_object(self, name):
+            if name == r.ACTIVE:
+                real = r.Cloud()
+                def request(method, url, body=None):
+                    with open(os.environ["CALLS"], "a", encoding="utf-8") as calls:
+                        calls.write("gcs-" + os.environ["CASE_FAULT"] + "\\n")
+                    if os.environ["CASE_FAULT"] == "503":
+                        raise r.CloudError("injected 503", 503)
+                    return {"x-goog-generation": "1"}, b"not JSON"
+                real.request = request
+                return real.get_object(name)
+            return super().get_object(name)
+    sys.exit(r.main(sys.argv[1:], cloud=FaultCloud(), env=os.environ, root=Path.cwd()))
+if sys.argv[1] == "classify" and os.environ["CASE_MISSING_MODE"] == "true":
+    sys.exit(0)
 try:
     enabled = rollout["read_flag"](Path.cwd())
 except Exception:
@@ -1254,9 +1275,47 @@ sys.exit(2)
             "CASE_STATUS": str(status), "CASE_QUARANTINE": str(quarantine).lower(),
             "TIP_FAIL_AT": str(tip_fail_at),
             "CASE_REASON": reason, "CASE_BAD_VERDICT": str(bad_verdict).lower(),
+            "ROLLOUT_TEST": str(Path("scripts/test-try-rollout.py").resolve()),
+            "CASE_FAULT_STAGE": fault_stage, "CASE_FAULT": fault,
+            "CASE_MISSING_MODE": str(missing_mode).lower(),
+            "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
+            "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+            "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+            "IYI_PROJECT_ID": "iyi-lang", "IYI_TRY_PUBLIC": "true",
+            "TF_VAR_try_accounts_ready": "true",
         }
         result = run_actions_script(script, env=env, cwd=root)
-        return result.returncode, log.read_text(encoding="utf-8").splitlines(), output.read_text(encoding="utf-8")
+        calls = log.read_text(encoding="utf-8").splitlines()
+        produced = output.read_text(encoding="utf-8")
+        if recovery_entry is None:
+            return result.returncode, calls, produced
+
+        (root / "deploy/try-guides.json").write_text('{"public": true}', encoding="utf-8")
+        (root / "scripts/try-recover.sh").symlink_to(Path("scripts/try-recover.sh").resolve())
+        (root / "bin").mkdir()
+        for name in ("gcloud", "gsutil", "curl"):
+            command = root / "bin" / name
+            command.write_text('#!/bin/bash\necho forbidden-cloud >> "$CALLS"\nexit 97\n', encoding="utf-8")
+            command.chmod(0o755)
+        env["PATH"] = str(root / "bin") + os.pathsep + os.environ["PATH"]
+        modes = [line[5:] for line in produced.splitlines() if line.startswith("mode=")]
+        env["IYI_TRY_MODE"] = modes[-1] if modes else ""
+        if recovery_entry == "in-job":
+            steps = [step_model(apply_model, "Recover Try release after failed or cancelled run")]
+        else:
+            steps = job_model(recover, "recover-failed-apply")["steps"]
+        recovery_output = ""
+        recovery_status = None
+        for item in steps:
+            if "run" not in item:
+                continue
+            recovery_result = run_actions_script(item["run"], env=env, cwd=root, shell=item.get("shell"))
+            recovery_output += recovery_result.stdout
+            recovery_status = recovery_result.returncode
+            if recovery_status:
+                break
+        after = log.read_text(encoding="utf-8").splitlines()[len(calls):]
+        return result.returncode, calls, produced, recovery_status, recovery_output, after
 
 
 reconcile_script = step_model(apply_model, "Reconcile and classify Try release")["run"]
@@ -1321,6 +1380,57 @@ for flag, reason, bad_verdict in (
     status, calls, _ = exercise_reconciliation(reconcile_script, flag=flag, status=1,
                                               reason=reason, bad_verdict=bad_verdict)
     require(status != 0 and "classify" not in calls, f"unsafe reconciliation continued: {flag}, {reason}")
+
+def pre_release_failure_holds(body):
+    result, ran, outputs = replay_apply(body, ("try_release",), mode="")
+    return (result == "failure" and outputs["try_mode"] == "" and
+            CLOSE in ran and "Apply checked plan" not in ran and
+            "Close Try and Guides to anonymous callers before deploy" not in ran and
+            "Release Try traffic pins" not in ran and "Pin Try traffic" not in ran)
+
+
+expected_verdict = {"quarantine": False, "reason": "no transaction started by this run", "unverifiable": []}
+for stage in ("reconcile", "classify"):
+    for fault in ("503", "malformed"):
+        for entry in ("in-job", "standalone"):
+            status, calls, output, recover_status, recover_output, after = exercise_reconciliation(
+                reconcile_script, flag='{"zero_downtime": true}', fault_stage=stage, fault=fault,
+                recovery_entry=entry)
+            require(status != 0 and output == "" and calls[-1] == "gcs-" + fault,
+                    f"{stage} {fault} must fail with an empty mode before later steps: {calls}, {output}")
+            require(pre_release_failure_holds(apply),
+                    f"{stage} {fault} must route to recovery without a deploy mutation")
+            require(recover_status == 0 and json.loads(recover_output) == expected_verdict and not after,
+                    f"{entry} recovery after {stage} {fault} was not a no-op: {after}, {recover_output}")
+
+for dependency in ("validate", "build"):
+    results = ("failure", "success", "skipped") if dependency == "validate" else ("success", "failure", "skipped")
+    require(recovery_runs(recover, *results), f"{dependency} failure must schedule standalone recovery")
+    status, calls, output, recover_status, recover_output, after = exercise_reconciliation(
+        "exit 1", flag='{"zero_downtime": true}', recovery_entry="standalone")
+    require(status != 0 and output == "" and recover_status == 0 and not after and
+            json.loads(recover_output) == expected_verdict,
+            f"standalone recovery after {dependency} failure must be a no-op: {after}")
+
+def refuses_missing_mode(script):
+    status, calls, output = exercise_reconciliation(script, flag='{"zero_downtime": true}', missing_mode=True)
+    return status != 0 and output == "" and calls == ["main-tip", "reconcile", "classify"]
+
+
+require(refuses_missing_mode(reconcile_script),
+        "a successful classify command without a mode must fail before deploy mutations")
+mode_check = reconcile_script.index("mode=$(grep '^mode=' \"$GITHUB_OUTPUT\" || true)")
+without_check = (reconcile_script[:mode_check] +
+                 reconcile_script[reconcile_script.index("esac\n", mode_check) + len("esac\n"):])
+require(without_check != reconcile_script and not refuses_missing_mode(without_check),
+        "a classify step that accepts a missing mode must be detected")
+print("mutation detected: classify step accepts a missing mode")
+
+apply_always = changed_step(workflow, "Apply checked plan", "- name: Apply checked plan\n",
+                            "- name: Apply checked plan\n        if: ${{ always() }}\n")
+require(apply_always != workflow and not pre_release_failure_holds(job_in(apply_always, "apply")),
+        "the gate must reject an apply that runs after an empty-mode classification failure")
+print("mutation detected: apply runs after an empty-mode classification failure")
 
 
 def exercise_plan(script, mode):

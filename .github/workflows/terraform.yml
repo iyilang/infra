@@ -499,6 +499,12 @@ jobs:
             exit "$status"
           fi
           python3 scripts/try-rollout.py classify
+          # Apply must never run on a mode that classification did not write.
+          mode=$(grep '^mode=' "$GITHUB_OUTPUT" || true)
+          case "$mode" in
+            mode=closed|mode=disabled|mode=zero-downtime) ;;
+            *) echo '::error::Try classification did not produce a valid mode.'; exit 1 ;;
+          esac
       # Closed mode retains the existing quarantine and private-preview path.
       # Quarantine changes cloud IAM and must run on every admitted deployment.
       - name: Close Try and Guides to anonymous callers before deploy

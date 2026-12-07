@@ -663,7 +663,7 @@ jobs:
         env:
           IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
         run: |
-          bash scripts/try-public.sh smoke
+          bash scripts/try-public.sh smoke-direct
           python3 scripts/try-rollout.py commit
       # Docs proof uses an ID token scoped only to the deployed Docs audience.
       - name: Read Docs proof audience
@@ -715,6 +715,12 @@ jobs:
         run: |
           bash scripts/main-tip.sh --require "$GITHUB_SHA"
           bash scripts/deploy.sh
+      - name: Smoke published Try and Guides routes
+        if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
+        timeout-minutes: 15
+        env:
+          IYI_TRY_PUBLIC: ${{ steps.public_gate.outputs.public }}
+        run: bash scripts/try-public.sh smoke-hosting
       # Executing ingestion jobs changes cloud data.
       - name: Run configured ingestion jobs
         run: |

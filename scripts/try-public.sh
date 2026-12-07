@@ -17,7 +17,7 @@ fi
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 bases=$(bash "$script_dir/public-bases.sh") || exit 1
 read -r public_mode guides_base try_base <<<"$bases"
-mode=${1:?usage: try-public.sh open|smoke}
+mode=${1:-}
 region=us-central1
 # IAM changes can take a short time to reach anonymous requests. Each smoke
 # check retries until this budget ends.
@@ -199,7 +199,7 @@ run_check() {
   echo "Public check $name passed."
 }
 
-smoke() {
+smoke_direct() {
   front=$(service_url iyi-try)
   guides_run=$(service_url iyi-guides)
   runner=$(service_url iyi-try-runner)
@@ -210,6 +210,12 @@ smoke() {
   run_check runner-refused check_runner_refused
   run_check front-health check_front_health
   run_check guides-run-health check_guides_run_health
+  run_check identity-direct-forged check_identity identity-direct-forged "$front/api/v1/limits" \
+    -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'
+  echo 'Public Try direct smoke passed.'
+}
+
+smoke_hosting() {
   run_check guides-health check_guides_hosting_health
   run_check guides-home check_guides_home
   run_check guides-versions check_guides_versions
@@ -232,16 +238,22 @@ smoke() {
   run_check identity-hosting-normal check_identity identity-hosting-normal "https://iyi-guides.web.app/api/v1/limits"
   run_check identity-hosting-forged check_identity identity-hosting-forged "https://iyi-guides.web.app/api/v1/limits" \
     -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'
-  run_check identity-direct-forged check_identity identity-direct-forged "$front/api/v1/limits" \
-    -H 'Fastly-Client-IP: 192.0.2.1' -H 'X-Forwarded-For: 198.51.100.7'
+  echo 'Public Try Hosting smoke passed.'
+}
+
+smoke() {
+  smoke_direct
+  smoke_hosting
   echo 'Public Try smoke passed: the runner refuses anonymous callers, both fronts answer, and the shared identity holds for normal and forged-header requests.'
 }
 
 case "$mode" in
   open) open ;;
   smoke) smoke ;;
+  smoke-direct) smoke_direct ;;
+  smoke-hosting) smoke_hosting ;;
   *)
-    echo 'usage: try-public.sh open|smoke' >&2
+    echo 'usage: try-public.sh open|smoke|smoke-direct|smoke-hosting' >&2
     exit 2
     ;;
 esac

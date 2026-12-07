@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the actual private Docs proof against controlled HTTP responses."""
+"""Exercise both Docs proof modes against controlled HTTP responses."""
 import json
 import os
 from pathlib import Path
@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
-PROOF = ROOT / "scripts/docs-private-proof.sh"
+PROOF = ROOT / "scripts/docs-proof.sh"
 GENERATION = "std-" + "a" * 64
 EXPORT = "exports/sha256/" + "b" * 64 + ".json"
 RECORD = "builds/std/@v/0.22.0/std/json/" + "c" * 64 + ".json"
@@ -31,7 +31,8 @@ with Path(os.environ["CALLS"]).open("a", encoding="utf-8") as out:
     out.write(json.dumps({"url": url, "auth": auth, "args": args}) + "\\n")
 if auth and config != 'header = "Authorization: Bearer proof-token"\\n':
     sys.exit(2)
-if not auth and ("Cache-Control: no-cache" not in args or "Pragma: no-cache" not in args or "?docs-private-proof=" not in url):
+public = os.environ.get("IYI_DOCS_PROOF_MODE") == "public"
+if not auth and not public and ("Cache-Control: no-cache" not in args or "Pragma: no-cache" not in args or "?docs-private-proof=" not in url):
     sys.exit(2)
 mutant = os.environ.get("MUTANT", "")
 generation, export, record = os.environ["GENERATION"], os.environ["EXPORT"], os.environ["RECORD"]
@@ -50,10 +51,12 @@ def renderer_404(raw):
         page = page.replace("</body>", "index/" + generation + ".json</body>")
     return page
 csp = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
-headers = {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp, "X-Content-Type-Options": "nosniff"}
+headers = {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": csp,
+           "X-Content-Type-Options": "nosniff", "Referrer-Policy": "strict-origin-when-cross-origin",
+           "X-Robots-Tag": "noindex, nofollow"}
 status = 200
 body = ""
-if not auth:
+if not auth and not public:
     status = 403
     if mutant == "anonymous-open": status = 200
     if mutant == "anonymous-cache-age": headers["Age"] = "9"
@@ -61,10 +64,19 @@ if not auth:
 elif path == "/health":
     body = "broken" if mutant == "health" else "ok"
 elif path == "/std":
-    body = '<h1 class="docs-type-name">Standard library</h1>'
+    body = '<h1 class="docs-type-name">Standard library</h1> in 17 groups Text and strings std/json'
     if mutant == "std-page": body = "login"
+    if mutant == "std-groups": body = body.replace("in 17 groups", "in 1 group")
     if mutant == "csp": headers["Content-Security-Policy"] = csp + "; script-src *"
     if mutant == "nosniff": headers.pop("X-Content-Type-Options")
+    if mutant == "noindex": headers.pop("X-Robots-Tag")
+    if mutant == "referrer": headers["Referrer-Policy"] = "unsafe-url"
+elif path == "/browse":
+    body = '<h1 class="docs-type-name">Browse documentation</h1> in 17 groups std/json'
+    if mutant == "browse-groups": body = "Browse documentation"
+elif path == "/packages":
+    body = "No community packages are documented here yet."
+    if mutant == "packages-empty": body = "Packages"
 elif path == "/std/json":
     body = '<h1 class="docs-type-name">std/json</h1>' if mutant != "module-page" else "error"
 elif path == "/std/json/-/index.md":
@@ -126,6 +138,7 @@ print(status, end="")
         "TF_VAR_docs_accounts_ready": "true",
         "TF_VAR_service_images": json.dumps({"iyi-docs": "sha256:test"}),
         "MUTANT": "",
+        "IYI_DOCS_PROOF_MODE": "private",
         "GENERATION": GENERATION, "EXPORT": EXPORT, "RECORD": RECORD,
         "IYI_DOCS_PROOF_URL": "https://iyi-docs-example-uc.a.run.app",
         "IYI_DOCS_PROOF_TOKEN": "proof-token",
@@ -189,4 +202,25 @@ print(status, end="")
         result, log = run(**overrides)
         assert result.returncode != 0 and not log, (overrides, result.stderr, log)
 
-print("Docs private proof accepts the renderer contract and rejects unsafe HTTP mutations.")
+    public_env = {"IYI_DOCS_PROOF_MODE": "public", "IYI_DOCS_PROOF_URL": "", "IYI_DOCS_PROOF_TOKEN": ""}
+    result, log = run(**public_env)
+    assert result.returncode == 0, ("public Hosting proof failed", result.stderr)
+    assert log and all(not entry["auth"] and entry["url"].startswith("https://iyi-docs.web.app/")
+                       for entry in log), "public Hosting proof must use anonymous requests"
+    paths = [entry["url"].split(".app", 1)[1] for entry in log]
+    assert paths == ["/health", "/std", "/browse", "/packages", "/std/json",
+                     "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                     "/std/-/exports.json", "/docs-proof-absent", *("/" + p for p in STORE)], paths
+    for mutant in ("health", "std-page", "std-groups", "browse-groups", "packages-empty",
+                   "csp", "duplicate-csp", "nosniff", "noindex", "referrer", "module-page",
+                   "index-json", "store-raw", "mixed-current", "mixed-index", "mixed-export", "mixed-record"):
+        result, _ = run(**(public_env | {"MUTANT": mutant}))
+        assert result.returncode != 0, f"public proof accepted unsafe response: {mutant}"
+    for overrides in ({"IYI_DOCS_PROOF_TOKEN": "not-anonymous"},
+                      {"IYI_DOCS_PROOF_URL": "https://evil.example"},
+                      {"TF_VAR_docs_accounts_ready": "false"},
+                      {"TF_VAR_service_images": "{}"}):
+        result, log = run(**(public_env | overrides))
+        assert result.returncode != 0 and not log, (overrides, result.stderr, log)
+
+print("Docs private and public proofs reject unsafe HTTP mutations.")

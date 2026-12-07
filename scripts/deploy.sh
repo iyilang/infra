@@ -16,12 +16,14 @@ fi
 case "${IYI_DOCS_PUBLIC:-false}" in
   false) ;;
   true)
-    if [[ "${TF_VAR_docs_accounts_ready:-false}" != true ]]; then
+    [[ "${TF_VAR_docs_accounts_ready:-false}" == true ]] || {
       echo 'Public Docs requires ready accounts.' >&2
-    else
-      echo 'Public Docs rollout is not implemented.' >&2
-    fi
-    exit 1
+      exit 1
+    }
+    jq -e '.["iyi-docs"] | strings | test("[^[:space:]]")' <<<"$images" >/dev/null || {
+      echo 'Public Docs requires a configured service image.' >&2
+      exit 1
+    }
     ;;
   *) echo 'IYI_DOCS_PUBLIC must be true or false.' >&2; exit 1 ;;
 esac
@@ -79,6 +81,17 @@ for entry in "iyi-probe-public iyi-probe probe/firebase.json" \
     deploy_site "$site" "$config"
   fi
 done
+
+# Publish Docs only after the checked plan has opened its Cloud Run service.
+if [[ "${IYI_DOCS_PUBLIC:-false}" == true ]]; then
+  if ! jq -e '.hosting.rewrites == [{"source":"**","run":{"serviceId":"iyi-docs","region":"us-central1"}}] and
+    (.hosting.redirects // []) == []' hosting/docs.firebase.json >/dev/null; then
+    echo 'Docs Hosting must rewrite all routes to the Docs service.' >&2
+    exit 1
+  fi
+  gcloud run services describe iyi-docs --project "$project" --region us-central1 --format='value(metadata.name)' >/dev/null
+  deploy_site iyi-docs hosting/docs.firebase.json
+fi
 
 # Live Try and Guides configurations ship only with the committed public gate.
 # Their private previews were proven earlier in this run. Anonymous access opens

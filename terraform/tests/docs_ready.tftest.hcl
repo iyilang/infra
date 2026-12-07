@@ -14,6 +14,11 @@ run "docs_ready_first_plan" {
   command = plan
 
   assert {
+    condition     = var.docs_accounts_ready
+    error_message = "The Docs plan fixture must use ready accounts."
+  }
+
+  assert {
     condition     = !contains([for env in google_cloud_run_v2_service.services["iyi-docs"].template[0].containers[0].env : env.name], "PUBLIC_BASE_URL")
     error_message = "Private Docs must not depend on its unreleased Hosting URL."
   }

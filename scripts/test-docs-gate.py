@@ -40,44 +40,55 @@ OUTPUTS = """    outputs:
       docs_enabled: ${{ steps.docs_audience.outputs.enabled }}
       docs_auth: ${{ steps.docs_proof_auth.outcome }}
       docs_proof: ${{ steps.docs_proof.outcome }}
+      docs_public: ${{ steps.docs_gate.outputs.public }}
+      docs_public_proof: ${{ steps.docs_public_proof.outcome }}
 """
 
 
 def proof_contract(body):
     audience = step(body, "Read Docs proof audience")
     proof = step(body, "Prove private Docs")
+    public_proof = step(body, "Prove public Docs")
     auth = re.search(r"(?ms)^      - uses: google-github-actions/auth@[^\n]+\n        id: docs_proof_auth\n(.*?)(?=^      - (?:name|uses):|\Z)", body)
     deploy = step(body, "Deploy Hosting")
     order = [body.find(f"      - name: {name}\n") for name in (
         "Read the Docs public gate", "Create and check plan", "Apply checked plan",
-        "Prove private Try previews", "Read Docs proof audience", "Prove private Docs", "Deploy Hosting")]
+        "Prove private Try previews", "Read Docs proof audience", "Prove private Docs",
+        "Deploy Hosting", "Prove public Docs")]
     return (all(n >= 0 for n in order) and order == sorted(order) and
-            "if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}" in audience and
+            "if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}" in audience and
             "if: ${{ steps.docs_audience.outputs.enabled == 'true' }}" in proof and
             auth is not None and "if: ${{ steps.docs_audience.outputs.enabled == 'true' }}" in auth.group(1) and
             "id_token_audience: ${{ steps.docs_audience.outputs.url }}" in auth.group(1) and
             "create_credentials_file: false" in auth.group(1) and
             "IYI_DOCS_PROOF_URL: ${{ steps.docs_audience.outputs.url }}" in proof and
             "IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}" in proof and
-            "run: bash scripts/docs-private-proof.sh" in proof and
+            "run: bash scripts/docs-proof.sh" in proof and
             "IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}" in deploy and
-            len(re.findall(r"(?ms)^      - (?:name: [^\n]*Docs[^\n]*|uses: [^\n]*\n        id: docs_[^\n]*)(?:(?!^      - ).)*?^        continue-on-error: true$", body)) == 3 and
+            "if: ${{ steps.docs_gate.outputs.public == 'true' }}" in public_proof and
+            "IYI_DOCS_PROOF_MODE: public" in public_proof and
+            "run: bash scripts/docs-proof.sh" in public_proof and
+            len(re.findall(r"(?ms)^      - (?:name: [^\n]*Docs[^\n]*|uses: [^\n]*\n        id: docs_[^\n]*)(?:(?!^      - ).)*?^        continue-on-error: true$", body)) == 4 and
             "continue-on-error: true" in audience and "continue-on-error: true" in auth.group(1) and
             "id: docs_proof\n" in proof and "continue-on-error: true" in proof and
+            "id: docs_public_proof\n" in public_proof and "continue-on-error: true" in public_proof and
             OUTPUTS in body.split("\n    steps:\n", 1)[0])
 
 
 assert proof_contract(apply), "Docs proof must follow private Try proof and use the service audience"
 for old, new in (
-    ("if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}", "if: ${{ true }}"),
+    ("if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}", "if: ${{ true }}"),
     ("id_token_audience: ${{ steps.docs_audience.outputs.url }}", "id_token_audience: https://wrong.run.app"),
     ("IYI_DOCS_PROOF_TOKEN: ${{ steps.docs_proof_auth.outputs.id_token }}", "IYI_DOCS_PROOF_TOKEN: wrong"),
-    ("        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n        continue-on-error: true\n",
-     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' }}\n"),
+    ("        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}\n        continue-on-error: true\n",
+     "        id: docs_audience\n        if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}\n"),
     ("        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
      "        id: docs_proof_auth\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
     ("        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n        continue-on-error: true\n",
      "        id: docs_proof\n        if: ${{ steps.docs_audience.outputs.enabled == 'true' }}\n"),
+    ("        id: docs_public_proof\n        if: ${{ steps.docs_gate.outputs.public == 'true' }}\n        continue-on-error: true\n",
+     "        id: docs_public_proof\n        if: ${{ steps.docs_gate.outputs.public == 'true' }}\n"),
+    ("IYI_DOCS_PROOF_MODE: public", "IYI_DOCS_PROOF_MODE: private"),
     ("      - name: Read the Docs public gate\n        id: docs_gate\n",
      "      - name: Read the Docs public gate\n        id: docs_gate\n        continue-on-error: true\n"),
     ("docs_auth: ${{ steps.docs_proof_auth.outcome }}", "docs_auth: ${{ steps.docs_audience.outcome }}"),
@@ -86,8 +97,8 @@ for old, new in (
     mutant = apply.replace(old, new, 1)
     assert mutant != apply and not proof_contract(mutant), old
 
-assert json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8")) == {"public": False}, \
-    "public Docs rollout is not implemented"
+rollout = json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8"))
+assert set(rollout) == {"public"} and type(rollout["public"]) is bool
 
 hosting = json.loads((ROOT / "hosting/docs.firebase.json").read_text(encoding="utf-8"))["hosting"]
 assert hosting["site"] == "iyi-docs" and hosting["public"] == "empty"
@@ -156,21 +167,24 @@ sys.exit(2)
     for value, ready_state, expected in (({"public": False}, "true", True),
                                          ({"public": False}, "false", True),
                                          ({"public": True}, "false", False),
-                                         ({"public": True}, "true", False),
+                                         ({"public": True}, "true", True),
                                          ({"public": "false"}, "true", False),
                                          ({"public": False, "extra": 1}, "true", False),
                                          ({}, "true", False)):
         result, written, log = run_gate(value, ready=ready_state)
         assert (result.returncode == 0) == expected and not log, (value, result.stderr, log)
         if expected:
-            assert written == ["public=false"], written
+            assert written == [f"public={str(value['public']).lower()}"], written
 
-    bypass = gate.replace('if [[ "$public" == true ]]; then', 'if false; then', 1)
+    bypass = gate.replace('if [[ "$public" == true && "$TF_VAR_docs_accounts_ready" != true ]]; then',
+                          'if false; then', 1)
     assert bypass != gate
-    for ready_state in ("false", "true"):
-        result, _, _ = run_gate({"public": True}, ready=ready_state, code=bypass)
-        assert result.returncode == 0, f"public gate bypass did not admit true/{ready_state}"
-        print(f"mutation detected: removing the Docs public guard accepts public=true, ready={ready_state}")
+    result, _, _ = run_gate({"public": True}, ready="false", code=bypass)
+    assert result.returncode == 0, "public gate bypass did not admit unready accounts"
+    print("mutation detected: removing the Docs public guard accepts unready accounts")
+    for images in ("{}", '{"iyi-docs":""}', "invalid"):
+        result, written, log = run(["bash", "-e", "-o", "pipefail", "-c", gate], {"TF_VAR_service_images": images})
+        assert result.returncode != 0 and not written and not log, (images, result.stderr, log)
 
     result, written, log = run(["bash", "-e", "-o", "pipefail", "-c", audience])
     assert result.returncode == 0 and written == ["url=https://iyi-docs-example-uc.a.run.app", "enabled=true"], (result.stderr, written)
@@ -186,15 +200,31 @@ sys.exit(2)
     deploy = ROOT / "scripts/deploy.sh"
     result, _, log = run(["bash", str(deploy)])
     assert result.returncode == 0 and not any("deploy" in item for item in log), (result.stderr, log)
-    for ready_state in ("false", "true"):
-        result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "true", "TF_VAR_docs_accounts_ready": ready_state})
-        assert result.returncode != 0 and not log, (ready_state, result.stderr, log)
+    result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "true", "TF_VAR_docs_accounts_ready": "false"})
+    assert result.returncode != 0 and not log, (result.stderr, log)
+    result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "true"})
+    assert result.returncode == 0 and any(
+        item[0:2] == ["npx", "--yes"] and "deploy" in item and
+        "hosting/docs.firebase.json" in item for item in log), (result.stderr, log)
+    for images in ("{}", '{"iyi-docs":""}', "invalid"):
+        result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "true", "TF_VAR_service_images": images})
+        assert result.returncode != 0 and not log, (images, result.stderr, log)
+    config = tmp / "hosting/docs.firebase.json"
+    original_config = config.read_text(encoding="utf-8")
+    wrong_config = json.loads(original_config)
+    wrong_config["hosting"]["rewrites"][0]["run"]["serviceId"] = "iyi-other"
+    config.write_text(json.dumps(wrong_config), encoding="utf-8")
+    result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "true"})
+    assert result.returncode != 0 and not any("deploy" in item for item in log), (result.stderr, log)
+    config.write_text(original_config, encoding="utf-8")
     result, _, log = run(["bash", str(deploy)], {"IYI_DOCS_PUBLIC": "invalid"})
     assert result.returncode != 0 and not log
     result, _, log = run(["bash", str(ROOT / "scripts/smoke.sh")])
     assert result.returncode == 0 and not log, (result.stderr, log)
     result, _, log = run(["bash", str(ROOT / "scripts/set-hosting-retention.sh")])
     assert result.returncode == 0 and not any("/sites/iyi-docs/" in arg for item in log for arg in item), log
+    result, _, log = run(["bash", str(ROOT / "scripts/set-hosting-retention.sh")], {"IYI_DOCS_PUBLIC": "true"})
+    assert result.returncode == 0 and any("/sites/iyi-docs/" in arg for item in log for arg in item), log
 
     source = deploy.read_text(encoding="utf-8")
     anchor = 'for entry in "iyi-probe-public iyi-probe probe/firebase.json" \\\n'

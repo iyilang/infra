@@ -13,6 +13,9 @@ sites=(iyi-proxy iyi-sum iyi-probe iyi-packs iyi-newsletter)
 if [[ "${TF_VAR_try_accounts_ready:-false}" == true ]]; then
   sites+=(iyi-try iyi-guides)
 fi
+if [[ "${IYI_DOCS_PUBLIC:-false}" == true && "${TF_VAR_docs_accounts_ready:-false}" == true ]]; then
+  sites+=(iyi-docs)
+fi
 for site in "${sites[@]}"; do
   printf 'header = "Authorization: Bearer %s"\n' "$(gcloud auth print-access-token)" |
     curl --fail --silent --show-error --config - --request PATCH \

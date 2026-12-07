@@ -6,12 +6,21 @@ import json
 import os
 import subprocess
 import tempfile
+from functools import partial
 from pathlib import Path
 
 path = Path(__file__).with_name("check-plan.py")
 spec = importlib.util.spec_from_file_location("check_plan", path)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
+
+# Most historical fixtures model the private Docs state, irrespective of rollout.
+check_committed = module.check
+module.check = partial(check_committed, docs_public=False)
+
+# Public Docs needs ready accounts in the plan. The CLI fixtures below run the committed
+# public flag, so they carry the readiness the plan would carry.
+DOCS_READY = {"variables": {"docs_accounts_ready": {"value": True}}}
 
 
 def plan(kind, actions, after, *, existing=False):
@@ -245,7 +254,7 @@ for service in ("iyi-try", "iyi-guides"):
     assert not module.check(private_service), "private proof plan must accept authenticated-only access"
     with tempfile.TemporaryDirectory() as directory:
         plan_path = Path(directory) / "plan.json"
-        plan_path.write_text(json.dumps(public_service), encoding="utf-8")
+        plan_path.write_text(json.dumps({**DOCS_READY, **public_service}), encoding="utf-8")
         result = subprocess.run(["python3", str(path), str(plan_path)], capture_output=True, text=True,
                                 env=os.environ | {"TF_VAR_try_public_access": "true"})
         assert result.returncode != 0, "environment flags must not make a public plan acceptable"
@@ -429,6 +438,7 @@ selection = json.loads(path.parent.parent.joinpath("deploy/custom-domains.json")
 assert set(selection) == {"sites"} and isinstance(selection["sites"], list)
 assert all(isinstance(item, str) and item in module.CUSTOM_DOMAINS for item in selection["sites"])
 assert selection["sites"] == sorted(set(selection["sites"])), "domain selection must be sorted and unique"
+assert module.CUSTOM_DOMAINS.get("iyi-docs") == "docs.iyi.dev", "docs must be an admitted site/domain pair"
 
 def custom_domain_plan(site, actions=("create",)):
     result = plan("google_firebase_hosting_custom_domain", list(actions), {
@@ -722,7 +732,7 @@ def test_default_latest_and_cli_mode():
     assert not module.check(candidate), "default mode must accept unchanged LATEST"
     with tempfile.TemporaryDirectory() as directory:
         plan_path = Path(directory) / "plan.json"
-        plan_path.write_text(json.dumps(candidate), encoding="utf-8")
+        plan_path.write_text(json.dumps({**DOCS_READY, **candidate}), encoding="utf-8")
         for options, expected in (([], 0), (["--try-traffic", "any"], 0),
                                   (["--try-traffic", "pinned"], 1), (["--try-traffic", "invalid"], 2)):
             result = subprocess.run(["python3", str(path), *options, str(plan_path)], capture_output=True, text=True)
@@ -901,7 +911,7 @@ def review_cli_cases():
     cases = []
 
     def add(name, candidate):
-        cases.append((name, json.dumps(candidate)))
+        cases.append((name, json.dumps({**DOCS_READY, **candidate})))
 
     candidate = release_plan("iyi-try-runner")
     candidate["resource_changes"][0]["change"]["after_unknown"] = {"traffic": {"0": {"percent": False}}}
@@ -946,7 +956,7 @@ def review_cli_cases():
         "prior_state": {"values": {"root_module": {"resources": [{"mode": "managed"}]}}},
         "resource_changes": [],
     })
-    raw = json.dumps(release_plan("iyi-try-runner"))
+    raw = json.dumps({**DOCS_READY, **release_plan("iyi-try-runner")})
     cases.append(("duplicate-traffic-json-key", raw.replace('"traffic": [', '"traffic": null, "traffic": [', 1)))
     return cases
 
@@ -1020,7 +1030,7 @@ def test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch():
     assert not module.check(image, public_probe_allow_image_reference=True), "an advisory PR plan may contain an image reference"
     with tempfile.TemporaryDirectory() as directory:
         plan_path = Path(directory) / "public-probe-plan.json"
-        plan_path.write_text(json.dumps(image), encoding="utf-8")
+        plan_path.write_text(json.dumps({**DOCS_READY, **image}), encoding="utf-8")
         for event, expected in (("push", 1), ("pull_request", 0)):
             result = subprocess.run(["python3", str(path), str(plan_path)],
                                     env=os.environ | {"GITHUB_EVENT_NAME": event},

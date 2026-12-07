@@ -4,11 +4,23 @@ set -euo pipefail
 [[ "${TF_VAR_docs_accounts_ready:-false}" == true ]] || { echo 'Docs accounts are not ready.' >&2; exit 1; }
 jq -e '.["iyi-docs"] | type == "string" and test("[^[:space:]]")' \
   <<<"${TF_VAR_service_images:?missing service images}" >/dev/null || { echo 'Docs image is missing.' >&2; exit 1; }
-base=${IYI_DOCS_PROOF_URL:?missing Docs proof audience}
-: "${IYI_DOCS_PROOF_TOKEN:?missing Docs proof identity}"
-[[ "$base" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || {
-  echo 'Invalid Docs proof audience.' >&2; exit 1
-}
+mode=${IYI_DOCS_PROOF_MODE:-private}
+case "$mode" in
+  private)
+    base=${IYI_DOCS_PROOF_URL:?missing Docs proof audience}
+    : "${IYI_DOCS_PROOF_TOKEN:?missing Docs proof identity}"
+    [[ "$base" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || {
+      echo 'Invalid Docs proof audience.' >&2; exit 1
+    }
+    ;;
+  public)
+    [[ -z "${IYI_DOCS_PROOF_URL:-}" && -z "${IYI_DOCS_PROOF_TOKEN:-}" ]] || {
+      echo 'Public Docs proof must be anonymous and use the fixed Hosting origin.' >&2; exit 1
+    }
+    base=https://iyi-docs.web.app
+    ;;
+  *) echo 'Invalid Docs proof mode.' >&2; exit 1 ;;
+esac
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -32,10 +44,14 @@ header_value() {
 
 fetch() {
   local path=$1 expected=$2 status
-  status=$(printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_PROOF_TOKEN" |
-    curl -q --silent --show-error --connect-timeout 5 --max-time 30 --config - \
-      --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' "$base$path") ||
-    fail "Docs request failed: $path"
+  local -a options=(-q --silent --show-error --connect-timeout 5 --max-time 30
+    --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}')
+  if [[ "$mode" == private ]]; then
+    status=$(printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_PROOF_TOKEN" |
+      curl "${options[@]}" --config - "$base$path") || fail "Docs request failed: $path"
+  else
+    status=$(curl "${options[@]}" "$base$path") || fail "Docs request failed: $path"
+  fi
   [[ "$status" == "$expected" ]] || fail "Docs $path returned HTTP $status, expected $expected."
 }
 
@@ -56,6 +72,28 @@ csp=$(header_value content-security-policy) || fail 'Missing or duplicate Docs C
 nosniff=$(header_value x-content-type-options) || fail 'Missing or duplicate Docs nosniff header.'
 [[ "$nosniff" == nosniff ]] || fail 'Docs nosniff header is invalid.'
 grep -Fq '<h1 class="docs-type-name">Standard library</h1>' "$tmp/body" || fail 'Docs standard library index is missing.'
+if [[ "$mode" == public ]]; then
+  referrer=$(header_value referrer-policy) || fail 'Missing or duplicate Docs referrer policy.'
+  [[ "$referrer" == strict-origin-when-cross-origin ]] || fail 'Docs referrer policy is invalid.'
+  robots=$(header_value x-robots-tag) || fail 'Missing or duplicate Docs noindex header.'
+  [[ "${robots,,}" == *noindex* ]] || fail 'Docs noindex header is missing.'
+  if ! grep -Fq 'in 17 groups' "$tmp/body" || ! grep -Fq 'Text and strings' "$tmp/body"; then
+    fail 'Docs standard library index does not show its categories.'
+  fi
+  fetch /browse 200
+  content_type /browse text/html
+  if ! grep -Fq '<h1 class="docs-type-name">Browse documentation</h1>' "$tmp/body"; then
+    fail 'Docs browse page is missing.'
+  fi
+  if ! grep -Fq 'in 17 groups' "$tmp/body"; then
+    fail 'Docs browse page does not show the categories.'
+  fi
+  fetch /packages 200
+  content_type /packages text/html
+  if ! grep -Fq 'No community packages are documented here yet.' "$tmp/body"; then
+    fail 'Docs packages page does not show the std-only empty state.'
+  fi
+fi
 
 fetch /std/json 200
 content_type /std/json text/html
@@ -71,7 +109,7 @@ fetch /docs-assets/docs.css 200
 content_type /docs-assets/docs.css text/css
 grep -Fq '@font-face' "$tmp/body" || fail 'Docs stylesheet is missing.'
 
-# Derive the real baked object paths from the renderer's authenticated index.
+# Derive the real baked object paths from the renderer's index.
 fetch /std/-/exports.json 200
 content_type /std/-/exports.json application/json
 store=$(jq -er '
@@ -117,16 +155,18 @@ for object in "${objects[@]}"; do
   cmp -s "$tmp/expected" "$tmp/body" || fail "Docs /$object did not return the renderer's exact 404 page."
 done
 
-# Request the same run.app origin without credentials and bypass caches.
-status=$(curl -q --silent --show-error --connect-timeout 5 --max-time 30 \
-  --header 'Cache-Control: no-cache' --header 'Pragma: no-cache' \
-  --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' \
-  "$base/health?docs-private-proof=${GITHUB_RUN_ID:-$$}-${RANDOM}") || fail 'Anonymous Docs request failed.'
-[[ "$status" == 403 ]] || fail "Anonymous Docs returned HTTP $status, expected 403."
-awk '
-  /^HTTP\/[0-9.]+[[:space:]]/ { count = 0; bad = 0; next }
-  tolower($1) == "age:" { count++; value = $2; gsub(/\r/, "", value); if (value !~ /^0+$/) bad = 1 }
-  tolower($1) ~ /^x-(cache|proxy-cache):$/ && tolower($0) ~ /hit/ { bad = 1 }
-  END { if (count > 1 || bad) exit 1 }
-' "$tmp/headers" || fail 'Anonymous Docs refusal may have been cached.'
-echo 'Docs private health, renderer, exports, assets, store boundaries and anonymous refusal passed.'
+if [[ "$mode" == private ]]; then
+  # Request the same run.app origin without credentials and bypass caches.
+  status=$(curl -q --silent --show-error --connect-timeout 5 --max-time 30 \
+    --header 'Cache-Control: no-cache' --header 'Pragma: no-cache' \
+    --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' \
+    "$base/health?docs-private-proof=${GITHUB_RUN_ID:-$$}-${RANDOM}") || fail 'Anonymous Docs request failed.'
+  [[ "$status" == 403 ]] || fail "Anonymous Docs returned HTTP $status, expected 403."
+  awk '
+    /^HTTP\/[0-9.]+[[:space:]]/ { count = 0; bad = 0; next }
+    tolower($1) == "age:" { count++; value = $2; gsub(/\r/, "", value); if (value !~ /^0+$/) bad = 1 }
+    tolower($1) ~ /^x-(cache|proxy-cache):$/ && tolower($0) ~ /hit/ { bad = 1 }
+    END { if (count > 1 || bad) exit 1 }
+  ' "$tmp/headers" || fail 'Anonymous Docs refusal may have been cached.'
+fi
+echo "Docs $mode health, renderer, exports, assets and store boundaries passed."

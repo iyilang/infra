@@ -28,6 +28,8 @@ UNPIN_PREFIX = "try-release/unpin/"
 SERVICES = ("iyi-try-runner", "iyi-try", "iyi-guides")
 FRONTS = ("iyi-try", "iyi-guides")
 PROOF = "iyi-try-proof"
+RESTORE_STEPS = ("rollback-proof-template", "rollback-proof-traffic")
+KEYS = ("etag", "generation", "observedGeneration", "traffic", "trafficStatuses", "template", "customAudiences")
 TRY_SERVICE_ACCOUNT = "iyi-try@iyi-lang.iam.gserviceaccount.com"
 TRY_MEMBER = "serviceAccount:" + TRY_SERVICE_ACCOUNT
 DEPLOYER_MEMBER = "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"
@@ -40,6 +42,9 @@ CURRENT_SCHEMA = "iyi-try-release-current/v2"
 
 
 class Refused(Exception):
+    pass
+
+class Cancelled(Refused):
     pass
 
 
@@ -271,11 +276,33 @@ class Cloud:
             time.sleep(1)
         raise CloudError("Cloud Run service did not settle")
 
+    def terminal(self, name):
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            service = self.service(name)
+            if service is not None and terminal_state(service):
+                return service
+            time.sleep(1)
+        raise CloudError("Cloud Run service did not reach a terminal state")
+
 
 def settled(service):
     return (isinstance(service, dict) and service.get("reconciling", False) is False and
             str(service.get("generation", "")) != "" and
             str(service.get("observedGeneration", "")) == str(service.get("generation")))
+
+def terminal_state(service):
+    if not isinstance(service, dict) or service.get("reconciling", False) is not False:
+        return False
+    generation = str(service.get("generation", ""))
+    observed = str(service.get("observedGeneration", ""))
+    if not re.fullmatch(r"[0-9]+", generation):
+        return False
+    condition = service.get("terminalCondition")
+    return (observed == generation or
+            (re.fullmatch(r"[0-9]+", observed) is not None and int(observed) < int(generation) and
+             isinstance(condition, dict) and condition.get("state") == "CONDITION_FAILED"))
+
 
 
 def ready(service):
@@ -536,7 +563,9 @@ class Rollout:
         self.save()
         return event
 
-    def patch(self, name, fields, step, expected, admitted_policy=None):
+    def patch(self, name, fields, step, expected, admitted_policy=None, guard=None, accept_failed=False):
+        if accept_failed and (name != PROOF or step not in RESTORE_STEPS):
+            raise Refused("failed-state writes are limited to proof restoration")
         allowed = {"traffic"}
         if name == SERVICES[0]:
             allowed.add("customAudiences")
@@ -544,11 +573,12 @@ class Rollout:
             allowed.add("template")
         if name not in SERVICES + (PROOF,) or not fields or set(fields) - allowed:
             raise Refused("Cloud Run write is outside the release allowlist")
-        service = self.cloud.settle(name)
+        read = self.cloud.terminal if accept_failed else self.cloud.settle
+        service = read(name)
         etag = expected.get("etag")
         if not etag:
             raise Contention("Cloud Run service etag is unavailable")
-        for key in ("etag", "generation", "traffic", "trafficStatuses", "template", "customAudiences"):
+        for key in KEYS:
             if service.get(key) != expected.get(key):
                 raise Contention("Cloud Run service changed before mutation")
         if desired_fields(service, fields):
@@ -561,8 +591,10 @@ class Rollout:
         # is the writer lock; re-read IAM and service after saving the intent.
         if self.cloud.iam(name) != policy:
             raise Contention("Cloud Run IAM changed after mutation intent")
-        fresh = self.cloud.settle(name)
-        for key in ("etag", "generation", "traffic", "trafficStatuses", "template", "customAudiences"):
+        if guard is not None:
+            guard()
+        fresh = read(name)
+        for key in KEYS:
             if fresh.get(key) != service.get(key):
                 raise Contention("Cloud Run service changed after mutation intent")
         try:
@@ -677,7 +709,7 @@ class Rollout:
             raise Refused("candidate tag URL changed")
         return service, uri
 
-    def require_policies(self):
+    def require_policies(self, serving=None):
         admitted = self.record.get("policies") if self.record else None
         if not isinstance(admitted, dict) or set(admitted) != set(SERVICES + (PROOF,)):
             raise Refused("admitted IAM policies are unavailable")
@@ -688,9 +720,14 @@ class Rollout:
             service = self.cloud.settle(name)
             if front_state(service, policies[name]) != "OPEN_SINGLE":
                 raise Refused("frontend is not public and ready")
+            if serving is not None and not desired_fields(service, {"traffic": [revision_target(serving[name])]}):
+                raise Refused("service does not serve its committed revision")
         runner = self.cloud.settle(SERVICES[0])
         if not private_service(runner, policies[SERVICES[0]], TRY_MEMBER):
             raise Refused("runner is not private to Try")
+        if serving is not None and (not desired_fields(runner, {"traffic": [revision_target(serving[SERVICES[0]])]}) or
+                                    runner.get("customAudiences", []) != []):
+            raise Refused("service does not serve its committed revision")
         proof = self.cloud.settle(PROOF)
         if not private_service(proof, policies[PROOF], DEPLOYER_MEMBER):
             raise Refused("proof service is not private to the deployer")
@@ -737,7 +774,17 @@ class Rollout:
         self.record["proof"]["status"] = "staged"
         self.save()
 
+    def requested_images(self):
+        try:
+            images = json.loads(self.env["TF_VAR_service_images"])
+        except (KeyError, ValueError):
+            raise Refused("service image map unavailable") from None
+        if not isinstance(images, dict):
+            raise Refused("service image map is invalid")
+        return images
+
     def check_staged(self):
+        images = self.requested_images()
         self.require_policies()
         for name in SERVICES:
             item = self.record["services"][name]
@@ -749,7 +796,8 @@ class Rollout:
                 if (candidate.get("tag_uri") != uri or
                         short_revision(service.get("latestCreatedRevision")) != candidate.get("revision") or
                         template_of(service) != candidate.get("template") or
-                        image_of(candidate["template"]) != candidate.get("image")):
+                        image_of(candidate["template"]) != candidate.get("image") or
+                        images.get(name) != candidate.get("image")):
                     raise Refused("staged candidate no longer matches its recorded revision")
                 if name == SERVICES[0]:
                     audience = self.record.get("runner_audience")
@@ -758,9 +806,14 @@ class Rollout:
                         raise Refused("staged runner audience is incomplete")
                     self.check_compat_binding(uri)
             else:
-                if item.get("status") != "skipped" or not desired_fields(
-                        self.cloud.settle(name), {"traffic": [revision_target(item["previous"]["revision"])]}):
+                service = self.cloud.settle(name)
+                if (item.get("status") != "skipped" or
+                        not desired_fields(service, {"traffic": [revision_target(item["previous"]["revision"])]}) or
+                        template_of(service) != item["previous"]["template"]):
                     raise Refused("staged skipped service changed")
+                self.validate_rollback(name, service, item)
+                if images.get(name) != item["previous"]["image"]:
+                    raise Refused("staged skipped service image changed")
 
     def stage(self):
         if not self.ready:
@@ -801,12 +854,7 @@ class Rollout:
 
         if not self.enabled or not self.gate_value():
             raise Refused("zero-downtime release is not enabled")
-        try:
-            images = json.loads(self.env["TF_VAR_service_images"])
-        except (KeyError, ValueError):
-            raise Refused("service image map unavailable") from None
-        if not isinstance(images, dict):
-            raise Refused("service image map is invalid")
+        images = self.requested_images()
 
         for name in SERVICES:
             service = observed[name]
@@ -890,22 +938,59 @@ class Rollout:
         env.update(extra)
         if script != "try-compat-proof.sh":
             env.pop("IYI_TRY_COMPAT_TOKEN", None)
-        try:
-            process = subprocess.Popen(["bash", str(self.root / "scripts" / script), *args],
-                                       cwd=self.root, env=env, start_new_session=True)
-            try:
-                status = process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
+        process = None
+        status = None
+        cancelled = timed_out = failed = False
+        signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        previous = {sig: signal.getsignal(sig) for sig in signals}
+
+        def cancel(signum, frame):
+            nonlocal cancelled
+            cancelled = True
+            if process is not None and process.returncode is None:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.wait()
-                raise Refused(script + " timed out") from None
-            if status:
-                raise Refused(script + " failed")
-        except OSError:
-            raise Refused(script + " failed") from None
+
+        for sig in signals:
+            signal.signal(sig, cancel)
+        try:
+            if cancelled:
+                raise Cancelled(script + " cancelled")
+            try:
+                process = subprocess.Popen(["bash", str(self.root / "scripts" / script), *args],
+                                           cwd=self.root, env=env, start_new_session=True)
+                if cancelled:
+                    cancel(None, None)
+                try:
+                    status = process.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+                    timed_out = True
+            except OSError:
+                failed = True
+        finally:
+            try:
+                if process is not None and process.returncode is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler if handler is not None else signal.SIG_DFL)
+        if cancelled:
+            raise Cancelled(script + " cancelled")
+        if timed_out:
+            raise Refused(script + " timed out")
+        if failed or status:
+            raise Refused(script + " failed")
 
     def check_compat_binding(self, uri):
         proof = self.cloud.settle(PROOF)
@@ -1005,10 +1090,13 @@ class Rollout:
                     self.save()
                     if service.get("customAudiences", []):
                         raise Refused("runner audience remains")
-                self.require_policies()
-                self.check_release_traffic(name)
+                def dependencies():
+                    self.require_policies()
+                    self.check_release_traffic(name)
+                dependencies()
                 service, _ = self.candidate_tag(name)
-                service = self.patch(name, final, "promote", service, admitted_policy=record["policies"][name])
+                service = self.patch(name, final, "promote", service,
+                                     admitted_policy=record["policies"][name], guard=dependencies)
             elif not any(event.get("service") == name and event.get("step") == "promote"
                          for event in record["events"]):
                 raise Refused("promotion occurred without a saved intent")
@@ -1076,7 +1164,9 @@ class Rollout:
             item = record["services"][name]
             chosen = item.get("candidate") or item["previous"]
             target["services"][name] = {key: copy.deepcopy(chosen[key]) for key in ("revision", "image", "template")}
-        self.require_policies()
+        self.require_policies(serving={name: (record["services"][name].get("candidate") or
+                                              record["services"][name]["previous"])["revision"]
+                                       for name in SERVICES})
         record["current_after"] = target
         record["state"] = "committed"
         self.save()
@@ -1135,8 +1225,10 @@ class Rollout:
                 raise Refused("unknown runner audience")
 
     def restore_failed_proof(self):
-        service = self.cloud.settle(PROOF)
-        if ready(service):
+        restoring = any(event.get("service") == PROOF and event.get("step") in RESTORE_STEPS
+                        for event in self.record["events"])
+        service = self.cloud.terminal(PROOF)
+        if ready(service) and not restoring:
             return
         proof = self.record.get("proof")
         previous = proof.get("previous") if isinstance(proof, dict) else None
@@ -1151,11 +1243,27 @@ class Rollout:
             known_traffic.append([revision_target(short_revision(proof["revision"]))])
         if service.get("traffic") not in known_traffic:
             raise Refused("failed proof service traffic is not owned by this release")
-        if not desired_fields(service, {"template": previous["template"]}):
-            service = self.patch(PROOF, {"template": previous["template"]}, "rollback-proof-template", service)
-        if not desired_fields(service, {"traffic": previous["traffic"]}):
-            service = self.patch(PROOF, {"traffic": previous["traffic"]}, "rollback-proof-traffic", service)
-        if not ready(service):
+        admitted = (self.record.get("policies") or {}).get(PROOF)
+        if not exact_invoker(admitted, DEPLOYER_MEMBER):
+            raise Refused("admitted proof policy is not private")
+
+        def private():
+            proof_service = self.cloud.service(PROOF)
+            if (self.cloud.iam(PROOF) != admitted or proof_service is None or
+                    proof_service.get("invokerIamDisabled", False) is not False or
+                    proof_service.get("customAudiences", []) or
+                    any(tag for _, _, tag in signature(proof_service))):
+                raise Refused("proof service is no longer private")
+
+        for step, field, value in (("rollback-proof-template", "template", previous["template"]),
+                                   ("rollback-proof-traffic", "traffic", previous["traffic"])):
+            if not desired_fields(service, {field: value}):
+                private()
+                service = self.patch(PROOF, {field: value}, step, service, admitted_policy=admitted,
+                                     guard=private, accept_failed=True)
+        final = self.cloud.settle(PROOF)
+        if (not ready(final) or not desired_fields(final, {"template": previous["template"],
+                                                           "traffic": previous["traffic"]})):
             raise Refused("restored proof service is not ready")
 
     def recover_active(self):
@@ -1181,9 +1289,10 @@ class Rollout:
                 # A process may die after apply but before stage's first CAS.
                 # Reconstruct only the current latest-created revision. Unknown
                 # tags, split traffic or any other revision still fail closed.
+                captured = {}
                 for name in SERVICES:
                     service = self.cloud.settle(name)
-                    item = self.record["services"][name]
+                    item = copy.deepcopy(self.record["services"][name])
                     previous = item["previous"]["revision"]
                     created = short_revision(service.get("latestCreatedRevision"))
                     live = serving(service)
@@ -1198,6 +1307,9 @@ class Rollout:
                         item["candidate"] = {"revision": created, "image": None, "template": None,
                                              "tag": None, "tag_uri": None}
                     self.validate_rollback(name, service, item)
+                    captured[name] = item
+                for name in SERVICES:
+                    self.record["services"][name] = captured[name]
                 self.record["post_apply_captured"] = True
                 self.save()
             for name in SERVICES:

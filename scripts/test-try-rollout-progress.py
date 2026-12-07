@@ -4,10 +4,12 @@ import copy
 import importlib.util
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -74,7 +76,7 @@ elif url.endswith("/api/v1/run"):
                        "stdout_truncated": False, "stdout": output})
 else:
     headers = "HTTP/2 200\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
-    body = '<!doctype html><html><head><title>iyi try</title></head><body><main>Try</main></body></html>'
+    body = '<!doctype html><html><head><title>iyi try</title><script src="/assets/app.js" defer></script></head><body><main><textarea id="source"></textarea><button type="button" id="run">Run</button><p id="status"></p><pre id="out"></pre></main></body></html>'
 if option("--dump-header"):
     pathlib.Path(option("--dump-header")).write_text(headers)
 output = option("--output") or option("-o")
@@ -826,10 +828,423 @@ class ProgressTests(unittest.TestCase):
         self.assertNotIn("try-live-smoke.sh", [entry[0] for entry in self.helpers])
         self.assertEqual(self.cloud.get_object(r.ACTIVE)[0]["services"][r.SERVICES[0]]["status"], "proven")
 
+    def test_terminal_state_accepts_only_documented_generations(self):
+        proof = self.cloud.services[r.PROOF]
+        cases = [
+            ({"generation": "2", "observedGeneration": "2"}, True),
+            ({"generation": "2", "observedGeneration": "1",
+              "terminalCondition": {"state": "CONDITION_FAILED"}}, True),
+            ({"generation": "2", "observedGeneration": "1",
+              "terminalCondition": {"state": "CONDITION_SUCCEEDED"}}, False),
+            ({"generation": "2", "observedGeneration": "3",
+              "terminalCondition": {"state": "CONDITION_FAILED"}}, False),
+            ({"generation": "2", "observedGeneration": "",
+              "terminalCondition": {"state": "CONDITION_FAILED"}}, False),
+            ({"generation": "x", "observedGeneration": "x"}, False),
+            ({"generation": "2", "observedGeneration": "2", "reconciling": True}, False),
+        ]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                service = copy.deepcopy(proof)
+                service.update(fields)
+                self.assertEqual(r.terminal_state(service), expected)
+        failed = copy.deepcopy(proof)
+        failed.update(generation="2", observedGeneration="1", terminalCondition={"state": "CONDITION_FAILED"})
+        waiting = copy.deepcopy(failed)
+        waiting["reconciling"] = True
+        cloud = r.Cloud()
+        observations = [waiting, failed]
+        cloud.service = lambda name: observations.pop(0) if len(observations) > 1 else observations[0]
+        with patch.object(r.time, "sleep"), patch.object(r.time, "monotonic", side_effect=(0, 0, 0, 61)):
+            try:
+                terminal = cloud.terminal(r.PROOF)
+            except r.CloudError as error:
+                self.fail(f"failed terminal state was not returned: {error}")
+            self.assertEqual(terminal, failed)
+        cloud.service = lambda name: waiting
+        with patch.object(r.time, "sleep"), patch.object(r.time, "monotonic", side_effect=(0, 0, 61)):
+            with self.assertRaisesRegex(r.CloudError, "did not reach a terminal state"):
+                cloud.terminal(r.PROOF)
+
+    def test_failed_state_writes_are_limited_to_proof_restore_before_any_read(self):
+        def unexpected_read(name):
+            self.fail("invalid failed-state write attempted a cloud read")
+        self.cloud.settle = unexpected_read
+        self.cloud.terminal = unexpected_read
+        for name, step in ((r.SERVICES[0], "rollback-proof-template"),
+                           (r.PROOF, "promote"), ("unknown", "rollback-proof-traffic")):
+            with self.subTest(name=name, step=step):
+                with self.assertRaises(r.Refused):
+                    self.driver.patch(name, {"traffic": []}, step, {}, accept_failed=True)
+
+    def fail_proof_stage(self, lag=False):
+        initial = copy.deepcopy(self.cloud.services[r.PROOF])
+        patch_service = self.cloud.patch
+        def fail_new_proof(name, fields, etag):
+            before = self.cloud.services[name]["generation"]
+            result = patch_service(name, fields, etag)
+            if name == r.PROOF and "template" in fields:
+                service = self.cloud.services[name]
+                if fields["template"] != initial["template"]:
+                    service["latestReadyRevision"] = initial["latestReadyRevision"]
+                    service["traffic"] = copy.deepcopy(initial["traffic"])
+                    service["trafficStatuses"] = copy.deepcopy(initial["trafficStatuses"])
+                    service["terminalCondition"] = {"state": "CONDITION_FAILED"}
+                    if lag:
+                        service["observedGeneration"] = before
+                else:
+                    service["terminalCondition"] = {"state": "CONDITION_SUCCEEDED"}
+            return result
+        self.cloud.patch = fail_new_proof
+        with self.assertRaises(r.Refused):
+            self.driver.stage()
+        self.cloud.patch = patch_service
+        return initial
+
+    def test_failed_reconciliation_with_lagging_observed_generation_restores_proof(self):
+        initial = self.fail_proof_stage(lag=True)
+        service = self.cloud.services[r.PROOF]
+        self.assertLess(int(service["observedGeneration"]), int(service["generation"]))
+        patch_service = self.cloud.patch
+        def successful_restore(name, fields, etag):
+            result = patch_service(name, fields, etag)
+            if name == r.PROOF and fields.get("template") == initial["template"]:
+                self.cloud.services[name]["terminalCondition"] = {"state": "CONDITION_SUCCEEDED"}
+            return result
+        self.cloud.patch = successful_restore
+        result = r.Rollout(self.cloud, self.env, self.root).recover()
+        self.assertFalse(result["unverifiable"], result)
+        self.assertTrue(any(call[0] == "patch" and call[1] == r.PROOF and
+                            call[2].get("template") == initial["template"] for call in self.cloud.calls))
+        self.assertEqual(r.template_of(service), r.template_of(initial))
+        self.assertTrue(r.ready(service))
+        self.assert_clean(self.cloud, False)
+        self.assertEqual(r.Rollout(self.cloud, self.env, self.root).classify()[0], "zero-downtime")
+
+    def test_failed_proof_observed_generation_change_after_intent_is_refused(self):
+        self.fail_proof_stage(lag=True)
+        self.cloud.calls.clear()
+        put = self.cloud.put_object
+        changed = [False]
+        def change_observed_generation(name, value, generation):
+            result = put(name, value, generation)
+            events = value.get("events", []) if name == r.ACTIVE else []
+            event = events[-1] if events else {}
+            if event.get("step") == "rollback-proof-template" and event.get("status") == "intent":
+                self.cloud.services[r.PROOF]["observedGeneration"] = "0"
+                changed[0] = True
+            return result
+        self.cloud.put_object = change_observed_generation
+        result = r.Rollout(self.cloud, self.env, self.root).recover()
+        self.assertTrue(changed[0])
+        self.assertTrue(result["unverifiable"], result)
+        self.assertFalse(any(call[0] == "patch" and call[1] == r.PROOF for call in self.cloud.calls))
+
+    def test_failed_fallback_capture_installs_no_partial_candidates(self):
+        guides = self.cloud.services["iyi-guides"]
+        guides["traffic"] = [r.revision_target("iyi-guides-new")]
+        guides["trafficStatuses"] = [{"revision": "iyi-guides-new", "percent": 100}]
+        settle = self.cloud.settle
+        failed = [False]
+        def fail_guides_once(name):
+            if name == "iyi-guides" and not failed[0]:
+                failed[0] = True
+                raise r.CloudError("transient capture failure")
+            return settle(name)
+        self.cloud.settle = fail_guides_once
+        result = r.Rollout(self.cloud, self.env, self.root).recover()
+        self.assertTrue(result["unverifiable"], result)
+        record = self.cloud.get_object(r.ACTIVE)[0]
+        self.assertFalse(record["post_apply_captured"])
+        self.assertTrue(all(record["services"][name]["candidate"] is None for name in r.SERVICES))
+        self.cloud.settle = settle
+        self.cloud.services[r.SERVICES[0]]["latestCreatedRevision"] = r.SERVICES[0] + "-newer"
+        recovered, result = recover_in_fresh_process(self.cloud, self.root)
+        self.assertFalse(result["unverifiable"], result)
+        self.assert_clean(recovered, False)
+
+    def test_dependency_change_after_promotion_intent_blocks_promotion(self):
+        initial = copy.deepcopy(self.cloud)
+        for target in ("iyi-try", r.SERVICES[0]):
+            with self.subTest(target=target):
+                cloud = copy.deepcopy(initial)
+                driver = r.Rollout(cloud, self.env, self.root)
+                driver.run_helper = self.helper
+                driver.stage()
+                if target == "iyi-try":
+                    driver.release(r.SERVICES[0])
+                cloud.calls.clear()
+                put = cloud.put_object
+                changed = [False]
+                def change_dependency(name, value, generation):
+                    result = put(name, value, generation)
+                    events = value.get("events", []) if name == r.ACTIVE else []
+                    event = events[-1] if events else {}
+                    if (not changed[0] and event.get("step") == "promote" and
+                            event.get("service") == target and event.get("status") == "intent"):
+                        dependency = r.SERVICES[0] if target == "iyi-try" else "iyi-guides"
+                        revision = dependency + "-old" if target == "iyi-try" else "foreign"
+                        cloud.services[dependency]["traffic"] = [r.revision_target(revision)]
+                        cloud.services[dependency]["trafficStatuses"] = [{"revision": revision, "percent": 100}]
+                        changed[0] = True
+                    return result
+                cloud.put_object = change_dependency
+                with self.assertRaises(r.Refused):
+                    driver.release(target)
+                self.assertTrue(changed[0])
+                self.assertEqual(r.serving(cloud.services[target]), target + "-old")
+                self.assertFalse(any(call[0] == "patch" and call[1] == target and
+                                     call[2].get("traffic") == [r.revision_target(target + "-new")]
+                                     for call in cloud.calls))
+
+    def test_commit_final_snapshot_requires_exact_serving_revisions(self):
+        self.driver.stage()
+        for name in r.SERVICES:
+            self.driver.release(name)
+        iam = self.cloud.iam
+        count = [0]
+        def change_on_final_policy(name):
+            result = iam(name)
+            if name == "iyi-guides":
+                count[0] += 1
+                if count[0] == 2:
+                    service = self.cloud.services[name]
+                    service["traffic"] = [r.revision_target(name + "-old")]
+                    service["trafficStatuses"] = [{"revision": name + "-old", "percent": 100}]
+            return result
+        self.cloud.iam = change_on_final_policy
+        with self.assertRaises(r.Refused):
+            self.driver.commit()
+        self.assertEqual(count[0], 2)
+        self.assertNotEqual(self.cloud.get_object(r.ACTIVE)[0]["state"], "committed")
+        self.assertEqual(self.cloud.get_object(r.CURRENT)[0]["kind"], "adopted")
+
+    def test_commit_final_snapshot_rejects_late_runner_audience(self):
+        self.driver.stage()
+        for name in r.SERVICES:
+            self.driver.release(name)
+        iam = self.cloud.iam
+        count = [0]
+        def add_late_audience(name):
+            result = iam(name)
+            if name == r.SERVICES[0]:
+                count[0] += 1
+                if count[0] == 2:
+                    self.cloud.services[name]["customAudiences"] = ["https://foreign.example"]
+            return result
+        self.cloud.iam = add_late_audience
+        with self.assertRaises(r.Refused):
+            self.driver.commit()
+        self.assertEqual(count[0], 2)
+        self.assertNotEqual(self.cloud.get_object(r.ACTIVE)[0]["state"], "committed")
+        self.assertEqual(self.cloud.get_object(r.CURRENT)[0]["kind"], "adopted")
+
+    def test_proof_restore_rechecks_privacy_before_each_write(self):
+        initial = copy.deepcopy(self.cloud)
+        for change in ("policy-during-guides-rollback", "invoker-after-intent"):
+            with self.subTest(change=change):
+                self.cloud = copy.deepcopy(initial)
+                self.driver = r.Rollout(self.cloud, self.env, self.root)
+                self.driver.run_helper = self.helper
+                self.fail_proof_stage()
+                guides = self.cloud.services["iyi-guides"]
+                guides["traffic"] = [r.revision_target("iyi-guides-new")]
+                guides["trafficStatuses"] = [{"revision": "iyi-guides-new", "percent": 100}]
+                self.cloud.calls.clear()
+                triggered = [False]
+                if change == "policy-during-guides-rollback":
+                    patch_service = self.cloud.patch
+                    def change_policy(name, fields, etag):
+                        result = patch_service(name, fields, etag)
+                        if name == "iyi-guides" and fields.get("traffic") == [r.revision_target(name + "-old")]:
+                            self.cloud.policies[r.PROOF] = base.policy("allUsers")
+                            triggered[0] = True
+                        return result
+                    self.cloud.patch = change_policy
+                else:
+                    put = self.cloud.put_object
+                    def disable_invoker(name, value, generation):
+                        result = put(name, value, generation)
+                        events = value.get("events", []) if name == r.ACTIVE else []
+                        event = events[-1] if events else {}
+                        if event.get("step") == "rollback-proof-template" and event.get("status") == "intent":
+                            self.cloud.services[r.PROOF]["invokerIamDisabled"] = True
+                            triggered[0] = True
+                        return result
+                    self.cloud.put_object = disable_invoker
+                result = r.Rollout(self.cloud, self.env, self.root).recover()
+                self.assertTrue(triggered[0])
+                self.assertTrue(result["unverifiable"], result)
+                if change == "policy-during-guides-rollback":
+                    events = self.cloud.get_object(r.ACTIVE)[0]["events"]
+                    self.assertFalse(any(event.get("step") == "rollback-proof-template" for event in events))
+                self.assertFalse(any(call[0] == "patch" and call[1] == r.PROOF for call in self.cloud.calls))
+
+    def test_staged_retry_revalidates_skipped_services_and_requested_images(self):
+        runner = self.cloud.services[r.SERVICES[0]]
+        runner["template"] = base.template("1")
+        runner["latestCreatedRevision"] = r.SERVICES[0] + "-old"
+        self.images[r.SERVICES[0]] = r.image_of(runner["template"])
+        self.driver.env["TF_VAR_service_images"] = json.dumps(self.images)
+        self.driver.stage()
+        self.cloud.calls.clear()
+        runner["customAudiences"] = ["https://foreign.example"]
+        with self.assertRaises(r.Refused):
+            self.driver.stage()
+        runner["customAudiences"] = []
+        self.driver.stage()
+        for name in (r.SERVICES[0], "iyi-guides"):
+            with self.subTest(image=name):
+                changed = dict(self.images)
+                changed[name] = base.template("f")["containers"][0]["image"]
+                self.driver.env["TF_VAR_service_images"] = json.dumps(changed)
+                with self.assertRaises(r.Refused):
+                    self.driver.stage()
+        self.assertFalse(any(call[0] == "patch" for call in self.cloud.calls))
+
+    def test_cancellation_signal_stops_and_reaps_helper_group(self):
+        scripts = self.root / "scripts"
+        scripts.mkdir()
+        (scripts / "wait.sh").write_text(
+            "exec >/dev/null 2>&1\n"
+            "( : > started; while [ ! -e release ]; do sleep 0.05; done; echo escaped > escaped ) &\nwait\n")
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, "during-popen"):
+            with self.subTest(signal=sig):
+                for name in ("started", "release", "escaped"):
+                    (self.root / name).unlink(missing_ok=True)
+                mode = "--helper-signal-during-popen" if sig == "during-popen" else "--helper-signal"
+                child = subprocess.Popen([sys.executable, __file__, mode, str(self.root)],
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                         start_new_session=True)
+                try:
+                    deadline = time.monotonic() + 10
+                    while not (self.root / "started").exists() and time.monotonic() < deadline:
+                        if child.poll() is not None:
+                            break
+                        time.sleep(0.01)
+                    self.assertTrue((self.root / "started").exists(), "helper did not start")
+                    if sig != "during-popen":
+                        os.killpg(child.pid, sig)
+                    _, stderr = child.communicate(timeout=15)
+                    (self.root / "release").touch()
+                    time.sleep(0.5)
+                    self.assertEqual(child.returncode, 1, stderr)
+                    self.assertIn("cancelled", stderr)
+                    self.assertFalse((self.root / "escaped").exists())
+                finally:
+                    (self.root / "release").touch()
+                    if child.poll() is None:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.communicate(timeout=5)
+
+    def test_cancellation_wins_over_a_simultaneous_helper_timeout(self):
+        class Process:
+            pid = 12345
+            returncode = None
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    raise subprocess.TimeoutExpired("wait.sh", timeout)
+                self.returncode = -signal.SIGKILL
+                return self.returncode
+        process = Process()
+        previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+        with patch.object(r.subprocess, "Popen", return_value=process), patch.object(r.os, "killpg") as kill:
+            with self.assertRaises(r.Cancelled):
+                self.driver.__class__.run_helper(self.driver, "wait.sh", [], {}, 0.1)
+        self.assertTrue(kill.called)
+        self.assertIsNotNone(process.returncode)
+        self.assertEqual({sig: signal.getsignal(sig) for sig in previous}, previous)
+
+    def test_proof_restore_final_snapshot_revalidates_saved_fields(self):
+        self.driver.stage()
+        proof = self.cloud.services[r.PROOF]
+        staged_traffic = copy.deepcopy(proof["traffic"])
+        staged_statuses = copy.deepcopy(proof["trafficStatuses"])
+        proof["terminalCondition"] = {"state": "CONDITION_FAILED"}
+        put = self.cloud.put_object
+        settle = self.cloud.settle
+        patch_service = self.cloud.patch
+        tamper = [False]
+        def mark_last_restore(name, value, generation):
+            result = put(name, value, generation)
+            events = value.get("events", []) if name == r.ACTIVE else []
+            event = events[-1] if events else {}
+            if event.get("step") == "rollback-proof-traffic" and event.get("status") == "done":
+                tamper[0] = True
+            return result
+        def change_after_restore(name):
+            if name == r.PROOF and tamper[0]:
+                proof["traffic"] = copy.deepcopy(staged_traffic)
+                proof["trafficStatuses"] = copy.deepcopy(staged_statuses)
+                tamper[0] = False
+            return settle(name)
+        def mark_ready(name, fields, etag):
+            result = patch_service(name, fields, etag)
+            if name == r.PROOF and "template" in fields:
+                proof["terminalCondition"] = {"state": "CONDITION_SUCCEEDED"}
+            return result
+        self.cloud.patch = mark_ready
+        self.cloud.put_object = mark_last_restore
+        self.cloud.settle = change_after_restore
+        result = r.Rollout(self.cloud, self.env, self.root).recover()
+        self.assertTrue(result["unverifiable"], result)
+        self.assertEqual(self.cloud.get_object(r.ACTIVE)[0]["state"], "rollback-incomplete")
+        self.assertEqual(proof["traffic"], staged_traffic)
+        self.assertTrue(r.ready(proof))
+
+    def test_interrupted_proof_restore_resumes_traffic_before_completion(self):
+        initial = copy.deepcopy(self.cloud.services[r.PROOF])
+        self.driver.stage()
+        proof = self.cloud.services[r.PROOF]
+        staged_traffic = copy.deepcopy(proof["traffic"])
+        proof["terminalCondition"] = {"state": "CONDITION_FAILED"}
+        patch_service = self.cloud.patch
+        def interrupt_restoration(name, fields, etag):
+            result = patch_service(name, fields, etag)
+            if name == r.PROOF and fields.get("template") == initial["template"]:
+                proof["terminalCondition"] = {"state": "CONDITION_SUCCEEDED"}
+                raise Crash()
+            return result
+        self.cloud.patch = interrupt_restoration
+        with self.assertRaises(Crash):
+            r.Rollout(self.cloud, self.env, self.root).recover()
+        self.cloud.patch = patch_service
+        self.assertTrue(r.ready(proof))
+        self.assertEqual(proof["traffic"], staged_traffic)
+        self.assertNotEqual(staged_traffic, initial["traffic"])
+        result = r.Rollout(self.cloud, self.env, self.root).recover()
+        self.assertFalse(result["unverifiable"], result)
+        self.assertEqual(r.template_of(proof), r.template_of(initial))
+        self.assertEqual(proof["traffic"], initial["traffic"])
+        self.assertTrue(r.ready(proof))
+        self.assert_clean(self.cloud, False)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--recover":
         run_recovery_child()
     elif len(sys.argv) > 1 and sys.argv[1] == "--terminate":
         run_terminated_child()
+    elif len(sys.argv) > 1 and sys.argv[1] in ("--helper-signal", "--helper-signal-during-popen"):
+        root = Path(sys.argv[2])
+        driver = r.Rollout(base.FakeCloud(), environment(), root)
+        if sys.argv[1] == "--helper-signal-during-popen":
+            popen = r.subprocess.Popen
+            def cancel_during_popen(*args, **kwargs):
+                process = popen(*args, **kwargs)
+                deadline = time.monotonic() + 10
+                while not (root / "started").exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                if not (root / "started").exists():
+                    raise RuntimeError("helper did not start during Popen")
+                os.kill(os.getpid(), signal.SIGTERM)
+                return process
+            r.subprocess.Popen = cancel_during_popen
+        try:
+            driver.run_helper("wait.sh", [], {}, 30)
+        except r.Refused as error:
+            print(error, file=sys.stderr)
+            sys.exit(1)
     else:
         unittest.main(verbosity=2)

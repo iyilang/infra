@@ -34,10 +34,18 @@ PROOF_SERVICE = "https://iyi-try-proof-abcdef-uc.a.run.app"
 PROOF_TAG = "https://t7654321fedcba9876543210a---iyi-try-proof-abcdef-uc.a.run.app"
 HOSTS = {"TRY_CANDIDATE": TRY_CANDIDATE, "TRY_LIVE": TRY_LIVE, "RUNNER": RUNNER,
          "RUNNER_TAG": RUNNER_TAG, "GUIDES_CANDIDATE": GUIDES_CANDIDATE}
-# The pinned Try layout (Page#html in src/content.iyi) serves this shell for "/".
-TRY_HOME = ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-            '<title>iyi try</title>\n<script src="/assets/app.js" defer></script>\n'
-            '</head>\n<body>\n<a href="#main">Skip to content</a>\n<main id="main"></main>\n</body>\n</html>\n')
+# The layout is valid HTML, but its app does not work without the four controls.
+TRY_SHELL = ('<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+             '<title>iyi try</title>\n<script src="/assets/app.js" defer></script>\n'
+             '</head>\n<body>\n<a href="#main">Skip to content</a>\n<main id="main"></main>\n</body>\n</html>\n')
+# The pinned app.js binds these controls inside the layout's main element.
+TRY_HOME = TRY_SHELL.replace(
+    '<main id="main"></main>',
+    '<main id="main"><form id="try"><label for="source">Source</label>'
+    '<textarea id="source">puts "hello, iyi"</textarea>'
+    '<button type="button" id="run">Run</button></form>'
+    '<p id="status" role="status" aria-live="polite"></p>'
+    '<pre id="out" tabindex="0" aria-label="Output"></pre></main>')
 COMPAT_LEAK = "compat credential inherited by a direct child"
 
 
@@ -158,6 +166,9 @@ if os.environ.get('TEST_NETWORK_URL') == url:
         extra += ['--cacert', os.environ['TEST_NETWORK_CERT']]
     forwarded = ([args[0]] + extra + args[1:] if args and args[0] == '--disable' else extra + args)
     result = subprocess.run([os.environ['TEST_REAL_CURL'], *forwarded], capture_output=True)
+    if os.environ.get('TEST_NETWORK_RC_FILE'):
+        with open(os.environ['TEST_NETWORK_RC_FILE'], 'a') as log:
+            log.write(str(result.returncode) + '\\n')
     sys.stdout.buffer.write(result.stdout)
     sys.stderr.buffer.write(result.stderr)
     sys.exit(result.returncode)
@@ -201,6 +212,10 @@ from pathlib import Path
 if 'IYI_TRY_COMPAT_TOKEN' in os.environ:
     sys.stderr.write('compat credential inherited by a direct child\\n')
     sys.exit(96)
+if (os.environ.get('TEST_PREVIEW_LEAK_LOG') and os.environ.get('IYI_TRY_PROOF_MODE') == 'direct'
+        and (os.environ.get('IYI_TRY_PROOF_TOKEN') or os.environ.get('IYI_GUIDES_PROOF_TOKEN'))):
+    with open(os.environ['TEST_PREVIEW_LEAK_LOG'], 'a') as log:
+        log.write('date\\n')
 print(Path(os.environ["TEST_CLOCK"]).read_text())
 '''
 
@@ -236,6 +251,9 @@ with tempfile.TemporaryDirectory() as directory:
             "#!/bin/bash\n"
             "if [[ -n ${IYI_TRY_COMPAT_TOKEN+x} ]]; then "
             "echo 'compat credential inherited by a direct child' >&2; exit 96; fi\n"
+            "if [[ -n ${TEST_PREVIEW_LEAK_LOG:-} && ${IYI_TRY_PROOF_MODE:-} == direct && "
+            "( -n ${IYI_TRY_PROOF_TOKEN:-} || -n ${IYI_GUIDES_PROOF_TOKEN:-} ) ]]; then "
+            "printf '%s\\n' \"${0##*/}\" >> \"$TEST_PREVIEW_LEAK_LOG\"; fi\n"
             f"exec {shlex.quote(executable)} \"$@\"\n")
     for command in bin_dir.iterdir():
         command.chmod(0o755)
@@ -426,10 +444,32 @@ with tempfile.TemporaryDirectory() as directory:
         result, _ = direct_probe(TRY_HOME_BODY=body)
         claim("finding 8: incomplete HTML is refused",
               result.returncode != 0 and "Direct Try homepage" in result.stderr, tail(result))
-    html_variant = ('<!DOCTYPE HTML><HTML lang=en><HEAD><TITLE> IYI TRY </TITLE></HEAD>'
-                    '<BODY><MAIN id="main">try</MAIN></BODY></HTML>')
+    html_variant = ('<!DOCTYPE HTML><HTML lang=en><HEAD><TITLE>Playground</TITLE>'
+                    '<SCRIPT DEFER SRC="/assets/app.js?v=1"></SCRIPT></HEAD>'
+                    '<BODY><MAIN id=main><PRE id=out></PRE><P id=status></P>'
+                    '<BUTTON id=run type=button>Run</BUTTON><TEXTAREA id=source></TEXTAREA>'
+                    '</MAIN></BODY></HTML>')
     result, _ = direct_probe(TRY_HOME_BODY=html_variant)
     claim("finding 8: valid app HTML tolerates ordinary markup changes", result.returncode == 0, tail(result))
+    result, _ = direct_probe(TRY_HOME_BODY=TRY_HOME.replace("iyi try", "iyi playground"))
+    claim("finding 8: a homepage copy change is accepted", result.returncode == 0, tail(result))
+    broken_homepages = [("empty main", TRY_SHELL)]
+    broken_homepages.extend(
+        (f"missing {control}", TRY_HOME.replace(f'id="{control}"', f'id="{control}-missing"'))
+        for control in ("source", "run", "out", "status")
+    )
+    broken_homepages.extend([
+        ("controls outside main", TRY_HOME.replace('<main id="main">', '<main id="main"></main>')
+         .replace('</pre></main>', '</pre>')),
+        ("missing app script", TRY_HOME.replace('<script src="/assets/app.js" defer></script>', '')),
+        ("external app script", TRY_HOME.replace('/assets/app.js', 'https://example.com/assets/app.js')),
+        ("network-path app script", TRY_HOME.replace('/assets/app.js', '//example.com/assets/app.js')),
+        ("text before first tag", "error\n" + TRY_HOME),
+    ])
+    for reason, body in broken_homepages:
+        result, _ = direct_probe(TRY_HOME_BODY=body)
+        claim(f"finding 8: homepage with {reason} is refused",
+              result.returncode != 0 and "Direct Try homepage" in result.stderr, tail(result))
     for section, url in (("try", f"{TRY_CANDIDATE}/health"),
                          ("guides", f"{GUIDES_CANDIDATE}/health"),
                          ("guides", f"{TRY_LIVE}/api/v1/versions")):
@@ -472,6 +512,25 @@ with tempfile.TemporaryDirectory() as directory:
         result, seen = direct_probe(**invalid)
         claim(f"finding 12: direct proof refuses {invalid} before any request",
               result.returncode != 0 and not seen, tail(result) + str(seen))
+    # The probes must detect inherited credentials before their empty logs can prove refusal.
+    leak_log = tmp / "preview-leaks"
+    for token in ("IYI_TRY_PROOF_TOKEN", "IYI_GUIDES_PROOF_TOKEN"):
+        leak_log.write_text("")
+        control = subprocess.run(
+            ["bash", "-c", "dirname /x; date"], cwd=root,
+            env=direct_env | {"TEST_PREVIEW_LEAK_LOG": str(leak_log), token: "local-fake-token"},
+            capture_output=True, text=True)
+        claim(f"preview leak shims detect {token}",
+              control.returncode == 0 and leak_log.read_text().splitlines() == ["dirname", "python3", "date"],
+              tail(control) + leak_log.read_text())
+        for base_name, base in (("caller deadline", direct_env), ("no deadline", no_deadline_env)):
+            leak_log.write_text("")
+            result, seen = direct_probe(base=base, TEST_PREVIEW_LEAK_LOG=str(leak_log),
+                                        **{token: "local-fake-token"})
+            claim(f"direct mode refuses {token} before any child with {base_name}",
+                  result.returncode != 0 and "Direct proof cannot use preview tokens." in result.stderr
+                  and not seen and not leak_log.read_text(),
+                  tail(result) + str(seen) + leak_log.read_text())
     result, seen = direct_probe(IYI_TRY_SMOKE_SECTIONS="guides")
     claim("a tagged Guides candidate with the canonical live Try API passes",
           result.returncode == 0 and seen.get(f"GET {GUIDES_CANDIDATE}/health") == 1 and
@@ -501,22 +560,40 @@ with tempfile.TemporaryDirectory() as directory:
         def log_message(self, *args):
             pass
 
+        def finish(self):
+            super().finish()
+            # Close the TLS session cleanly, so strict OpenSSL clients do not
+            # confuse the HTTP response with a truncated TLS connection.
+            self.connection.settimeout(2)
+            try:
+                self.connection.unwrap()
+            except (ssl.SSLError, OSError):
+                pass
+
         def do_GET(self):
             self.server.events.append(("GET", self.path))
             redirect = self.server.mode == "redirect" and self.path == "/health"
+            body = b'{"status":"ok"}'
             self.send_response(302 if redirect else 200)
             if redirect:
                 self.send_header("Location", "/redirect-target")
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
+            self.wfile.write(body)
+            self.close_connection = True
 
         def do_POST(self):
             self.server.events.append(("POST", self.path))
             self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            body = b'{"phase":"run","exit_code":0,"stdout":"hello, iyi\\n"}'
             self.send_response(503 if len(self.server.events) == 1 else 200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(b'{"phase":"run","exit_code":0,"stdout":"hello, iyi\\n"}')
+            self.wfile.write(body)
+            self.close_connection = True
 
     class WireServer(ThreadingHTTPServer):
         def handle_error(self, request, client_address):
@@ -540,8 +617,10 @@ with tempfile.TemporaryDirectory() as directory:
     thread.start()
     curl_home = tmp / "curl-home"
     curl_home.mkdir()
+    network_rc = tmp / "wire-curl-status"
     network = {"CURL_HOME": str(curl_home), "TEST_NETWORK_PORT": str(server.server_port),
-               "TEST_NETWORK_CERT": str(cert), "IYI_TRY_PROOF_INTERVAL": "0"}
+               "TEST_NETWORK_CERT": str(cert), "TEST_NETWORK_RC_FILE": str(network_rc),
+               "IYI_TRY_PROOF_INTERVAL": "0"}
     helper = root / "scripts/try-proof-lib.sh"
 
     def helper_wire(method, url, extra):
@@ -551,35 +630,71 @@ with tempfile.TemporaryDirectory() as directory:
                               cwd=root, env=direct_env | network | extra, capture_output=True, text=True)
 
     try:
-        url = TRY_CANDIDATE + "/health"
-        extra = {"TEST_NETWORK_URL": url, "TEST_NETWORK_TRUST": "true"}
-        (curl_home / ".curlrc").write_text("")
-        server.mode = "healthy"
-        server.events.clear()
-        result, _ = direct_probe(**network, **extra)
-        claim("direct real curl reaches a trusted server",
-              result.returncode == 0 and server.events == [("GET", "/health")], tail(result) + str(server.events))
-        server.events.clear()
-        result = helper_wire("GET", url, extra)
-        claim("helper real curl reaches a trusted server",
-              result.returncode == 0 and server.events == [("GET", "/health")], tail(result) + str(server.events))
-        for name, config, url, trusted in (
-            ("redirect", "location\n", TRY_CANDIDATE + "/health", "true"),
-            ("tls", "insecure\n", TRY_CANDIDATE + "/health", "false"),
-            ("post retry", "retry = 2\nretry-delay = 0\n", TRY_CANDIDATE + "/api/v1/run", "true"),
-        ):
-            (curl_home / ".curlrc").write_text(config)
-            server.mode = "redirect" if name == "redirect" else name
-            extra = {"TEST_NETWORK_URL": url, "TEST_NETWORK_TRUST": trusted}
+        repeats = int(os.environ.get("IYI_TEST_WIRE_REPEATS", "1"))
+        if repeats < 1:
+            raise ValueError("IYI_TEST_WIRE_REPEATS must be positive")
+        for _ in range(repeats):
+            url = TRY_CANDIDATE + "/health"
+            extra = {"TEST_NETWORK_URL": url, "TEST_NETWORK_TRUST": "true"}
+            (curl_home / ".curlrc").write_text("")
+            server.mode = "healthy"
             server.events.clear()
+            request = f"GET /health HTTP/1.1\r\nHost: {candidate_host}\r\nConnection: close\r\n\r\n"
+            client = subprocess.run(
+                ["openssl", "s_client", "-quiet", "-ign_eof",
+                 "-connect", f"127.0.0.1:{server.server_port}", "-servername", candidate_host,
+                 "-CAfile", str(cert), "-verify_hostname", candidate_host, "-verify_return_error"],
+                input=request, capture_output=True, text=True, timeout=10)
+            claim("TLS server sends a clean close_notify",
+                  client.returncode == 0 and "HTTP/1.0 200" in client.stdout and
+                  server.events == [("GET", "/health")], tail(client) + str(server.events))
+            server.events.clear()
+            network_rc.write_text("")
             result, _ = direct_probe(**network, **extra)
-            expected = [] if name == "tls" else [("POST" if name == "post retry" else "GET", urlsplit(url).path)]
-            claim(f"direct real curl refuses hostile {name} config", result.returncode != 0 and server.events == expected,
-                  tail(result) + str(server.events))
+            claim("direct real curl reaches a trusted server",
+                  result.returncode == 0 and network_rc.read_text().splitlines() == ["0"] and
+                  server.events == [("GET", "/health")], tail(result) + str(server.events))
             server.events.clear()
-            result = helper_wire("POST" if name == "post retry" else "GET", url, extra)
-            claim(f"helper real curl refuses hostile {name} config", result.returncode != 0 and server.events == expected,
-                  tail(result) + str(server.events))
+            network_rc.write_text("")
+            result = helper_wire("GET", url, extra)
+            claim("helper real curl reaches a trusted server",
+                  result.returncode == 0 and network_rc.read_text().splitlines() == ["0"] and
+                  server.events == [("GET", "/health")], tail(result) + str(server.events))
+            for name, config, url, trusted in (
+                ("redirect", "location\n", TRY_CANDIDATE + "/health", "true"),
+                ("tls", "insecure\n", TRY_CANDIDATE + "/health", "false"),
+                ("post retry", "retry = 2\nretry-delay = 0\n", TRY_CANDIDATE + "/api/v1/run", "true"),
+            ):
+                (curl_home / ".curlrc").write_text(config)
+                server.mode = "redirect" if name == "redirect" else name
+                extra = {"TEST_NETWORK_URL": url, "TEST_NETWORK_TRUST": trusted}
+                expected = [] if name == "tls" else [("POST" if name == "post retry" else "GET", urlsplit(url).path)]
+                server.events.clear()
+                network_rc.write_text("")
+                result, _ = direct_probe(**network, **extra)
+                codes = network_rc.read_text().splitlines()
+                if name == "redirect":
+                    direct_reason = codes == ["0"] and "HTTP 302" in result.stderr
+                elif name == "post retry":
+                    direct_reason = codes == ["22"]
+                else:
+                    direct_reason = len(codes) == 1 and codes[0] != "0"
+                claim(f"direct real curl refuses hostile {name} config",
+                      result.returncode != 0 and server.events == expected and direct_reason,
+                      tail(result) + str(server.events) + " curl exit=" + str(codes))
+                server.events.clear()
+                network_rc.write_text("")
+                result = helper_wire("POST" if name == "post retry" else "GET", url, extra)
+                codes = network_rc.read_text().splitlines()
+                if name == "redirect":
+                    helper_reason = codes == ["0"] and "Proof request failed (HTTP 302)." in result.stderr
+                elif name == "post retry":
+                    helper_reason = codes == ["0"] and "Proof request failed (HTTP 503)." in result.stderr
+                else:
+                    helper_reason = len(codes) == 3 and all(code != "0" for code in codes)
+                claim(f"helper real curl refuses hostile {name} config",
+                      result.returncode != 0 and server.events == expected and helper_reason,
+                      tail(result) + str(server.events) + " curl exit=" + str(codes))
     finally:
         server.shutdown()
         server.server_close()

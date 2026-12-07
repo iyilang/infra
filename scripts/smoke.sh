@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Strip the credential before even the dirname subprocess used to source helpers.
-if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then export -n IYI_TRY_COMPAT_TOKEN; fi
+# Do not let the dirname or deadline subprocess inherit direct-mode credentials.
+if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then
+  export -n IYI_TRY_COMPAT_TOKEN
+  [[ -z "${IYI_TRY_PROOF_TOKEN:-}" && -z "${IYI_GUIDES_PROOF_TOKEN:-}" ]] ||
+    { echo 'Direct proof cannot use preview tokens.' >&2; exit 1; }
+fi
 # shellcheck source=scripts/try-proof-lib.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/try-proof-lib.sh"
 if [[ "${IYI_TRY_PROOF_MODE:-false}" == direct ]]; then
@@ -120,8 +124,8 @@ cache_policy_has() {
   done
   [[ ",$policy," != *",private,"* && ",$policy," != *",no-cache,"* && ",$policy," != *",no-store,"* ]]
 }
-# Check the response and recognizable document structure, without depending on
-# attribute order, capitalization, or the exact app script markup.
+# The src/content.iyi layout loads web/app.js, which requires these four
+# controls. Check those app markers, not the editable homepage copy.
 direct_home_ok() {
   awk '
     /^HTTP\/[0-9.]+[[:space:]]/ {
@@ -146,46 +150,58 @@ direct_home_ok() {
   ' "$1" && python3 - "$2" <<'PY'
 from html.parser import HTMLParser
 import sys
+from urllib.parse import urlsplit
 
 class TryPage(HTMLParser):
     def __init__(self):
         super().__init__()
         self.opened = set()
         self.closed = set()
-        self.in_title = False
-        self.title = []
+        self.controls = set()
+        self.main_depth = 0
+        self.app_script = False
         self.leading_text = False
 
     def handle_starttag(self, tag, attrs):
         self.opened.add(tag)
-        if tag == "title":
-            self.in_title = True
+        if self.main_depth:
+            control = next((value for key, value in attrs if key == "id"), None)
+            if control:
+                self.controls.add(control)
+        if tag == "main":
+            self.main_depth += 1
+        if tag == "script" and not self.app_script:
+            src = next((value for key, value in attrs if key == "src"), None)
+            if src:
+                try:
+                    url = urlsplit(src)
+                except ValueError:
+                    return
+                self.app_script = not url.scheme and not url.netloc and url.path == "/assets/app.js"
 
     def handle_endtag(self, tag):
         self.closed.add(tag)
-        if tag == "title":
-            self.in_title = False
+        if tag == "main" and self.main_depth:
+            self.main_depth -= 1
 
     def handle_data(self, data):
         if not self.opened and data.strip():
             self.leading_text = True
-        if self.in_title:
-            self.title.append(data)
 
 page = TryPage()
 with open(sys.argv[1], encoding="utf-8") as source:
     page.feed(source.read())
+page.close()
 required = {"html", "head", "body", "main", "title"}
+controls = {"source", "run", "out", "status"}
 if (page.leading_text or not required <= page.opened or not required <= page.closed or
-        " ".join("".join(page.title).split()).casefold() != "iyi try"):
+        not page.app_script or not controls <= page.controls):
     sys.exit(1)
 PY
 }
 proof_mode=${IYI_TRY_PROOF_MODE:-false}
 images=${TF_VAR_service_images:?TF_VAR_service_images is required}
 if [[ "$proof_mode" == direct ]]; then
-  [[ -z "${IYI_TRY_PROOF_TOKEN:-}" && -z "${IYI_GUIDES_PROOF_TOKEN:-}" ]] ||
-    { echo 'Direct proof cannot use preview tokens.' >&2; exit 1; }
   [[ "${TF_VAR_try_accounts_ready:-false}" == true ]] ||
     { echo 'Direct proof requires ready Try accounts.' >&2; exit 1; }
   budget=${TF_VAR_try_daily_runner_seconds:-}
@@ -329,7 +345,7 @@ if [[ "${TF_VAR_try_accounts_ready:-false}" == true && ( "$proof_mode" == true |
       grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers" || { echo 'Try noindex header missing.' >&2; exit 1; }
     else
       direct_home_ok "$tmp/headers" "$tmp/home" ||
-        { echo 'Direct Try homepage must be HTTP 200 text/html with the iyi try app page.' >&2; exit 1; }
+        { echo 'Direct Try homepage must be HTTP 200 text/html with the Try app script and controls.' >&2; exit 1; }
     fi
     try_curl --fail --silent --show-error "$base/api/v1/versions" | jq -e '.versions[0].version == "0.22.0"' >/dev/null
 

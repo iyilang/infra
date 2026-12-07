@@ -113,6 +113,12 @@ class FakeCloud:
             raise r.CloudError("not settled")
         return result
 
+    def terminal(self, name):
+        result = self.service(name)
+        if not result or not r.terminal_state(result):
+            raise r.CloudError("not terminal")
+        return result
+
     def patch(self, name, fields, etag):
         service = self.services[name]
         # The measured API accepts stale etags; it is not a CAS primitive.

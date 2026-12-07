@@ -6,9 +6,6 @@
       {"source": "/", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]},
       {"source": "**", "headers": [{"key": "X-Robots-Tag", "value": "noindex, nofollow"}]}
     ],
-    "redirects": [
-      {"source": "/", "destination": "https://iyi-guides.web.app/", "type": 302}
-    ],
     "rewrites": [{"source": "**", "run": {"serviceId": "iyi-try", "region": "us-central1"}}]
   }
 }

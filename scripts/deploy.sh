@@ -89,16 +89,13 @@ case "${IYI_TRY_PUBLIC:-false}" in
       echo 'Public Try and Guides require both service images.' >&2
       exit 1
     fi
-    bases=$(bash scripts/public-bases.sh) || exit 1
-    read -r public_mode guides_base _ <<<"$bases"
-    case "$public_mode" in
-      default) try_config=hosting/try-public.firebase.json ;;
-      custom) try_config=hosting/try-public-permanent.firebase.json ;;
-      *) echo 'Invalid public origin mode.' >&2; exit 1 ;;
-    esac
-    if ! jq -e --arg destination "$guides_base/" \
-      '.hosting.redirects == [{"source": "/", "destination": $destination, "type": 302}]' "$try_config" >/dev/null; then
-      echo 'Try redirect must point to the configured Guides origin.' >&2
+    bash scripts/public-bases.sh >/dev/null || exit 1
+    try_config=hosting/try-public.firebase.json
+    check_site iyi-try "$try_config"
+    if ! jq -e '(.hosting.redirects // []) == [] and
+      .hosting.rewrites == [{"source": "**", "run": {"serviceId": "iyi-try", "region": "us-central1"}}]' \
+      "$try_config" >/dev/null; then
+      echo 'Try Hosting must rewrite all paths to the playground without redirects.' >&2
       exit 1
     fi
     for service in iyi-guides iyi-try; do

@@ -458,6 +458,11 @@ with tempfile.TemporaryDirectory() as directory:
         (f"missing {control}", TRY_HOME.replace(f'id="{control}"', f'id="{control}-missing"'))
         for control in ("source", "run", "out", "status")
     )
+    for tag in ("template", "div inert", "noscript"):
+        close = tag.split()[0]
+        broken_homepages.append((f"controls inside {tag}",
+                                 TRY_HOME.replace('<main id="main">', f'<main id="main"><{tag}>')
+                                 .replace("</main>", f"</{close}></main>")))
     broken_homepages.extend([
         ("controls outside main", TRY_HOME.replace('<main id="main">', '<main id="main"></main>')
          .replace('</pre></main>', '</pre>')),

@@ -84,35 +84,48 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
     assert "gcloud run services describe iyi-try " in log and "gcloud run services describe iyi-guides " in log, (
         "the public gate must check both Cloud Run services before publishing", log)
     assert "--config hosting/guides.firebase.json" in log and "--config hosting/try-public.firebase.json" in log, (
-        "the public gate must publish the live Guides and the redirecting Try configurations", log)
+        "the public gate must publish the live Guides and Try configurations", log)
     assert "--config hosting/try.firebase.json" not in log, (
         "the preview configuration for Try must never become the live configuration", log)
-    assert "--config hosting/try-public-permanent.firebase.json" not in log
     permanent = {"iyi-guides": "https://guides.iyi.dev", "iyi-try": "https://try.iyi.dev"}
     result, log = run("deploy.sh", "true", public="true", bases=permanent)
-    assert result.returncode == 0 and "--config hosting/try-public-permanent.firebase.json" in log, (
-        "permanent origins must select the corresponding Try redirect", result.stderr, log)
-    assert "--config hosting/try-public.firebase.json" not in log
+    assert result.returncode == 0 and "--config hosting/try-public.firebase.json" in log, (
+        "permanent origins must use the same Try playground configuration", result.stderr, log)
+    assert "--config hosting/try-public-permanent.firebase.json" not in log
     result, log = run("deploy.sh", "true", public="true", bases={"iyi-guides": "https://guides.iyi.dev"})
     assert result.returncode != 0 and "gcloud run services describe iyi-try " not in log and \
         "--config hosting/try-public" not in log, ("invalid origins must refuse Try publishing", log)
 
-    config = ROOT / "hosting/try-public.firebase.json"
-    fixture = tmp / "redirect-mutation"
+    config = json.loads((ROOT / "hosting/try-public.firebase.json").read_text(encoding="utf-8"))
+    fixture = tmp / "hosting-mutation"
     (fixture / "scripts").mkdir(parents=True)
     (fixture / "hosting").mkdir()
     shutil.copy2(ROOT / "scripts/public-bases.sh", fixture / "scripts/public-bases.sh")
-    bad_config = json.loads(config.read_text(encoding="utf-8"))
-    bad_config["hosting"]["redirects"][0]["destination"] = "https://guides.iyi.dev/"
-    (fixture / "hosting/try-public.firebase.json").write_text(json.dumps(bad_config), encoding="utf-8")
     (fixture / "hosting/guides.firebase.json").write_bytes((ROOT / "hosting/guides.firebase.json").read_bytes())
-    calls.write_text("", encoding="utf-8")
-    result = subprocess.run(["bash", str(ROOT / "scripts/deploy.sh")], cwd=fixture,
-                            env=env | {"TF_VAR_try_accounts_ready": "true", "IYI_TRY_PUBLIC": "true"},
-                            capture_output=True, text=True)
-    assert result.returncode != 0 and "Try redirect must point" in result.stderr and \
-        "gcloud run services describe iyi-try " not in calls.read_text(encoding="utf-8"), (
-            "a redirect configuration targeting the wrong Guides host must be rejected", result.stderr)
+    for name in ("root-redirect", "wildcard-redirect", "wrong-service", "wrong-source", "root-noindex", "all-noindex"):
+        if os.environ.get("IYI_TEST_HOSTING_CASE") not in (None, name):
+            continue
+        bad_config = json.loads(json.dumps(config))
+        hosting = bad_config["hosting"]
+        if name.endswith("-redirect"):
+            hosting["redirects"] = [{"source": "/" if name == "root-redirect" else "**",
+                                     "destination": "https://guides.iyi.dev/", "type": 302}]
+        elif name == "wrong-service":
+            hosting["rewrites"][0]["run"]["serviceId"] = "iyi-guides"
+        elif name == "wrong-source":
+            hosting["rewrites"][0]["source"] = "/health"
+        else:
+            source = "/" if name == "root-noindex" else "**"
+            hosting["headers"] = [header for header in hosting["headers"] if header["source"] != source]
+        (fixture / "hosting/try-public.firebase.json").write_text(json.dumps(bad_config), encoding="utf-8")
+        for bases in ({}, permanent):
+            calls.write_text("", encoding="utf-8")
+            result = subprocess.run(["bash", str(ROOT / "scripts/deploy.sh")], cwd=fixture,
+                                    env=env | {"TF_VAR_try_accounts_ready": "true", "IYI_TRY_PUBLIC": "true",
+                                               "TF_VAR_public_base_urls": json.dumps(bases)},
+                                    capture_output=True, text=True)
+            assert result.returncode != 0 and " deploy --only hosting " not in calls.read_text(encoding="utf-8"), (
+                "invalid Try routing or noindex must prevent either Hosting deployment", name, bases, result.stderr)
     result, log = run("deploy.sh", "true", public="maybe")
     assert result.returncode != 0 and " deploy --only hosting " not in log, (
         "a gate that is neither true nor false must refuse to publish", log)

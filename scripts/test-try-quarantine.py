@@ -90,7 +90,7 @@ if command == "gcloud":
     done(2)
 
 if command == "npx":
-    expected = ["--yes", "firebase-tools@15.36.0", "hosting:sites:list",
+    expected = ["--offline", "--no-install", "firebase-tools@15.36.0", "hosting:sites:list",
                 "--project", "iyi-lang", "--config", "probe/firebase.json",
                 "--non-interactive", "--json"]
     if args != expected or state.get("fail_sites"):

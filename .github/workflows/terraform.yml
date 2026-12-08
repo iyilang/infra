@@ -18,6 +18,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install locked Firebase CLI
+        run: npm ci --ignore-scripts --no-audit --no-fund --include=dev
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: '1.15.8'
@@ -30,6 +35,7 @@ jobs:
           scope: validate
       - name: Validate without cloud credentials
         run: |
+          stoop run -- npx --offline --no-install firebase-tools@15.36.0 --version
           stoop run -- terraform -chdir=terraform fmt -check -diff -recursive
           # Init installs providers and prepares .terraform for the following checks.
           terraform -chdir=terraform init -backend=false -input=false
@@ -318,9 +324,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
-      # This prepares the Firebase CLI cache used by the deployment step.
+      # Install the lockfile before any deployment or proof invokes Firebase.
       - name: Prepare pinned Firebase CLI
-        run: npx --yes firebase-tools@15.36.0 --version >/dev/null
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --include=dev
+          npx --offline --no-install firebase-tools@15.36.0 --version
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -888,6 +896,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
+      # Recovery still attempts IAM containment if installation fails.
+      - name: Install locked Firebase CLI for recovery
+        continue-on-error: true
+        run: npm ci --ignore-scripts --no-audit --no-fund --include=dev
       # Ownership guards rollback; the helper checks main only before quarantine.
       - name: Recover Try release after failed apply
         env:

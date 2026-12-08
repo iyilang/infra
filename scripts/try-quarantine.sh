@@ -78,7 +78,7 @@ done
 # A missing site is distinct from a failed listing. No Hosting release is
 # created or changed by quarantine.
 sites_ok=true
-if ! sites=$(timeout 120s npx --yes firebase-tools@15.36.0 hosting:sites:list \
+if ! sites=$(timeout 120s npx --offline --no-install firebase-tools@15.36.0 hosting:sites:list \
     --project iyi-lang --config probe/firebase.json --non-interactive --json) ||
     ! jq -e '
       .status == "success" and (.result.sites | type == "array") and

@@ -1916,7 +1916,7 @@ def standalone_recovery_steps_hold(body):
            for item, (key, value) in zip(steps, expected)):
         return False
     admission, install, recovery = steps[1], steps[-2], steps[-1]
-    expected_install = ("if ! npm ci --ignore-scripts --no-audit --no-fund --include=dev; then\n"
+    expected_install = ("if ! timeout --kill-after=5s 60s npm ci --ignore-scripts --no-audit --no-fund --include=dev; then\n"
                         "  echo '::warning::Firebase CLI installation failed; recovery will still attempt containment.'\n"
                         "fi\n")
     return (admission.get("run") == "bash scripts/try-recover.sh --admit-closed" and
@@ -1964,6 +1964,52 @@ require(standalone_recovery_steps_hold(recover),
         "standalone recovery must run every fatal step on a failed main push")
 require(in_job_recovery_steps_hold(apply),
         "in-job recovery authentication and recovery must run without masking failures")
+
+# Execute the workflow steps with a hung installer. Shorten only the deadline,
+# while retaining GNU timeout's TERM-then-KILL behavior.
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    (root / "scripts").mkdir()
+    calls = root / "calls"
+    timeout_binary = shutil.which("timeout")
+    require(timeout_binary is not None, "GNU timeout must be available for recovery")
+    (bin_dir / "timeout").write_text('''#!/bin/sh
+if [ "$1" != "--kill-after=5s" ] || [ "$2" != "60s" ]; then exit 99; fi
+shift 2
+exec "$REAL_TIMEOUT" --kill-after=0.25s 1s "$@"
+''', encoding="utf-8")
+    (bin_dir / "npm").write_text('''#!/bin/sh
+trap '' TERM
+echo npm >> "$CALLS"
+exec sleep 60
+''', encoding="utf-8")
+    for path in bin_dir.iterdir():
+        path.chmod(0o755)
+    (root / "scripts/try-recover.sh").symlink_to(Path("scripts/try-recover.sh").resolve())
+    (root / "scripts/main-tip.sh").write_text('echo main-tip >> "$CALLS"\n', encoding="utf-8")
+    (root / "scripts/try-quarantine.sh").write_text('echo quarantine >> "$CALLS"\nexit 1\n', encoding="utf-8")
+    env = os.environ | {
+        "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "REAL_TIMEOUT": timeout_binary, "CALLS": str(calls),
+        "IYI_TRY_MODE": "closed", "GITHUB_SHA": "a" * 40,
+    }
+    job = job_model(recover, "recover-failed-apply")
+    install = step_model(job, "Install locked Firebase CLI for recovery")["run"]
+    recovery = step_model(job, "Recover Try release after failed apply")["run"]
+    installed = subprocess.run(["bash", "-e", "-c", install], cwd=root, env=env,
+                               capture_output=True, text=True, timeout=10)
+    require(installed.returncode == 0 and "::warning::Firebase CLI installation failed" in installed.stdout and
+            calls.read_text(encoding="utf-8").splitlines() == ["npm"],
+            "a hung installer must be terminated with a visible warning")
+    recovered = subprocess.run(["bash", "-e", "-c", recovery], cwd=root, env=env,
+                               capture_output=True, text=True, timeout=10)
+    require(recovered.returncode != 0 and "Try quarantine failed after recovery." in recovered.stderr and
+            calls.read_text(encoding="utf-8").splitlines() == ["npm", "main-tip", "quarantine"],
+            "recovery must run after an installer timeout and report containment failure")
+    print("Hung Firebase installation is bounded; recovery runs and reports containment failure.")
+
 unexpected_mode = changed_step(workflow, "Pin Try traffic", "GH_TOKEN: ${{ github.token }}",
                                "GH_TOKEN: ${{ github.token }}\n          IYI_TRY_MODE: closed")
 require(unexpected_mode != workflow and not in_job_recovery_steps_hold(job_in(unexpected_mode, "apply")),

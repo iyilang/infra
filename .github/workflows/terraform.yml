@@ -901,7 +901,7 @@ jobs:
       # Recovery still attempts IAM containment if installation fails.
       - name: Install locked Firebase CLI for recovery
         run: |
-          if ! npm ci --ignore-scripts --no-audit --no-fund --include=dev; then
+          if ! timeout --kill-after=5s 60s npm ci --ignore-scripts --no-audit --no-fund --include=dev; then
             echo '::warning::Firebase CLI installation failed; recovery will still attempt containment.'
           fi
       # Ownership guards rollback; the helper checks main only before quarantine.

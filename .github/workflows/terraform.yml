@@ -35,7 +35,7 @@ jobs:
           scope: validate
       - name: Validate without cloud credentials
         run: |
-          stoop run -- npx --offline --no-install firebase-tools@15.36.0 --version
+          stoop run -- ./node_modules/.bin/firebase --version
           stoop run -- terraform -chdir=terraform fmt -check -diff -recursive
           # Init installs providers and prepares .terraform for the following checks.
           terraform -chdir=terraform init -backend=false -input=false
@@ -281,6 +281,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     env:
+      IYI_FIREBASE_CLI: ./node_modules/.bin/firebase
       IYI_WIF_PROVIDER: ${{ vars.IYI_WIF_PROVIDER }}
       IYI_PROJECT_ID: ${{ vars.IYI_PROJECT_ID }}
       IYI_DEPLOYER_SERVICE_ACCOUNT: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
@@ -328,7 +329,7 @@ jobs:
       - name: Prepare pinned Firebase CLI
         run: |
           npm ci --ignore-scripts --no-audit --no-fund --include=dev
-          npx --offline --no-install firebase-tools@15.36.0 --version
+          "$IYI_FIREBASE_CLI" --version
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -874,6 +875,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     env:
+      IYI_FIREBASE_CLI: ./node_modules/.bin/firebase
       IYI_PROJECT_ID: ${{ vars.IYI_PROJECT_ID }}
       TF_VAR_try_accounts_ready: 'true'
       IYI_TRY_MODE: ${{ needs.apply.outputs.try_mode }}
@@ -898,8 +900,10 @@ jobs:
           node-version: '22'
       # Recovery still attempts IAM containment if installation fails.
       - name: Install locked Firebase CLI for recovery
-        continue-on-error: true
-        run: npm ci --ignore-scripts --no-audit --no-fund --include=dev
+        run: |
+          if ! npm ci --ignore-scripts --no-audit --no-fund --include=dev; then
+            echo '::warning::Firebase CLI installation failed; recovery will still attempt containment.'
+          fi
       # Ownership guards rollback; the helper checks main only before quarantine.
       - name: Recover Try release after failed apply
         env:

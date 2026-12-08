@@ -88,7 +88,7 @@ if ! jq -e '.hosting.site == "iyi-docs" and .hosting.public == "empty" and
   (.hosting.rewrites // []) == [] and (.hosting.redirects // []) == []' hosting/docs-private.firebase.json >/dev/null; then
   echo 'Refusing an unsafe private Docs Hosting config.' >&2
   failed=1
-elif ! npx --offline --no-install firebase-tools@15.36.0 deploy --only hosting --project iyi-lang --config hosting/docs-private.firebase.json --non-interactive; then
+elif ! "${IYI_FIREBASE_CLI:-./node_modules/.bin/firebase}" deploy --only hosting --project iyi-lang --config hosting/docs-private.firebase.json --non-interactive; then
   echo 'Could not withdraw the Docs Hosting rewrite.' >&2
   failed=1
 fi

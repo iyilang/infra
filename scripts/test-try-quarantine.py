@@ -90,7 +90,7 @@ if command == "gcloud":
     done(2)
 
 if command == "npx":
-    expected = ["--offline", "--no-install", "firebase-tools@15.36.0", "hosting:sites:list",
+    expected = ["hosting:sites:list",
                 "--project", "iyi-lang", "--config", "probe/firebase.json",
                 "--non-interactive", "--json"]
     if args != expected or state.get("fail_sites"):
@@ -243,6 +243,7 @@ with tempfile.TemporaryDirectory() as directory:
     state_path = tmp / "state.json"
     env = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "CALLS": str(calls_path),
+        "IYI_FIREBASE_CLI": "npx",
         "FAKE_STATE": str(state_path), "TF_VAR_try_accounts_ready": "true",
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",

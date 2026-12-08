@@ -179,6 +179,7 @@ sys.exit(2)
         (tmp / "bin" / name).symlink_to(fake)
     env = os.environ | {
         "PATH": str(tmp / "bin") + os.pathsep + os.environ["PATH"], "CALLS": str(calls),
+        "IYI_FIREBASE_CLI": "npx",
         "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp), "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "iyilang/infra", "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/main", "IYI_PROJECT_ID": "iyi-lang",

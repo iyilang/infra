@@ -275,6 +275,7 @@ def validation_stoop_contract(body):
     commands = [line.strip() for line in script.splitlines()
                 if line.startswith("          ") and not line.lstrip().startswith("#")]
     return commands == [
+        "stoop run -- ./node_modules/.bin/firebase --version",
         "stoop run -- terraform -chdir=terraform fmt -check -diff -recursive",
         "terraform -chdir=terraform init -backend=false -input=false",
         "stoop run --allow-network -- terraform -chdir=terraform test",
@@ -524,8 +525,14 @@ ordered = (
 positions = [apply.find(phrase) for phrase in ordered]
 require(all(position >= 0 for position in positions) and positions == sorted(positions),
         "apply must push the probe image, gate and apply Terraform, then deploy Hosting and retention")
-require("firebase-tools@15.36.0" in deploy and "hosting:sites:list" in deploy,
-        "Hosting deployment must use the pinned CLI and check site existence")
+firebase_manifest = json.loads(Path("package.json").read_text(encoding="utf-8"))
+firebase_lock = json.loads(Path("package-lock.json").read_text(encoding="utf-8"))
+require(firebase_manifest["devDependencies"]["firebase-tools"] == "15.36.0" and
+        firebase_lock["packages"]["node_modules/firebase-tools"]["version"] == "15.36.0" and
+        firebase_lock["packages"]["node_modules/googleapis-common"]["version"] == "9.3.1" and
+        "IYI_FIREBASE_CLI: ./node_modules/.bin/firebase" in apply and
+        '${IYI_FIREBASE_CLI:-./node_modules/.bin/firebase}' in deploy and "hosting:sites:list" in deploy,
+        "Hosting deployment must use the locked CLI and check site existence")
 require("GITHUB_REPOSITORY" in deploy and "iyilang/infra" in deploy and
         "GITHUB_EVENT_NAME" in deploy and "refs/heads/main" in deploy,
         "Hosting script must refuse forks and non-main or non-push execution")
@@ -1888,6 +1895,7 @@ def standalone_recovery_steps_hold(body):
     parsed = job_model(body, "recover-failed-apply")
     env = parsed.get("env")
     if (not isinstance(env, dict) or env.get("IYI_TRY_MODE") != "${{ needs.apply.outputs.try_mode }}" or
+            env.get("IYI_FIREBASE_CLI") != "./node_modules/.bin/firebase" or
             parsed.get("needs") != ["validate", "build", "apply"] or
             parsed.get("if") != "${{ " + recovery_guard + " }}" or masks_failure(parsed)):
         return False
@@ -1897,6 +1905,7 @@ def standalone_recovery_steps_hold(body):
         ("uses", "google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed"),
         ("uses", "google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f"),
         ("uses", "actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020"),
+        ("name", "Install locked Firebase CLI for recovery"),
         ("name", "Recover Try release after failed apply"),
     )
     steps = parsed.get("steps", [])
@@ -1906,9 +1915,13 @@ def standalone_recovery_steps_hold(body):
            not isinstance(item.get("env", {}), dict) or "IYI_TRY_MODE" in item.get("env", {})
            for item, (key, value) in zip(steps, expected)):
         return False
-    admission, recovery = steps[1], steps[-1]
+    admission, install, recovery = steps[1], steps[-2], steps[-1]
+    expected_install = ("if ! npm ci --ignore-scripts --no-audit --no-fund --include=dev; then\n"
+                        "  echo '::warning::Firebase CLI installation failed; recovery will still attempt containment.'\n"
+                        "fi\n")
     return (admission.get("run") == "bash scripts/try-recover.sh --admit-closed" and
             admission.get("env", {}).get("GH_TOKEN") == "${{ github.token }}" and
+            install.get("run") == expected_install and
             recovery.get("run") == "bash scripts/try-recover.sh --job" and
             recovery.get("env", {}).get("GH_TOKEN") == "${{ github.token }}")
 

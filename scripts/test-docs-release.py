@@ -97,6 +97,7 @@ sys.exit(2)
         (bin_dir / name).symlink_to(fake)
     env = os.environ | install_dns_fixture(tmp) | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "CALLS": str(calls),
+        "IYI_FIREBASE_CLI": "npx",
         "IAM_STATE": str(iam_state),
         "RUNNER_TEMP": str(tmp), "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ID": "42",

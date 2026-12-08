@@ -225,6 +225,26 @@ if [[ "$mode" == public ]]; then
   fetch / 200
   content_type / text/html
   grep -Fq '<h1 class="docs-type-name">iyi documentation</h1>' "$tmp/body" || fail 'Docs home page is missing.'
+  if [[ "$base" == https://docs.iyi.dev ]]; then
+    fetch /robots.txt 200
+    content_type /robots.txt text/plain
+    [[ "$(<"$tmp/body")" == $'User-agent: *\nAllow: /\nSitemap: https://docs.iyi.dev/sitemap.xml' ]] ||
+      fail 'Docs robots.txt does not allow crawling with the canonical sitemap.'
+    fetch /sitemap.xml 200
+    content_type /sitemap.xml application/xml
+    python3 - "$tmp/body" <<'PY' || fail 'Docs sitemap does not name the canonical public pages.'
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+locations = [entry.text for entry in root.findall(ns + "url/" + ns + "loc")]
+expected = {"https://docs.iyi.dev" + path for path in ("/", "/std", "/browse", "/packages", "/std/json")}
+if (root.tag != ns + "urlset" or not expected.issubset(locations) or
+        any(not url or not url.startswith("https://docs.iyi.dev/") for url in locations)):
+    sys.exit(1)
+PY
+  fi
 fi
 
 fetch /health 200

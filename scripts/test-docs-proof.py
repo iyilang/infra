@@ -81,6 +81,19 @@ elif path == "/health":
     body = "broken" if mutant == "health" else "ok"
 elif path == "/":
     body = '<h1 class="docs-type-name">iyi documentation</h1> in 17 groups'
+elif path == "/robots.txt":
+    headers["Content-Type"] = "text/plain; charset=utf-8"
+    body = "User-agent: *\\nAllow: /\\nSitemap: https://docs.iyi.dev/sitemap.xml\\n"
+    if mutant == "robots-blocked": body = body.replace("Allow: /", "Disallow: /")
+    if mutant == "robots-wrong-sitemap": body = body.replace("https://docs.iyi.dev/", "https://elsewhere.example/")
+elif path == "/sitemap.xml":
+    headers["Content-Type"] = "application/xml; charset=utf-8"
+    body = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(
+        '<url><loc>https://docs.iyi.dev' + item + '</loc></url>'
+        for item in ("/", "/std", "/browse", "/packages", "/std/json")) + '</urlset>'
+    if mutant == "sitemap-missing-page": body = body.replace("<url><loc>https://docs.iyi.dev/std/json</loc></url>", "")
+    if mutant == "sitemap-wrong-host": body = body.replace("https://docs.iyi.dev/std/json", "https://elsewhere.example/std/json")
+    if mutant == "sitemap-invalid": body = "not xml"
 elif path == "/std":
     body = '<h1 class="docs-type-name">Standard library</h1> in 17 groups Text and strings'
     if mutant == "std-page": body = "login"
@@ -315,6 +328,8 @@ echo domain-test-token
         requests = [entry for entry in log if urlsplit(entry["url"]).hostname == host]
         paths = {urlsplit(entry["url"]).path for entry in requests}
         assert required <= paths, (host, requests)
+        if host == "docs.iyi.dev":
+            assert {"/robots.txt", "/sitemap.xml"} <= paths, requests
         missing = {path for path in paths if re.fullmatch(r"/docs-proof-[0-9a-f]{32}", path)}
         assert len(missing) == 1, (host, missing)
         controls.update(missing)
@@ -336,8 +351,8 @@ echo domain-test-token
     targets = [("iyi-docs.web.app", path) for path in hosting_paths]
     targets += [(host, path) for host in ("iyi-docs.firebaseapp.com", "iyi-docs-example-uc.a.run.app")
                 for path in ("/std", "/health", "@control", "/current")]
-    targets += [("docs.iyi.dev", path) for path in ("/health", "/search", "/std/json/-/index.md",
-                "/std/json/-/exports.json", "/docs-assets/docs.css", "@control", "/current")]
+    targets += [("docs.iyi.dev", path) for path in ("/health", "/search", "/robots.txt", "/sitemap.xml",
+                "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css", "@control", "/current")]
     for host, path in targets:
         result, _ = run(**public_options, MUTANT="robots-invalid", MUTANT_HOST=host, MUTANT_PATH=path)
         assert result.returncode != 0, ("invalid noindex accepted", host, path)
@@ -357,6 +372,9 @@ echo domain-test-token
                    "canonical-missing", "canonical-wrong-host", "canonical-wrong-path", "canonical-duplicate"):
         result, _ = run(**public_options, MUTANT=mutant, MUTANT_HOST="docs.iyi.dev", MUTANT_PATH="/std/json")
         assert result.returncode != 0 and "is not indexable" in result.stderr, (mutant, result.stderr)
+    for mutant in ("robots-blocked", "robots-wrong-sitemap", "sitemap-missing-page", "sitemap-wrong-host", "sitemap-invalid"):
+        result, _ = run(**public_options, MUTANT=mutant)
+        assert result.returncode != 0, ("invalid crawler discovery accepted", mutant, result.stderr)
     for mutant in ("cache-age", "cache-hit", "cache-proxy-hit"):
         for path in ("@control", "/current"):
             result, _ = run(**public_options, MUTANT=mutant, MUTANT_PATH=path)

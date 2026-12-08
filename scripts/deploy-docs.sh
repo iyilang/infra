@@ -36,4 +36,4 @@ if ! jq -e '
 fi
 
 gcloud run services describe iyi-docs --project=iyi-lang --region=us-central1 --format='value(status.url)' >/dev/null
-npx --yes firebase-tools@15.36.0 deploy --only hosting --project iyi-lang --config hosting/docs.firebase.json --non-interactive
+"${IYI_FIREBASE_CLI:-./node_modules/.bin/firebase}" deploy --only hosting --project iyi-lang --config hosting/docs.firebase.json --non-interactive

@@ -1,0 +1,12 @@
+{
+  "name": "iyi-infra-deploy",
+  "private": true,
+  "devDependencies": {
+    "firebase-tools": "15.36.0"
+  },
+  "overrides": {
+    "@googleapis/sqladmin": {
+      "googleapis-common": "9.3.1"
+    }
+  }
+}

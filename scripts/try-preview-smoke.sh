@@ -13,7 +13,7 @@ jq -e 'all(["iyi-try", "iyi-try-runner", "iyi-guides"][]; . as $key | $ARGS.name
 
 channel="proof-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 tmp=$(mktemp -d)
-firebase=(npx --yes firebase-tools@15.36.0)
+firebase=("${IYI_FIREBASE_CLI:-./node_modules/.bin/firebase}")
 # The shared deadline covers HTTP proof requests, including ancillary curl calls.
 # Channel deploys, gcloud reads, and best-effort cleanup run outside it.
 proof_headers='server=%header{server} cache-control=%header{cache-control} age=%header{age} x-cache=%header{x-cache} x-served-by=%header{x-served-by}'

@@ -39,6 +39,7 @@ if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
 
     env = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "IYI_FIREBASE_CLI": "npx",
         "CALLS": str(calls),
         "RUNNER_TEMP": str(tmp),
         "GITHUB_ACTIONS": "true",

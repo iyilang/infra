@@ -38,6 +38,7 @@ if [[ "$*" == *'--request DELETE'* ]]; then cat >/dev/null; printf 404; else pri
     log = tmp / "calls"
     env = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "CALLS": str(log),
+        "IYI_FIREBASE_CLI": "npx",
         "TF_VAR_try_accounts_ready": "true", "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra",
         "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "IYI_PROJECT_ID": "iyi-lang",
         "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1", "IYI_TRY_PROOF_TOKEN": "front-secret",
@@ -128,6 +129,7 @@ else:
     clock = tmp / "clock"
     env = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "IYI_FIREBASE_CLI": "npx",
         "CALLS": str(calls), "COUNTS": str(counts), "CLOCK": str(clock),
         "TF_VAR_try_accounts_ready": "true", "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "iyilang/infra", "GITHUB_EVENT_NAME": "push",

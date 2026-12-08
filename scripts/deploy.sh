@@ -18,7 +18,7 @@ if ! jq -e 'type == "object" and all(.[]; type == "string")' <<<"$images" >/dev/
   exit 1
 fi
 
-firebase=(npx --yes firebase-tools@15.36.0)
+firebase=("${IYI_FIREBASE_CLI:-./node_modules/.bin/firebase}")
 sites="$runner_temp/iyi-hosting-sites.json"
 if ! "${firebase[@]}" hosting:sites:list --project "$project" --config probe/firebase.json --non-interactive --json >"$sites" 2>"$runner_temp/iyi-hosting-sites-error.log"; then
   echo 'Cannot list Firebase Hosting sites. Check bootstrap and deployer access.' >&2

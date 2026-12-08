@@ -386,6 +386,7 @@ with tempfile.TemporaryDirectory() as directory:
     calls = tmp / "calls"
     base = os.environ | {
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
+        "IYI_FIREBASE_CLI": "npx",
         "CALLS": str(calls), "STATE": str(state_path), "EXPECTED_SHA": SHA,
         "GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY": "iyilang/infra", "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA, "IYI_PROJECT_ID": "iyi-lang",

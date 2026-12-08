@@ -14,24 +14,13 @@ if ! jq -e 'type == "object" and all(.[]; type == "string") and
   exit 1
 fi
 if ! jq -e '
-  def unscoped_noindex:
-    ascii_downcase | split(",") |
-    reduce .[] as $part ({found:false, scoped:false};
-      ($part | gsub("^[[:space:]]+|[[:space:]]+$"; "")) as $directive |
-      .scoped = (.scoped or
-        (($directive | test("^[a-z0-9_-]+[[:space:]]*:")) and
-         ($directive | test("^(max-snippet|max-image-preview|max-video-preview|unavailable_after)[[:space:]]*:") | not))) |
-      .found = (.found or ((.scoped | not) and $directive == "noindex"))) |
-    .found;
   .hosting as $hosting |
   $hosting.site == "iyi-docs" and $hosting.public == "empty" and
   ($hosting.redirects // []) == [] and
-  $hosting.rewrites == [{"source":"**","run":{"serviceId":"iyi-docs","region":"us-central1"}}] and
-  all(["/", "**"][]; . as $source |
-    any($hosting.headers[]?; .source == $source and
-      any(.headers[]?; (.key | ascii_downcase) == "x-robots-tag" and (.value | strings | unscoped_noindex))))
+  ($hosting.headers // []) == [] and
+  $hosting.rewrites == [{"source":"**","run":{"serviceId":"iyi-docs","region":"us-central1"}}]
 ' hosting/docs.firebase.json >/dev/null; then
-  echo 'Docs Hosting must rewrite to Docs and carry an unscoped noindex directive.' >&2
+  echo 'Docs Hosting must rewrite to Docs without overriding renderer headers.' >&2
   exit 1
 fi
 

@@ -37,7 +37,8 @@ def valid_plan():
                                           "volume_mounts": [],
                                           "resources": [{"cpu_idle": True, "limits": {"cpu": "1", "memory": "512Mi"}}],
                                           "env": [{"name": "DOCS_DIR", "value": "/app/docs-store", "value_source": []},
-                                                  {"name": "IYI_WEB_ENV", "value": "production", "value_source": []}]}]}],
+                                                  {"name": "IYI_WEB_ENV", "value": "production", "value_source": []},
+                                                  {"name": "DOCS_CANONICAL_ORIGIN", "value": "https://docs.iyi.dev", "value_source": []}]}]}],
         }),
         row("google_cloud_run_v2_service_iam_member", GRANT, {
             "name": "iyi-docs", "project": "iyi-lang", "location": "us-central1",
@@ -84,6 +85,10 @@ baseline = valid_plan()
 assert not check(baseline), ("valid public Docs plan refused", check(baseline))
 mutations = {
     "extra environment": lambda p: container(p)["env"].append({"name": "EXTRA", "value": "x"}),
+    "missing canonical origin": lambda p: container(p)["env"].pop(),
+    "wrong canonical host": lambda p: container(p)["env"][-1].update(value="https://docs.iyi.dev.evil.example"),
+    "canonical origin is not HTTPS": lambda p: container(p)["env"][-1].update(value="http://docs.iyi.dev"),
+    "duplicate canonical origin": lambda p: container(p)["env"].append(container(p)["env"][-1].copy()),
     "secret environment": lambda p: container(p)["env"].append({"name": "SECRET", "value_source": [{"secret_key_ref": [{"secret": "x", "version": "latest"}]}]}),
     "required secret source": lambda p: container(p)["env"][0].update(value_source=[{"secret_key_ref": [{"secret": "x", "version": "latest"}]}]),
     "unknown secret source": lambda p: unknown(p, {"template": [{"containers": [{"env": [{"value_source": [{"secret_key_ref": [{"secret": True}]}]}]}]}]}),

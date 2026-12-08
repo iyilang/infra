@@ -276,6 +276,10 @@ with tempfile.TemporaryDirectory() as directory:
         assert "Cannot list custom Hosting domains for iyi-try" in failed.stderr, failed.stderr
         assert_both_attempted(calls)
 
+    missing_cli, calls, _ = run(initial_state(), extra_env={"IYI_FIREBASE_CLI": str(tmp / "missing-firebase")})
+    assert missing_cli.returncode != 0 and "Cannot list Firebase Hosting sites." in missing_cli.stderr, missing_cli.stderr
+    assert_both_attempted(calls)
+
     state = initial_state()
     state["services"]["iyi-guides"]["policy"] = public_policy()
     passed, calls, updated = run(state)

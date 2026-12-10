@@ -15,7 +15,13 @@ files = {"deploy/images.json": json.dumps({"packs": pin}).encode(),
 images.git_file = lambda _revision, path: files.get(path)
 first = images.resolve("HEAD")["packs"][1]
 assert first == images.resolve("HEAD")["packs"][1]
-assert first.endswith("-" + first.rsplit("-", 1)[1])
+assert first.split(":")[1].startswith("a" * 12 + "-")
+pin["commit"] = "b" * 40
+files["deploy/images.json"] = json.dumps({"packs": pin}).encode()
+second = images.resolve("HEAD")["packs"][1]
+assert second != first and second.split(":")[1].startswith("b" * 12 + "-")
+pin["commit"] = "a" * 40
+files["deploy/images.json"] = json.dumps({"packs": pin}).encode()
 files["images/packs/Dockerfile"] += b"LABEL changed=yes\n"
 assert first != images.resolve("HEAD")["packs"][1]
 pin["context"] = "."

@@ -92,6 +92,81 @@ jobs:
         env:
           IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
         run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
+      - name: Prove built Packs legacy export and docs link
+        run: |
+          set -euo pipefail
+          image=$(jq -er '[.[] | select(contains("/packs:"))] | if length == 0 then "" elif length == 1 then .[0] else error("multiple Packs images") end' "$RUNNER_TEMP/iyi-images/tags.json")
+          [[ -n "$image" ]] || { echo 'Packs image unchanged.'; exit 0; }
+          scratch=$(mktemp -d)
+          holder=
+          server=
+          trap '[[ -z "$server" ]] || docker rm -f "$server" >/dev/null 2>&1 || :; [[ -z "$holder" ]] || docker rm -f "$holder" >/dev/null 2>&1 || :; rm -rf "$scratch"' EXIT
+          holder=$(docker create "$image")
+          docker cp "$holder:/app/data/packs.db" "$scratch/packs.db"
+          docker cp "$holder:/app/docs" "$scratch/docs"
+          docker rm "$holder" >/dev/null
+          holder=
+          db_export="$scratch/docs/github.com/iyilang/db/@v/v0.5.0.json"
+          [[ -s "$db_export" ]] || { echo 'Packs image is missing the db v0.5.0 export required by production smoke.' >&2; exit 1; }
+          module=
+          while IFS= read -r candidate; do
+            latest=$(tail -n 1 "$scratch/docs/$candidate/@v/list")
+            if [[ -n "$latest" && -s "$scratch/docs/$candidate/@v/$latest.json" ]]; then
+              module=$candidate
+              break
+            fi
+          done < "$scratch/docs/packages.txt"
+          [[ -n "$module" ]] || { echo 'Packs image has no package with a built latest version.' >&2; exit 1; }
+          slug=$(python3 - "$scratch/packs.db" "$module" <<'PY'
+          import sqlite3, sys
+          db = sqlite3.connect(sys.argv[1])
+          selected = sys.argv[2]
+          for index, module in enumerate(dict.fromkeys(("github.com/iyilang/db", selected))):
+              repo = "https://" + module
+              row = db.execute("SELECT slug FROM packages WHERE repo=? OR module=? LIMIT 1", (repo, module)).fetchone()
+              if row:
+                  slug = row[0]
+                  db.execute("UPDATE packages SET module=?, license='MIT' WHERE slug=?", (module, slug))
+              else:
+                  slug = "docs-proof-" + str(index)
+                  db.execute("INSERT INTO packages (slug, name, module, repo, category, source, usage, license, distribution) SELECT ?, 'docs proof', ?, ?, slug, ?, '', 'MIT', 'GitHub' FROM categories LIMIT 1", (slug, module, repo, repo))
+              if module == selected:
+                  selected_slug = slug
+          db.commit()
+          db.close()
+          print(selected_slug)
+          PY
+          )
+          chmod 777 "$scratch"
+          chmod 666 "$scratch/packs.db"
+          server=$(docker run -d --rm -p 127.0.0.1::8080 -e PORT=8080 \
+            -e DOCS_URL=https://docs.iyi.dev -e 'DATABASE_URL=sqlite3:/proof/packs.db?foreign_keys=on' \
+            -v "$scratch:/proof" "$image")
+          address=$(docker port "$server" 8080/tcp)
+          for attempt in {1..20}; do
+            if curl -fsS --max-time 3 "http://$address/health" -o /dev/null; then break; fi
+            echo "Packs health request failed on attempt $attempt." >&2
+            sleep 1
+          done
+          curl -fsS --max-time 10 "http://$address/github.com/iyilang/db@v0.5.0/-/exports.json" -o "$scratch/response"
+          cmp "$db_export" "$scratch/response"
+          curl -fsS --max-time 10 "http://$address/packages/$slug" -o "$scratch/page"
+          grep -Fq "<a href=\"/$module\">Read the API docs</a>" "$scratch/page"
+          echo "Packs image served the db v0.5.0 export and the docs link for $module."
+          docker rm -f "$server" >/dev/null
+          server=$(docker run -d --rm -p 127.0.0.1::8080 -e PORT=8080 \
+            -e DOCS_URL=https://docs.iyi.dev -e PACKS_DOCS_DIR=/proof/missing \
+            -e 'DATABASE_URL=sqlite3:/proof/packs.db?foreign_keys=on' -v "$scratch:/proof" "$image")
+          address=$(docker port "$server" 8080/tcp)
+          for attempt in {1..20}; do
+            if curl -fsS --max-time 3 "http://$address/health" -o /dev/null; then break; fi
+            echo "Packs negative-control health request failed on attempt $attempt." >&2
+            sleep 1
+          done
+          status=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' \
+            "http://$address/github.com/iyilang/db@v0.5.0/-/exports.json")
+          [[ "$status" == 404 ]] || { echo "Missing docs directory returned HTTP $status, expected 404." >&2; exit 1; }
+          echo 'Packs missing-directory control returned HTTP 404.'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: iyi-images

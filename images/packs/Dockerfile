@@ -21,27 +21,41 @@ if [ -z "${GITHUB_TOKEN:-}" ]; then
   exit 0
 fi
 attempt=1
-while [ "$attempt" -le 8 ]; do
+failures=0
+waited=0
+while :; do
   # Each attempt starts from the migrated schema: a half-run never leaves a partial catalog behind.
   rm -f data/packs.db data/packs.db-wal data/packs.db-shm
   ./bin/migrate up
   status=0
   ./bin/update > /tmp/update.log 2>&1 || status=$?
-  echo "bin/update attempt $attempt of 8 exit $status"
-  python3 -c 'import os,sys; data=open("/tmp/update.log", errors="replace").read(65536); print(data.replace(os.environ["GITHUB_TOKEN"], "[redacted]"))'
+  echo "bin/update attempt $attempt exit $status"
+  python3 -c 'import os; data=open("/tmp/update.log", errors="replace").read(); data=data if len(data) <= 65536 else data[:57344] + "\n...[truncated]...\n" + data[-8192:]; print(data.replace(os.environ["GITHUB_TOKEN"], "[redacted]"))'
   if [ "$status" -eq 0 ]; then
     python3 /tmp/catalog_guard.py data/packs.db
     rm -f /tmp/update.log
     exit 0
   fi
-  if [ "$attempt" -lt 8 ]; then
-    echo "bin/update attempt $attempt failed; retrying in 20 seconds"
-    sleep 20
+  # update.iyi reports GitHub's requested wait in its 403/429 error message.
+  # A wait exceeding either limit fails instead of retrying before GitHub allows it.
+  delay=$(python3 -c 'import re; data=open("/tmp/update.log", errors="replace").read(); match=re.search(r"^update: GitHub refused .+ \((?:403|429)\):[^\n]*?\btry again in ([0-9]+)s\b", data, re.IGNORECASE | re.MULTILINE); n=(match.group(1).lstrip("0") or "0") if match else ""; print((int(n) + 5 if len(n) <= 3 else 901) if match else "")')
+  if [ -z "$delay" ]; then
+    failures=$((failures + 1))
+    if [ "$failures" -ge 8 ]; then
+      echo "bin/update failed on 8 non-rate-limit attempts" >&2
+      exit "$status"
+    fi
+    delay=20
   fi
+  if [ "$delay" -gt 900 ] || [ "$delay" -gt $((900 - waited)) ]; then
+    echo "bin/update retry delay $delay seconds exceeds the per-wait or remaining total wait budget" >&2
+    exit "$status"
+  fi
+  echo "bin/update attempt $attempt failed; retrying in $delay seconds"
+  sleep "$delay"
+  waited=$((waited + delay))
   attempt=$((attempt + 1))
 done
-echo "bin/update failed on all 8 attempts" >&2
-exit 1
 UPDATE
 
 # Docs fetch from the toolchain stage, never from build, so packages' source
@@ -151,6 +165,6 @@ COPY --from=build /src/public/ ./public/
 COPY --from=build /src/db/migrations/ ./db/migrations/
 COPY --from=build --chown=10001:10001 /src/data/ ./data/
 COPY --from=docs /docs/out/ ./docs/
-ENV DOCS_DIR=/app/docs
+ENV PACKS_DOCS_DIR=/app/docs
 USER 10001
 ENTRYPOINT ["/usr/local/bin/packs"]

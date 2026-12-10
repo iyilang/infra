@@ -186,7 +186,9 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     grep -Fq '<link rel="canonical" href="https://iyi-packs.web.app/">' "$tmp/body" || { echo 'Packs canonical link missing.' >&2; exit 1; }
     curl --fail --silent --show-error https://iyi-packs.web.app/packages.json >"$tmp/packages.json"
     python3 scripts/catalog_guard.py --json "$tmp/packages.json"
-    curl --fail --silent --show-error https://iyi-packs.web.app/packages/db >"$tmp/db"
+    status=$(curl --silent --show-error --output "$tmp/db" --write-out '%{http_code}' https://iyi-packs.web.app/packages/db)
+    [[ "$status" == 200 ]] || { echo "Packs db returned HTTP $status." >&2; exit 1; }
+    grep -Fq '<h1>db</h1>' "$tmp/db" || { echo 'Packs db heading is missing or has an accent span.' >&2; exit 1; }
     grep -Fq '<div class="readme">' "$tmp/db" || { echo 'Packs db README section missing.' >&2; exit 1; }
     python3 scripts/check-docs.py https://iyi-packs.web.app github.com/iyilang/db v0.5.0 db
     curl --fail --silent --show-error https://iyi-packs.web.app/github.com/iyilang/db@v0.5.0/-/exports.json >"$tmp/exports.json"
@@ -198,9 +200,6 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     status=$(curl --silent --show-error --output "$tmp/pg" --write-out '%{http_code}' https://iyi-packs.web.app/github.com/iyilang/pg@v0.6.0/pg)
     [[ "$status" == 404 ]] || { echo "Packs pg v0.6.0 docs returned HTTP $status, not 404." >&2; exit 1; }
     grep -Fq 'takes a block it does not describe' "$tmp/pg" || { echo 'Packs pg v0.6.0 page does not show the recorded reason.' >&2; exit 1; }
-    status=$(curl --silent --show-error --output "$tmp/deque" --write-out '%{http_code}' https://iyi-packs.web.app/packages/deque)
-    [[ "$status" == 200 ]] || { echo "Deque returned HTTP $status." >&2; exit 1; }
-    grep -Fq '<h1>Deque</h1>' "$tmp/deque" || { echo 'Deque heading is missing or has an accent span.' >&2; exit 1; }
     echo 'Packs health and homepage: ok'
   )
 fi

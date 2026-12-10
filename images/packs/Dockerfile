@@ -151,6 +151,6 @@ COPY --from=build /src/public/ ./public/
 COPY --from=build /src/db/migrations/ ./db/migrations/
 COPY --from=build --chown=10001:10001 /src/data/ ./data/
 COPY --from=docs /docs/out/ ./docs/
-ENV DOCS_DIR=/app/docs
+ENV PACKS_DOCS_DIR=/app/docs
 USER 10001
 ENTRYPOINT ["/usr/local/bin/packs"]

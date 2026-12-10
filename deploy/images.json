@@ -18,8 +18,8 @@
     "dockerfile": "probe/Dockerfile"
   },
   "packs": {
-    "source": "https://github.com/jwaldrip/packs.git",
-    "commit": "d9c0b24fc54984564820aadd357e57629fb9668b",
+    "source": "https://github.com/iyilang/packs.git",
+    "commit": "c5d0f239d742ac2598ba72f87498c0527d0d847e",
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
   },

@@ -27,6 +27,7 @@ SERVICES = {
 CUSTOM_DOMAINS = {
     "iyi-docs": "docs.iyi.dev",
     "iyi-guides": "guides.iyi.dev",
+    "iyi-packs": "packs.iyi.dev",
     "iyi-proxy": "proxy.iyi.dev",
     "iyi-sum": "sum.iyi.dev",
     "iyi-try": "try.iyi.dev",

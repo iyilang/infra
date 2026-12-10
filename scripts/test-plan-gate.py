@@ -579,6 +579,19 @@ for domain_site in module.CUSTOM_DOMAINS:
     for action in ("create", "no-op", "update"):
         assert not module.check(custom_domain_plan(domain_site, (action,))), (domain_site, action)
 
+assert module.CUSTOM_DOMAINS["iyi-packs"] == "packs.iyi.dev"
+for action in ("create", "no-op", "update"):
+    for field, value in (
+        ("custom_domain", "other.iyi.dev"),
+        ("project", "another-project"),
+        ("deletion_policy", "ABANDON"),
+        ("wait_dns_verification", True),
+        ("redirect_target", "https://example.test"),
+    ):
+        candidate = custom_domain_plan("iyi-packs", (action,))
+        candidate["resource_changes"][0]["change"]["after"][field] = value
+        assert module.check(candidate), ("invalid Packs domain", action, field, value)
+
 # The provider persists an unset redirect as an empty string after creation.
 for domain_site in module.CUSTOM_DOMAINS:
     for action in ("no-op", "update"):

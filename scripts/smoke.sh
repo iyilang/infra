@@ -178,26 +178,42 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
   (
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    curl --fail --silent --show-error https://iyi-packs.web.app/health >"$tmp/health"
+    packs_base=${IYI_PACKS_SMOKE_URL:-https://iyi-packs.web.app}
+    curl --fail --silent --show-error "$packs_base/health" >"$tmp/health"
     printf ok | cmp -s - "$tmp/health" || { echo 'Packs health did not return ok.' >&2; exit 1; }
-    status=$(curl --silent --show-error --output "$tmp/body" --dump-header "$tmp/headers" --write-out '%{http_code}' https://iyi-packs.web.app/)
+    status=$(curl --silent --show-error --output "$tmp/body" --dump-header "$tmp/headers" --write-out '%{http_code}' "$packs_base/")
     [[ "$status" == 200 ]] || { echo "Packs returned HTTP $status." >&2; exit 1; }
     grep -iqE '^x-robots-tag:[[:space:]]*.*noindex' "$tmp/headers" || { echo 'Packs noindex header missing.' >&2; exit 1; }
     grep -Fq '<link rel="canonical" href="https://iyi-packs.web.app/">' "$tmp/body" || { echo 'Packs canonical link missing.' >&2; exit 1; }
-    curl --fail --silent --show-error https://iyi-packs.web.app/packages.json >"$tmp/packages.json"
+    curl --fail --silent --show-error "$packs_base/packages.json" >"$tmp/packages.json"
     python3 scripts/catalog_guard.py --json "$tmp/packages.json"
-    status=$(curl --silent --show-error --output "$tmp/db" --write-out '%{http_code}' https://iyi-packs.web.app/packages/db)
+    status=$(curl --silent --show-error --output "$tmp/db" --write-out '%{http_code}' "$packs_base/github.com/iyilang/db")
     [[ "$status" == 200 ]] || { echo "Packs db returned HTTP $status." >&2; exit 1; }
     grep -Fq '<h1>db</h1>' "$tmp/db" || { echo 'Packs db heading is missing or has an accent span.' >&2; exit 1; }
     grep -Fq '<div class="readme">' "$tmp/db" || { echo 'Packs db README section missing.' >&2; exit 1; }
-    python3 scripts/check-docs.py https://iyi-packs.web.app github.com/iyilang/db v0.5.0 db
-    curl --fail --silent --show-error https://iyi-packs.web.app/github.com/iyilang/db@v0.5.0/-/exports.json >"$tmp/exports.json"
+    status=$(curl --silent --show-error --output /dev/null --dump-header "$tmp/headers" --write-out '%{http_code}' "$packs_base/packages/db")
+    if [[ "$status" != 301 ]] || ! grep -iqE '^location:[[:space:]]*/github\.com/iyilang/db[[:space:]]*$' "$tmp/headers"; then
+      echo 'Packs db legacy redirect is wrong.' >&2; exit 1
+    fi
+    curl --fail --silent --show-error --dump-header "$tmp/headers" "$packs_base/github.com/iyilang/db/-/index.md" >"$tmp/db.md"
+    if ! grep -iqE '^content-type:[[:space:]]*text/markdown' "$tmp/headers" || ! grep -Fq 'github.com/iyilang/db' "$tmp/db.md"; then
+      echo 'Packs db Markdown copy is invalid.' >&2; exit 1
+    fi
+    curl --fail --silent --show-error --dump-header "$tmp/headers" "$packs_base/github.com/iyilang/db/-/module.json" >"$tmp/db.json"
+    if ! grep -iqE '^content-type:[[:space:]]*application/json' "$tmp/headers" || ! jq -e '.module == "github.com/iyilang/db"' "$tmp/db.json" >/dev/null; then
+      echo 'Packs db JSON copy is invalid.' >&2; exit 1
+    fi
+    curl --fail --silent --show-error "$packs_base/search?q=db" >"$tmp/search"
+    grep -Fq 'github.com/iyilang/db' "$tmp/search" || { echo 'Packs search did not find db.' >&2; exit 1; }
+    curl --fail --silent --show-error "$packs_base/sitemap.xml" >"$tmp/sitemap"
+    grep -Fq 'https://iyi-packs.web.app/github.com/iyilang/db' "$tmp/sitemap" || { echo 'Packs sitemap is missing db.' >&2; exit 1; }
+    python3 scripts/check-docs.py "$packs_base" github.com/iyilang/db v0.5.0 db
+    curl --fail --silent --show-error "$packs_base/github.com/iyilang/db@v0.5.0/-/exports.json" >"$tmp/exports.json"
     jq -e '.package == "github.com/iyilang/db"' "$tmp/exports.json" >/dev/null || { echo 'Packs db exports JSON names another package.' >&2; exit 1; }
-    status=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' https://iyi-packs.web.app/github.com/domify/slang)
-    [[ "$status" == 404 ]] || { echo "Packs slang docs returned HTTP $status, not 404." >&2; exit 1; }
-    curl --fail --silent --show-error https://iyi-packs.web.app/packages/slang >"$tmp/slang"
+    status=$(curl --silent --show-error --output "$tmp/slang" --write-out '%{http_code}' "$packs_base/github.com/domify/slang")
+    [[ "$status" == 200 ]] || { echo "Packs slang returned HTTP $status, not 200." >&2; exit 1; }
     grep -Fq 'Docs are not built for slang' "$tmp/slang" || { echo 'Packs slang page does not say docs are not built.' >&2; exit 1; }
-    status=$(curl --silent --show-error --output "$tmp/pg" --write-out '%{http_code}' https://iyi-packs.web.app/github.com/iyilang/pg@v0.6.0/pg)
+    status=$(curl --silent --show-error --output "$tmp/pg" --write-out '%{http_code}' "$packs_base/github.com/iyilang/pg@v0.6.0/pg")
     [[ "$status" == 404 ]] || { echo "Packs pg v0.6.0 docs returned HTTP $status, not 404." >&2; exit 1; }
     grep -Fq 'takes a block it does not describe' "$tmp/pg" || { echo 'Packs pg v0.6.0 page does not show the recorded reason.' >&2; exit 1; }
     echo 'Packs health and homepage: ok'

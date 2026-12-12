@@ -19,13 +19,13 @@
   },
   "packs": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "c5d0f239d742ac2598ba72f87498c0527d0d847e",
+    "commit": "59781450a5144759bf875b9973a6b4bf783bc5c7",
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
   },
   "docs": {
-    "source": "https://github.com/jwaldrip/packs.git",
-    "commit": "932a66545901703cecec8a03d4dac73b5f8e99c0",
+    "source": "https://github.com/iyilang/packs.git",
+    "commit": "59781450a5144759bf875b9973a6b4bf783bc5c7",
     "context": ".",
     "dockerfile": "infra:images/docs/Dockerfile"
   },

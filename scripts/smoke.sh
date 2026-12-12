@@ -192,11 +192,17 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     grep -Fq '<h1>db</h1>' "$tmp/db" || { echo 'Packs db heading is missing or has an accent span.' >&2; exit 1; }
     grep -Fq '<div class="readme">' "$tmp/db" || { echo 'Packs db README section missing.' >&2; exit 1; }
     status=$(curl --silent --show-error --output /dev/null --dump-header "$tmp/headers" --write-out '%{http_code}' "$packs_base/packages/db")
-    [[ "$status" == 301 ]] && grep -iqE '^location:[[:space:]]*/github\.com/iyilang/db[[:space:]]*$' "$tmp/headers" || { echo 'Packs db legacy redirect is wrong.' >&2; exit 1; }
+    if [[ "$status" != 301 ]] || ! grep -iqE '^location:[[:space:]]*/github\.com/iyilang/db[[:space:]]*$' "$tmp/headers"; then
+      echo 'Packs db legacy redirect is wrong.' >&2; exit 1
+    fi
     curl --fail --silent --show-error --dump-header "$tmp/headers" "$packs_base/github.com/iyilang/db/-/index.md" >"$tmp/db.md"
-    grep -iqE '^content-type:[[:space:]]*text/markdown' "$tmp/headers" && grep -Fq 'github.com/iyilang/db' "$tmp/db.md" || { echo 'Packs db Markdown copy is invalid.' >&2; exit 1; }
+    if ! grep -iqE '^content-type:[[:space:]]*text/markdown' "$tmp/headers" || ! grep -Fq 'github.com/iyilang/db' "$tmp/db.md"; then
+      echo 'Packs db Markdown copy is invalid.' >&2; exit 1
+    fi
     curl --fail --silent --show-error --dump-header "$tmp/headers" "$packs_base/github.com/iyilang/db/-/module.json" >"$tmp/db.json"
-    grep -iqE '^content-type:[[:space:]]*application/json' "$tmp/headers" && jq -e '.module == "github.com/iyilang/db"' "$tmp/db.json" >/dev/null || { echo 'Packs db JSON copy is invalid.' >&2; exit 1; }
+    if ! grep -iqE '^content-type:[[:space:]]*application/json' "$tmp/headers" || ! jq -e '.module == "github.com/iyilang/db"' "$tmp/db.json" >/dev/null; then
+      echo 'Packs db JSON copy is invalid.' >&2; exit 1
+    fi
     curl --fail --silent --show-error "$packs_base/search?q=db" >"$tmp/search"
     grep -Fq 'github.com/iyilang/db' "$tmp/search" || { echo 'Packs search did not find db.' >&2; exit 1; }
     curl --fail --silent --show-error "$packs_base/sitemap.xml" >"$tmp/sitemap"

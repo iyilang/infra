@@ -93,12 +93,22 @@ elif url.startswith('https://iyi-packs.web.app/'):
         body = '<link rel="canonical" href="https://iyi-packs.web.app/">'
     elif url.endswith('/packages.json'): body = pathlib.Path(os.environ['TEST_PACKS_JSON']).read_text()
     elif url.endswith('/packages/db'):
+        status, body = '301', ''
+        headers = 'HTTP/2 301\\r\\nLocation: /github.com/iyilang/db\\r\\n\\r\\n'
+    elif url.endswith('/github.com/iyilang/db/-/index.md'):
+        body = '# github.com/iyilang/db'
+        headers = 'HTTP/2 200\\r\\nContent-Type: text/markdown; charset=utf-8\\r\\n\\r\\n'
+    elif url.endswith('/github.com/iyilang/db/-/module.json'):
+        body = json.dumps({'module': 'github.com/iyilang/db'})
+        headers = 'HTTP/2 200\\r\\nContent-Type: application/json\\r\\n\\r\\n'
+    elif url.endswith('/github.com/iyilang/db'):
         status = os.environ.get('PACKS_DB_STATUS', '200')
         body = os.environ.get('PACKS_DB_BODY', '<h1>db</h1><div class="readme">README</div>')
+    elif url.endswith('/search?q=db'): body = 'github.com/iyilang/db'
+    elif url.endswith('/sitemap.xml'): body = 'https://iyi-packs.web.app/github.com/iyilang/db'
     elif url.endswith('/github.com/iyilang/db@v0.5.0/-/exports.json'):
         body = json.dumps({'package': 'github.com/iyilang/db'})
-    elif url.endswith('/github.com/domify/slang'): status, body = '404', ''
-    elif url.endswith('/packages/slang'): body = 'Docs are not built for slang'
+    elif url.endswith('/github.com/domify/slang'): body = 'Docs are not built for slang'
     elif url.endswith('/github.com/iyilang/pg@v0.6.0/pg'):
         status, body = '404', 'takes a block it does not describe'
     else: raise AssertionError(f'unexpected Packs URL: {url}')
@@ -317,7 +327,7 @@ with tempfile.TemporaryDirectory() as directory:
         seen = json.loads(counts.read_text())
         assert (result.returncode == 0) == success and message in result.stdout + result.stderr, (
             extra, result.stdout, result.stderr)
-        assert seen.get("GET https://iyi-packs.web.app/packages/db") == 1, seen
+        assert seen.get("GET https://iyi-packs.web.app/github.com/iyilang/db") == 1, seen
         assert "GET https://iyi-packs.web.app/packages/deque" not in seen, seen
 
     for extra, success, message in (({}, True, ""), ({"SPOOF": "true"}, False, "TRY-IP-001 failed"),

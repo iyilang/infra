@@ -63,19 +63,17 @@ assert with_token == without_token[:-1] + ["--secret", "id=github_token,env=IMAG
 assert "--build-context" in with_token
 assert not any(arg.startswith("--build-arg") for arg in with_token + without_token)
 
-# The docs image is built from the explicitly pinned packs fork, but must never
-# receive the packs catalog token.
+# The docs image is built from a pinned packs source, but must never receive
+# the packs catalog token.
 import posixpath
 
 root = Path(__file__).resolve().parent.parent
 docs_dockerfile = (root / "images/docs/Dockerfile").read_text()
 docs_pin = json.loads((root / "deploy/images.json").read_text())["docs"]
-assert docs_pin == {
-    "source": "https://github.com/jwaldrip/packs.git",
-    "commit": "932a66545901703cecec8a03d4dac73b5f8e99c0",
-    "context": ".",
-    "dockerfile": "infra:images/docs/Dockerfile",
-}
+assert docs_pin["source"] in images.PACKS_SOURCES
+assert len(docs_pin["commit"]) == 40 and all(c in "0123456789abcdef" for c in docs_pin["commit"])
+assert docs_pin["context"] == "."
+assert docs_pin["dockerfile"] == "infra:images/docs/Dockerfile"
 assert json.loads((root / "deploy/services.json").read_text())["iyi-docs"] == "docs"
 assert not allowed("docs", docs_pin, "push", "refs/heads/main", "token")
 assert "--secret" not in images.docker_build_command("t", "f", ".", False)

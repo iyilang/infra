@@ -303,7 +303,8 @@ docs = {
             "volume_mounts": [],
             "resources": [{"cpu_idle": True, "limits": {"cpu": "1", "memory": "512Mi"}}],
             "env": [{"name": "IYI_WEB_ENV", "value": "production"},
-                    {"name": "DOCS_DIR", "value": "/app/docs-store"}],
+                    {"name": "DOCS_DIR", "value": "/app/docs-store"},
+                    {"name": "DOCS_CANONICAL_ORIGIN", "value": "https://docs.iyi.dev"}],
         }],
     }],
 }
@@ -332,9 +333,14 @@ for field, value in (("service_account", "iyi-guides@iyi-lang.iam.gserviceaccoun
 for field, value in (("volume_mounts", [{"mount_path": "/app/public"}]),
                      ("resources", [{"limits": {"cpu": "1", "memory": "1Gi"}}]),
                      ("env", [{"name": "IYI_WEB_ENV", "value": "development"},
-                              {"name": "DOCS_DIR", "value": "/app/docs-store"}]),
+                              {"name": "DOCS_DIR", "value": "/app/docs-store"},
+                              {"name": "DOCS_CANONICAL_ORIGIN", "value": "https://docs.iyi.dev"}]),
                      ("env", [{"name": "IYI_WEB_ENV", "value": "production"},
-                              {"name": "DOCS_DIR", "value": "/app/public/store"}])):
+                              {"name": "DOCS_DIR", "value": "/app/public/store"},
+                              {"name": "DOCS_CANONICAL_ORIGIN", "value": "https://docs.iyi.dev"}]),
+                     ("env", [{"name": "IYI_WEB_ENV", "value": "production"},
+                              {"name": "DOCS_DIR", "value": "/app/docs-store"},
+                              {"name": "DOCS_CANONICAL_ORIGIN", "value": "https://example.com"}])):
     bad = copy.deepcopy(docs)
     bad["template"][0]["containers"][0][field] = value
     assert module.check(docs_service(bad)), ("unsafe docs container field", field)

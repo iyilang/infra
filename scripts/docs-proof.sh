@@ -16,7 +16,7 @@ case "$mode" in
     ;;
   public)
     [[ -z "${IYI_DOCS_PROOF_TOKEN:-}" ]] || { echo 'Public Docs proof must be anonymous.' >&2; exit 1; }
-    bases=(https://iyi-docs.web.app https://iyi-docs.firebaseapp.com "$origin")
+    bases=(https://iyi-docs.web.app https://iyi-docs.firebaseapp.com "$origin" https://docs.iyi.dev)
     selected=$(jq -r '
       if type == "object" and keys == ["sites"] and (.sites | type == "array") and
          all(.sites[]; type == "string") and ((.sites | length) == (.sites | unique | length))
@@ -28,14 +28,8 @@ case "$mode" in
       false) ;;
       *) echo 'Invalid custom domains flag.' >&2; exit 1 ;;
     esac
-    if [[ "$selected" == true ]]; then
-      if bash scripts/docs-domain-ready.sh; then
-        bases+=(https://docs.iyi.dev)
-      else
-        status=$?
-        [[ "$status" == 3 ]] || { echo 'Cannot determine Docs custom domain exposure.' >&2; exit 1; }
-      fi
-    fi
+    [[ "$selected" == true ]] || { echo 'Docs canonical domain is not selected.' >&2; exit 1; }
+    bash scripts/docs-domain-ready.sh || { echo 'Docs canonical domain is not ready for proof.' >&2; exit 1; }
     ;;
   *) echo 'Invalid Docs proof mode.' >&2; exit 1 ;;
 esac
@@ -77,6 +71,45 @@ require_noindex() {
     }
     END { if (!found) exit 1 }
   ' "$tmp/headers"
+}
+
+require_indexable() {
+  python3 - "$tmp/headers" "$tmp/body" "https://docs.iyi.dev$1" <<'PY'
+from html.parser import HTMLParser
+from pathlib import Path
+import re
+import sys
+
+restrictive = re.compile(r"(?<![a-z0-9_-])(noindex|nofollow|none)(?![a-z0-9_-])", re.I)
+headers = Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+current = []
+for line in headers:
+    if line.startswith("HTTP/"):
+        current = []
+    elif ":" in line:
+        name, value = line.split(":", 1)
+        if name.lower() == "x-robots-tag":
+            current.append(value)
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.blocked = False
+        self.canonical = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        name = (attrs.get("name") or "").lower()
+        if tag == "meta" and (name == "robots" or name.endswith("bot")):
+            self.blocked |= bool(restrictive.search(attrs.get("content") or ""))
+        if tag == "link" and "canonical" in (attrs.get("rel") or "").lower().split():
+            self.canonical.append(attrs.get("href"))
+
+page = Page()
+page.feed(Path(sys.argv[2]).read_text(encoding="utf-8"))
+if any(restrictive.search(value) for value in current) or page.blocked or page.canonical != [sys.argv[3]]:
+    sys.exit(1)
+PY
 }
 
 require_uncached() {
@@ -151,9 +184,22 @@ fetch() {
     describe_response "$path" "$status"
     fail "Docs $base$path returned HTTP $status, expected $expected."
   fi
-  if [[ "$mode" == public && "$base" != "$origin" ]] && ! require_noindex; then
-    describe_response "$path" "$status"
-    fail "Docs $base$path lacks an unscoped noindex directive."
+  if [[ "$mode" == public ]]; then
+    case "$base:$path:$status" in
+      https://docs.iyi.dev:/:200|https://docs.iyi.dev:/std:200|https://docs.iyi.dev:/browse:200|\
+      https://docs.iyi.dev:/packages:200|https://docs.iyi.dev:/std/json:200)
+        if ! require_indexable "$path"; then
+          describe_response "$path" "$status"
+          fail "Docs $base$path is not indexable at its canonical URL."
+        fi
+        ;;
+      *)
+        if ! require_noindex; then
+          describe_response "$path" "$status"
+          fail "Docs $base$path lacks an unscoped noindex directive."
+        fi
+        ;;
+    esac
   fi
   if [[ "$expected" == 404 && "${3:-}" != allow-cached ]] && ! require_uncached; then
     describe_response "$path" "$status"
@@ -179,6 +225,26 @@ if [[ "$mode" == public ]]; then
   fetch / 200
   content_type / text/html
   grep -Fq '<h1 class="docs-type-name">iyi documentation</h1>' "$tmp/body" || fail 'Docs home page is missing.'
+  if [[ "$base" == https://docs.iyi.dev ]]; then
+    fetch /robots.txt 200
+    content_type /robots.txt text/plain
+    [[ "$(<"$tmp/body")" == $'User-agent: *\nAllow: /\nSitemap: https://docs.iyi.dev/sitemap.xml' ]] ||
+      fail 'Docs robots.txt does not allow crawling with the canonical sitemap.'
+    fetch /sitemap.xml 200
+    content_type /sitemap.xml application/xml
+    python3 - "$tmp/body" <<'PY' || fail 'Docs sitemap does not name the canonical public pages.'
+import sys
+import xml.etree.ElementTree as ET
+
+root = ET.parse(sys.argv[1]).getroot()
+ns = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+locations = [entry.text for entry in root.findall(ns + "url/" + ns + "loc")]
+expected = {"https://docs.iyi.dev" + path for path in ("/", "/std", "/browse", "/packages", "/std/json")}
+if (root.tag != ns + "urlset" or not expected.issubset(locations) or
+        any(not url or not url.startswith("https://docs.iyi.dev/") for url in locations)):
+    sys.exit(1)
+PY
+  fi
 fi
 
 fetch /health 200

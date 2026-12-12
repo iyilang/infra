@@ -455,12 +455,13 @@ def check_docs_service(resource, after, change, public, approved_image):
                 resources[0].get("cpu_idle") is not True):
             errors.append("docs runtime must use one CPU and 512Mi")
         env = container.get("env", [])
-        expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/app/docs-store")}
-        if (not isinstance(env, list) or len(env) != 2 or
+        expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/app/docs-store"),
+                        ("DOCS_CANONICAL_ORIGIN", "https://docs.iyi.dev")}
+        if (not isinstance(env, list) or len(env) != len(expected_env) or
                 any(not isinstance(entry, dict) or entry.get("value_source") not in (None, [])
                     for entry in env) or
                 {(entry.get("name"), entry.get("value")) for entry in env} != expected_env):
-            errors.append("docs environment must contain only the two literal runtime values")
+            errors.append("docs environment must contain only the expected literal runtime values")
         unknown_template = unknown.get("template", [])
         if unknown_template:
             if not isinstance(unknown_template, list) or len(unknown_template) != 1:

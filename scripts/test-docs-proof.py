@@ -81,6 +81,19 @@ elif path == "/health":
     body = "broken" if mutant == "health" else "ok"
 elif path == "/":
     body = '<h1 class="docs-type-name">iyi documentation</h1> in 17 groups'
+elif path == "/robots.txt":
+    headers["Content-Type"] = "text/plain; charset=utf-8"
+    body = "User-agent: *\\nAllow: /\\nSitemap: https://docs.iyi.dev/sitemap.xml\\n"
+    if mutant == "robots-blocked": body = body.replace("Allow: /", "Disallow: /")
+    if mutant == "robots-wrong-sitemap": body = body.replace("https://docs.iyi.dev/", "https://elsewhere.example/")
+elif path == "/sitemap.xml":
+    headers["Content-Type"] = "application/xml; charset=utf-8"
+    body = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(
+        '<url><loc>https://docs.iyi.dev' + item + '</loc></url>'
+        for item in ("/", "/std", "/browse", "/packages", "/std/json")) + '</urlset>'
+    if mutant == "sitemap-missing-page": body = body.replace("<url><loc>https://docs.iyi.dev/std/json</loc></url>", "")
+    if mutant == "sitemap-wrong-host": body = body.replace("https://docs.iyi.dev/std/json", "https://elsewhere.example/std/json")
+    if mutant == "sitemap-invalid": body = "not xml"
 elif path == "/std":
     body = '<h1 class="docs-type-name">Standard library</h1> in 17 groups Text and strings'
     if mutant == "std-page": body = "login"
@@ -154,11 +167,24 @@ else:
         if mutant == "mixed-inside-" + kind: body = body.replace("</body>", store[path] + "</body>")
         if mutant == "detail-" + kind: body = body.replace("No module at", "No standard library module at")
         if mutant == "diagnostic-store-body" and path == "/current": body += "secret-probe::error::untrusted-body"
-if public and host in ("iyi-docs.web.app", "iyi-docs.firebaseapp.com", "docs.iyi.dev"):
-    headers["X-Robots-Tag"] = "noindex, nofollow"
+if public:
+    indexable = host == "docs.iyi.dev" and path in ("/", "/std", "/browse", "/packages", "/std/json") and status == 200
+    if indexable:
+        body += '<link rel="canonical" href="https://docs.iyi.dev' + path + '">'
+    else:
+        headers["X-Robots-Tag"] = "noindex, nofollow"
     wanted = os.environ.get("MUTANT_PATH", "/std")
     target = host == os.environ.get("MUTANT_HOST", "iyi-docs.web.app") and (
         path == wanted or (wanted == "@control" and path.startswith("/docs-proof-")))
+    if target and indexable and mutant == "canonical-noindex": headers["X-Robots-Tag"] = "noindex, nofollow"
+    if target and indexable and mutant == "canonical-scoped": headers["X-Robots-Tag"] = "googlebot: noindex"
+    if target and indexable and mutant == "canonical-nofollow": headers["X-Robots-Tag"] = "nofollow"
+    if target and indexable and mutant == "canonical-meta": body += '<meta name="robots" content="noindex">'
+    if target and indexable and mutant == "canonical-bot-meta": body += '<meta name="googlebot" content="nofollow">'
+    if target and indexable and mutant == "canonical-missing": body = body.replace('rel="canonical"', 'rel="alternate"')
+    if target and indexable and mutant == "canonical-wrong-host": body = body.replace("https://docs.iyi.dev/", "https://docs.iyi.dev.evil.example/")
+    if target and indexable and mutant == "canonical-wrong-path": body = body.replace('href="https://docs.iyi.dev', 'href="https://docs.iyi.dev/wrong')
+    if target and indexable and mutant == "canonical-duplicate": body += '<link rel="canonical" href="https://docs.iyi.dev' + path + '">'
     if target and mutant == "robots-invalid": headers["X-Robots-Tag"] = "index, x-noindex"
     if target and mutant == "robots-scoped": headers["X-Robots-Tag"] = "googlebot: noindex, nofollow"
     if target and mutant == "robots-late-scope": headers["X-Robots-Tag"] = "nofollow, googlebot: follow, noindex"
@@ -302,6 +328,8 @@ echo domain-test-token
         requests = [entry for entry in log if urlsplit(entry["url"]).hostname == host]
         paths = {urlsplit(entry["url"]).path for entry in requests}
         assert required <= paths, (host, requests)
+        if host == "docs.iyi.dev":
+            assert {"/robots.txt", "/sitemap.xml"} <= paths, requests
         missing = {path for path in paths if re.fullmatch(r"/docs-proof-[0-9a-f]{32}", path)}
         assert len(missing) == 1, (host, missing)
         controls.update(missing)
@@ -317,16 +345,18 @@ echo domain-test-token
                 if re.fullmatch(r"/docs-proof-[0-9a-f]{32}", urlsplit(entry["url"]).path)}
     assert len(repeated) == len(hosts) and controls.isdisjoint(repeated), (controls, repeated)
 
-    hosting_paths = ["/", "/std", "/browse", "/packages", "/search", "/std/json",
+    hosting_paths = ["/", "/health", "/std", "/browse", "/packages", "/search", "/std/json",
                      "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
                      "@control", *("/" + path for path in STORE)]
     targets = [("iyi-docs.web.app", path) for path in hosting_paths]
-    targets += [(host, path) for host in ("iyi-docs.firebaseapp.com", "docs.iyi.dev")
-                for path in ("/std", "@control", "/current")]
+    targets += [(host, path) for host in ("iyi-docs.firebaseapp.com", "iyi-docs-example-uc.a.run.app")
+                for path in ("/std", "/health", "@control", "/current")]
+    targets += [("docs.iyi.dev", path) for path in ("/health", "/search", "/robots.txt", "/sitemap.xml",
+                "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css", "@control", "/current")]
     for host, path in targets:
         result, _ = run(**public_options, MUTANT="robots-invalid", MUTANT_HOST=host, MUTANT_PATH=path)
         assert result.returncode != 0, ("invalid noindex accepted", host, path)
-    for host in ("iyi-docs.web.app", "iyi-docs.firebaseapp.com", "docs.iyi.dev"):
+    for host in hosts:
         for path in ("@control", "/current"):
             for mutant in ("robots-scoped", "robots-missing", "redirect"):
                 result, _ = run(**public_options, MUTANT=mutant, MUTANT_HOST=host, MUTANT_PATH=path)
@@ -334,6 +364,17 @@ echo domain-test-token
                 if mutant.startswith("robots-"):
                     assert "lacks an unscoped noindex directive" in result.stderr
                     assert "Docs response: 404" in result.stderr and "renderer title marker: present" in result.stderr
+    canonical_html = ("/", "/std", "/browse", "/packages", "/std/json")
+    for path in canonical_html:
+        result, _ = run(**public_options, MUTANT="canonical-noindex", MUTANT_HOST="docs.iyi.dev", MUTANT_PATH=path)
+        assert result.returncode != 0 and "is not indexable" in result.stderr, ("blocked canonical page accepted", path, result.stderr)
+    for mutant in ("canonical-scoped", "canonical-nofollow", "canonical-meta", "canonical-bot-meta",
+                   "canonical-missing", "canonical-wrong-host", "canonical-wrong-path", "canonical-duplicate"):
+        result, _ = run(**public_options, MUTANT=mutant, MUTANT_HOST="docs.iyi.dev", MUTANT_PATH="/std/json")
+        assert result.returncode != 0 and "is not indexable" in result.stderr, (mutant, result.stderr)
+    for mutant in ("robots-blocked", "robots-wrong-sitemap", "sitemap-missing-page", "sitemap-wrong-host", "sitemap-invalid"):
+        result, _ = run(**public_options, MUTANT=mutant)
+        assert result.returncode != 0, ("invalid crawler discovery accepted", mutant, result.stderr)
     for mutant in ("cache-age", "cache-hit", "cache-proxy-hit"):
         for path in ("@control", "/current"):
             result, _ = run(**public_options, MUTANT=mutant, MUTANT_PATH=path)
@@ -346,12 +387,12 @@ echo domain-test-token
         assert result.returncode == 0, ("valid response refused", mutant, result.stderr)
     for mode in ("nxdomain", "empty"):
         result, entries = run(**public_options, IYI_TEST_DNS_MODE=mode)
-        assert result.returncode == 0 and "docs.iyi.dev not exposed yet: skipped" in result.stdout, (mode, result.stderr)
+        assert result.returncode != 0 and "canonical domain is not ready" in result.stderr, (mode, result.stderr)
         assert not any(urlsplit(item["url"]).hostname in ("docs.iyi.dev", "firebasehosting.googleapis.com")
                        for item in entries), (mode, entries)
     for state in ("HOST_UNHOSTED", "HOST_MISMATCH"):
         result, entries = run(**public_options, HOST_STATE=state)
-        assert result.returncode == 0 and "docs.iyi.dev not exposed yet: skipped" in result.stdout, (state, result.stderr)
+        assert result.returncode != 0 and "canonical domain is not ready" in result.stderr, (state, result.stderr)
         assert not any(urlsplit(item["url"]).hostname == "docs.iyi.dev" for item in entries), (state, entries)
     for overrides in ({"IYI_TEST_DNS_MODE": "error"}, {"HOST_STATE": "HOST_CONFLICT"},
                       {"HOST_STATE": "HOST_UNREACHABLE"}, {"HOST_STATE": "HOST_UNKNOWN"},
@@ -360,12 +401,13 @@ echo domain-test-token
         assert result.returncode != 0 and "not exposed yet: skipped" not in result.stdout, (overrides, result.stdout)
     source = PROOF.read_text(encoding="utf-8")
     for label, old, new, options, must_pass in (
-        ("active domain omitted", '        bases+=(https://docs.iyi.dev)', '        :',
-         {"MUTANT": "robots-invalid", "MUTANT_HOST": "docs.iyi.dev"}, True),
-        ("NXDOMAIN treated as failure", '[[ "$status" == 3 ]] ||', '[[ "$status" == 4 ]] ||',
-         {"IYI_TEST_DNS_MODE": "nxdomain"}, False),
-        ("resolver error treated as absent", '[[ "$status" == 3 ]] ||', '[[ "$status" == 1 ]] ||',
-         {"IYI_TEST_DNS_MODE": "error"}, True),
+        ("active domain omitted",
+         'bases=(https://iyi-docs.web.app https://iyi-docs.firebaseapp.com "$origin" https://docs.iyi.dev)',
+         'bases=(https://iyi-docs.web.app https://iyi-docs.firebaseapp.com "$origin")',
+         {"MUTANT": "robots-invalid", "MUTANT_HOST": "docs.iyi.dev", "MUTANT_PATH": "/search"}, True),
+        ("unready domain accepted",
+         "bash scripts/docs-domain-ready.sh || { echo 'Docs canonical domain is not ready for proof.' >&2; exit 1; }",
+         ":", {"IYI_TEST_DNS_MODE": "nxdomain"}, True),
         ("scoped robots treated as global",
          'if (!scoped && directive == "noindex") found = 1',
          'if (directive == "noindex") found = 1', {"MUTANT": "robots-late-scope"}, True),
@@ -373,7 +415,7 @@ echo domain-test-token
          'if [[ "$expected" == 404 && "${3:-}" != allow-cached ]] && ! require_uncached; then',
          'if false; then', {"MUTANT": "cache-hit", "MUTANT_PATH": "@control"}, True),
         ("missing noindex accepted",
-         'if [[ "$mode" == public && "$base" != "$origin" ]] && ! require_noindex; then',
+         'if ! require_noindex; then',
          'if false; then', {"MUTANT": "robots-missing", "MUTANT_PATH": "@control"}, True),
         ("fixed control path hits stale 404",
          """token="docs-proof-$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')" """.rstrip(),

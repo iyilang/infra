@@ -139,10 +139,11 @@ hosting = json.loads((ROOT / "hosting/docs.firebase.json").read_text(encoding="u
 assert hosting["site"] == "iyi-docs" and hosting["public"] == "empty"
 assert hosting.get("redirects", []) == []
 assert hosting["rewrites"] == [{"source": "**", "run": {"serviceId": "iyi-docs", "region": "us-central1"}}]
-for source in ("/", "**"):
-    assert any(rule["source"] == source and any(
-        h["key"].lower() == "x-robots-tag" and "noindex" in h["value"].lower()
-        for h in rule["headers"]) for rule in hosting["headers"]), source
+assert hosting.get("headers", []) == []
+private_hosting = json.loads((ROOT / "hosting/docs-private.firebase.json").read_text(encoding="utf-8"))["hosting"]
+assert any(rule["source"] == "**" and any(
+    h["key"].lower() == "x-robots-tag" and "noindex" in h["value"].lower()
+    for h in rule["headers"]) for rule in private_hosting["headers"])
 
 gate = script(step(apply, "Read the Docs public gate"))
 audience = script(step(apply, "Read Docs proof audience"))
@@ -234,24 +235,24 @@ sys.exit(2)
 
     public_config = tmp / "hosting/docs.firebase.json"
     original_hosting = json.loads(public_config.read_text(encoding="utf-8"))
-    for directive, expected in (("nofollow, noindex", True), ("googlebot: noindex, nofollow", False),
-                                ("nofollow, googlebot: follow, noindex", False)):
-        candidate = json.loads(json.dumps(original_hosting))
-        for rule in candidate["hosting"]["headers"]:
-            rule["headers"][0]["value"] = directive
-        public_config.write_text(json.dumps(candidate), encoding="utf-8")
-        result, _, log = run(["bash", str(ROOT / "scripts/deploy-docs.sh")], {"IYI_DOCS_PUBLIC": "true"})
-        assert (result.returncode == 0) == expected, (directive, result.stderr, log)
-        if not expected:
-            assert not log, ("unsafe crawler policy reached Firebase", directive, log)
+    result, _, log = run(["bash", str(ROOT / "scripts/deploy-docs.sh")], {"IYI_DOCS_PUBLIC": "true"})
+    assert result.returncode == 0 and any("deploy" in item for item in log), (result.stderr, log)
+    for source in ("/", "**"):
+        for directive in ("noindex, nofollow", "googlebot: noindex", "index, follow"):
+            candidate = json.loads(json.dumps(original_hosting))
+            candidate["hosting"]["headers"] = [{"source": source, "headers": [
+                {"key": "X-Robots-Tag", "value": directive}]}]
+            public_config.write_text(json.dumps(candidate), encoding="utf-8")
+            result, _, log = run(["bash", str(ROOT / "scripts/deploy-docs.sh")], {"IYI_DOCS_PUBLIC": "true"})
+            assert result.returncode != 0 and not log, (source, directive, result.stderr, log)
     source = (ROOT / "scripts/deploy-docs.sh").read_text(encoding="utf-8")
-    mutant = source.replace('(.scoped | not) and $directive == "noindex"', '$directive == "noindex"', 1)
+    mutant = source.replace('($hosting.headers // []) == [] and', 'true and', 1)
     assert mutant != source, "crawler deployment mutation did not apply"
     mutant_path = tmp / "mutant-deploy-docs.sh"
     mutant_path.write_text(mutant, encoding="utf-8")
     result, _, log = run(["bash", str(mutant_path)], {"IYI_DOCS_PUBLIC": "true"})
     assert result.returncode == 0 and any("deploy" in item for item in log), (result.stderr, log)
-    print("mutation detected: scoped crawler directive treated as global")
+    print("mutation detected: Hosting robots override accepted")
     public_config.write_text(json.dumps(original_hosting), encoding="utf-8")
 
     deploy = ROOT / "scripts/deploy.sh"
@@ -275,6 +276,7 @@ sys.exit(2)
     mutant_path = tmp / "mutant-deploy.sh"
     mutant_path.write_text(mutant, encoding="utf-8")
     result, _, log = run(["bash", str(mutant_path)])
-    assert result.returncode == 0 and any("hosting/docs.firebase.json" in item and "deploy" in item for item in log), (result.stderr, log)
+    assert result.returncode != 0 and not any("deploy" in item for item in log), (result.stderr, log)
+    assert "preserve its noindex headers" in result.stderr, result.stderr
 
 print("Docs gate, audience discovery and private Hosting behavior reject unsafe mutations.")

@@ -61,6 +61,7 @@ locals {
   # The committed selection adds individual sites; the legacy flag adds all.
   custom_domains = {
     iyi-docs   = "docs.iyi.dev"
+    iyi-packs  = "packs.iyi.dev"
     iyi-proxy  = "proxy.iyi.dev"
     iyi-sum    = "sum.iyi.dev"
     iyi-guides = "guides.iyi.dev"

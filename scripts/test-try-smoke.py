@@ -14,6 +14,8 @@ import tempfile
 import threading
 from urllib.parse import urlsplit
 
+import catalog_guard
+
 root = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("try_probes", root / "scripts/check-try-probes.py")
 module = importlib.util.module_from_spec(spec)
@@ -85,6 +87,31 @@ status = '200'
 headers = ('HTTP/2 200\\r\\n' +
            ('' if os.environ.get('NO_NOINDEX') == 'true' else 'X-Robots-Tag: noindex, nofollow\\r\\n') + '\\r\\n')
 if url.startswith(('https://runner-test.run.app', '@RUNNER@', '@RUNNER_TAG@')): status, body = '403', ''
+elif url.startswith('https://iyi-packs.web.app/'):
+    if url.endswith('/health'): body = 'ok'
+    elif url == 'https://iyi-packs.web.app/':
+        body = '<link rel="canonical" href="https://iyi-packs.web.app/">'
+    elif url.endswith('/packages.json'): body = pathlib.Path(os.environ['TEST_PACKS_JSON']).read_text()
+    elif url.endswith('/packages/db'):
+        status, body = '301', ''
+        headers = 'HTTP/2 301\\r\\nLocation: /github.com/iyilang/db\\r\\n\\r\\n'
+    elif url.endswith('/github.com/iyilang/db/-/index.md'):
+        body = '# github.com/iyilang/db'
+        headers = 'HTTP/2 200\\r\\nContent-Type: text/markdown; charset=utf-8\\r\\n\\r\\n'
+    elif url.endswith('/github.com/iyilang/db/-/module.json'):
+        body = json.dumps({'module': 'github.com/iyilang/db'})
+        headers = 'HTTP/2 200\\r\\nContent-Type: application/json\\r\\n\\r\\n'
+    elif url.endswith('/github.com/iyilang/db'):
+        status = os.environ.get('PACKS_DB_STATUS', '200')
+        body = os.environ.get('PACKS_DB_BODY', '<h1>db</h1><div class="readme">README</div>')
+    elif url.endswith('/search?q=db'): body = 'github.com/iyilang/db'
+    elif url.endswith('/sitemap.xml'): body = 'https://iyi-packs.web.app/github.com/iyilang/db'
+    elif url.endswith('/github.com/iyilang/db@v0.5.0/-/exports.json'):
+        body = json.dumps({'package': 'github.com/iyilang/db'})
+    elif url.endswith('/github.com/domify/slang'): body = 'Docs are not built for slang'
+    elif url.endswith('/github.com/iyilang/pg@v0.6.0/pg'):
+        status, body = '404', 'takes a block it does not describe'
+    else: raise AssertionError(f'unexpected Packs URL: {url}')
 elif url == '@TRY_CANDIDATE@/':
     body = os.environ.get('TRY_HOME_BODY', '<html></html>')
     home = os.environ.get('TRY_HOME_STATUS', '200')
@@ -271,6 +298,38 @@ with tempfile.TemporaryDirectory() as directory:
     }
     env.pop("IYI_TRY_COMPAT_TOKEN", None)
     script = root / "scripts/smoke.sh"
+
+    # Exercise the real Packs smoke block against a complete catalog and a
+    # local docs-check stub, including failures the heading check must catch.
+    packs_dir = tmp / "packs"
+    (packs_dir / "scripts").mkdir(parents=True)
+    (packs_dir / "scripts/catalog_guard.py").symlink_to(root / "scripts/catalog_guard.py")
+    (packs_dir / "scripts/check-docs.py").write_text("print('docs fixture passed')\n")
+    modules = sorted(catalog_guard.REQUIRED_MODULES) + [f"github.com/example/mod{i}" for i in range(10)]
+    packs_json = tmp / "packs.json"
+    packs_json.write_text(json.dumps({"packages": [
+        {"module": name, "distribution": "GitHub"} for name in modules
+    ]}))
+    packs_env = env | {"TF_VAR_service_images": json.dumps({"iyi-packs": "packs"}),
+                       "IYI_TRY_PROOF_MODE": "false", "TEST_PACKS_JSON": str(packs_json)}
+    for extra, success, message in (
+        ({}, True, "Packs health and homepage: ok"),
+        ({"PACKS_DB_STATUS": "404"}, False, "Packs db returned HTTP 404."),
+        ({"PACKS_DB_STATUS": "302"}, False, "Packs db returned HTTP 302."),
+        ({"PACKS_DB_BODY": '<h1><span>db</span></h1><div class="readme">README</div>'},
+         False, "Packs db heading is missing or has an accent span."),
+        ({"PACKS_DB_BODY": '<div class="readme">README</div>'},
+         False, "Packs db heading is missing or has an accent span."),
+    ):
+        counts.write_text("{}")
+        result = subprocess.run(["bash", str(script)], cwd=packs_dir, env=packs_env | extra,
+                                capture_output=True, text=True)
+        seen = json.loads(counts.read_text())
+        assert (result.returncode == 0) == success and message in result.stdout + result.stderr, (
+            extra, result.stdout, result.stderr)
+        assert seen.get("GET https://iyi-packs.web.app/github.com/iyilang/db") == 1, seen
+        assert "GET https://iyi-packs.web.app/packages/deque" not in seen, seen
+
     for extra, success, message in (({}, True, ""), ({"SPOOF": "true"}, False, "TRY-IP-001 failed"),
                                     ({"DIRECT_SPOOF": "true"}, False, "TRY-IP-001 failed"),
                                     ({"NORMAL_SPOOF": "true"}, False, "TRY-IP-001 failed"),

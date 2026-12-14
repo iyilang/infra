@@ -20,5 +20,9 @@ resource "google_cloud_scheduler_job" "packs_catalog" {
       scope                 = "https://www.googleapis.com/auth/cloud-platform"
     }
   }
-  depends_on = [google_project_service.iyi["cloudscheduler.googleapis.com"]]
+  depends_on = [
+    google_project_service.iyi["cloudscheduler.googleapis.com"],
+    google_cloud_run_v2_job.jobs,
+    google_sql_database.packs,
+  ]
 }

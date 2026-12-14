@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check workflow trust boundaries without cloud credentials or extra packages."""
 import ast
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from unittest.mock import patch
 
 workflow = Path(".github/workflows/terraform.yml").read_text(encoding="utf-8")
 deploy = Path("scripts/deploy.sh").read_text(encoding="utf-8")
@@ -196,14 +199,15 @@ def public_release_contract(body):
                    "steps.try_release.outputs.mode != 'zero-downtime' }}")
     zd_if = "if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}"
     closed_if = "if: ${{ steps.try_release.outputs.mode != 'zero-downtime' }}"
+    packs_credentials = step(body, "Provision packs database credentials")
     reads = re.findall(r"(?m)^\s*public=\$\(jq -r '\.public' ([^)]+)\)$", gate)
     schema = "jq -e 'keys == [\"public\"] and (.public | type == \"boolean\")' deploy/try-guides.json"
     names = (
         "Resolve pinned image digests", "Check newsletter credential before activation",
-        "Provision packs database credentials", "Read the Docs public gate",
+        "Read the Docs public gate",
         "Reconcile and classify Try release", "Close Try and Guides to anonymous callers before deploy",
         "Release Try traffic pins", "Pin Try traffic", "Create and check plan",
-        "Verify live runner recovery", "Apply checked plan", "Stage Try release candidates",
+        "Provision packs database credentials", "Verify live runner recovery", "Apply checked plan", "Stage Try release candidates",
         "Read Try proof audiences", "Prove private Try previews", "Release Try runner",
         "Release Try front", "Release Guides", "Commit Try release",
         "Read Docs proof audience", "Prove private Docs", "Deploy Hosting",
@@ -221,6 +225,7 @@ def public_release_contract(body):
         "stoop run --allow-network -- terraform -chdir=terraform test" in validate,
         "stoop run -- python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
         all(position >= 0 for position in positions) and positions == sorted(positions),
+        "run: python3 scripts/provision-packs-db.py" in packs_credentials and "if:" not in packs_credentials,
         "id: try_release" in reconcile and "python3 scripts/try-rollout.py reconcile --verdict" in reconcile,
         "python3 scripts/try-rollout.py classify" in reconcile,
         closed_if in closed and closed_if in unpin and "python3 scripts/try-rollout.py unpin" in unpin,
@@ -282,6 +287,7 @@ def validation_stoop_contract(body):
         "stoop run --allow-network -- terraform -chdir=terraform test",
         "stoop run --allow-network -- terraform -chdir=terraform validate",
         "stoop run --allow-network -- python3 scripts/test-docs-plan.py",
+        "stoop run --allow-network -- python3 scripts/test-packs-terraform.py",
         *[f"stoop run -- python3 scripts/{name}" for name in (
             "test-plan-gate.py", "test-packs-plan.py", "test-images.py", "test-check-docs.py",
             "test-catalog-guard.py", "test-workflow-gate.py",
@@ -551,6 +557,22 @@ proof_positions = [apply.find(phrase) for phrase in proof_order]
 require(all(position >= 0 for position in proof_positions) and proof_positions == sorted(proof_positions),
         "Try must be quarantined, privately deployed and proven before other Hosting deploys")
 require(public_release_contract(apply), "public gate, success conditions, or proof order is unsafe")
+
+# The exact credential step must allow an emergency pause without cloud reads.
+credential_spec = importlib.util.spec_from_file_location("packs_credentials", "scripts/provision-packs-db.py")
+credential = importlib.util.module_from_spec(credential_spec)
+credential_spec.loader.exec_module(credential)
+paused = json.dumps({"database_provision": True, "database_ready": True, "catalog_paused": True})
+with patch("builtins.open", return_value=io.StringIO(paused)), \
+        patch.object(credential, "api", side_effect=AssertionError("pause queried SQL")), \
+        patch.object(credential, "gcloud", side_effect=AssertionError("pause queried secrets")):
+    credential.provision()
+packs_step = "      - name: Provision packs database credentials\n        run: python3 scripts/provision-packs-db.py\n"
+earlier = apply.replace(packs_step, "", 1).replace("      - name: Create and check plan\n", packs_step + "      - name: Create and check plan\n", 1)
+require(not public_release_contract(earlier), "credential writes before the plan gate must be refused")
+skipped = apply.replace(packs_step, packs_step.replace("        run:", "        if: false\n        run:"), 1)
+require(not public_release_contract(skipped), "credential step bypass must be refused")
+print("Packs pause skips cloud prerequisites; credentials follow the admitted plan.")
 
 
 # Exercise the actual workflow step with both valid gate states and bad inputs.

@@ -22,6 +22,25 @@ changes, release the catalog job first and let it migrate before releasing the
 website image. Schema changes must remain compatible with the website revision
 currently serving traffic.
 
+After the catalog job exists, an owner can grant its service account job-level
+invocation access proactively or if Scheduler receives a 403. The project IAM
+condition may not take effect because Cloud Run is absent from the IAM
+Conditions supported services list:
+
+```sh
+gcloud run jobs add-iam-policy-binding iyi-packs-catalog --region us-central1 --project iyi-lang --member=serviceAccount:iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com --role=roles/run.invoker
+```
+
+## Residual risks
+
+The deployer retains project-wide `run.jobs.run`, a pre-existing permission; the
+same CI identity can update the job. Scheduler uses the catalog job service
+account, which has invoker access to that job. The writer is a default Cloud SQL
+user with `cloudsqlsuperuser` privileges on the shared instance, including the
+newsletter database. The job image is pinned and reviewed, and the job has no
+inbound service. Adopting existing same-named users or secrets is an owner-only
+action; the credential script checks the state described above, not provenance.
+
 ## Temporary endpoints
 
 Each site has two Firebase Hosting hostnames:

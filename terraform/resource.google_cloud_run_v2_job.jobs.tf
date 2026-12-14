@@ -6,6 +6,8 @@ resource "google_cloud_run_v2_job" "jobs" {
   deletion_protection = false
 
   template {
+    task_count  = each.key == "iyi-packs-catalog" ? 1 : null
+    parallelism = each.key == "iyi-packs-catalog" ? 1 : null
     template {
       service_account = data.google_service_account.runtime[each.value.account].email
       timeout         = each.value.timeout

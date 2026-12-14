@@ -12,7 +12,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
-def run(provision=True, ready=False, users=(), versions=(), runnable=True, success=True, token=True):
+def run(provision=True, ready=False, users=(), versions=(), runnable=True, success=True, token=True, paused=False):
     events = []
     def api(method, path, body=None):
         events.append((method, path, body))
@@ -30,9 +30,11 @@ def run(provision=True, ready=False, users=(), versions=(), runnable=True, succe
         if args[:3] == ("secrets", "versions", "describe"):
             return b"ENABLED"
         if args[:4] == ("run", "jobs", "executions", "list"):
-            return json.dumps([{"succeededCount": 1 if success else 0}]).encode()
+            return json.dumps([{"apiVersion": "run.googleapis.com/v1", "kind": "Execution",
+                                "spec": {"taskCount": 1}, "status": {"succeededCount": 1 if success else 0,
+                                "completionTime": "2026-12-12T09:32:52.435600Z"}}]).encode()
         return b""
-    flags = {"database_provision": provision, "database_ready": ready, "catalog_paused": False}
+    flags = {"database_provision": provision, "database_ready": ready, "catalog_paused": paused}
     def open_file(path, **kwargs):
         return io.StringIO(json.dumps(flags if path.endswith("packs.json") else {"database_provision": True}))
     with patch.object(m, "api", api), patch.object(m, "gcloud", gcloud), patch("builtins.open", open_file):
@@ -48,6 +50,16 @@ def refuses(**kwargs):
     raise AssertionError(f"unsafe credential state accepted: {kwargs}")
 
 assert run(provision=False) == []
+assert run(paused=True, runnable=False, token=False, users=["packs_writer"], versions=[]) == []
+# Real gcloud v1 output nests taskCount in spec and completion and counts in status.
+actual_shape = {"apiVersion": "run.googleapis.com/v1", "kind": "Execution",
+                "spec": {"taskCount": 1},
+                "status": {"completionTime": "2026-12-12T09:32:52.435600Z", "succeededCount": 1}}
+assert m.successful_execution(actual_shape)
+assert not m.successful_execution({"spec": {"taskCount": 2}, "status": {"succeededCount": 1, "completionTime": "2026-12-12T09:32:52Z"}})
+assert not m.successful_execution({"spec": {"taskCount": 1}, "status": {"succeededCount": 1}})
+assert not m.successful_execution({"spec": {"taskCount": 1}, "status": {"succeededCount": 1, "failedCount": 1, "completionTime": "2026-12-12T09:32:52Z"}})
+assert not m.successful_execution({"succeededCount": 1})
 for kwargs in ({"runnable": False}, {"token": False}, {"users": ["packs_writer"]},
                {"versions": ["iyi-packs-writer-database-url"]}, {"ready": True, "success": False}):
     refuses(**kwargs)

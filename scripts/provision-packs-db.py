@@ -60,6 +60,20 @@ def create_user(name, roles, secret, pool):
     gcloud("secrets", "versions", "add", secret, "--data-file=-", input_bytes=url.encode())
 
 
+def successful_execution(execution):
+    if not isinstance(execution, dict):
+        return False
+    spec, status = execution.get("spec"), execution.get("status")
+    if not isinstance(spec, dict) or not isinstance(status, dict):
+        return False
+    tasks = spec.get("taskCount")
+    succeeded = status.get("succeededCount")
+    failed = status.get("failedCount", 0)
+    return (type(tasks) is int and tasks > 0 and type(succeeded) is int and
+            succeeded >= tasks and type(failed) is int and failed == 0 and
+            isinstance(status.get("completionTime"), str) and bool(status["completionTime"].strip()))
+
+
 def provision():
     with open("deploy/packs.json", encoding="utf-8") as source:
         config = json.load(source)
@@ -69,6 +83,9 @@ def provision():
         raise ValueError("packs ready without provisioning")
     if not config["database_provision"]:
         print("Packs database provisioning is disabled.")
+        return
+    if config["catalog_paused"]:
+        print("Packs catalog is paused; credential provisioning skipped.")
         return
     with open("deploy/newsletter.json", encoding="utf-8") as source:
         newsletter = json.load(source)
@@ -97,7 +114,7 @@ def provision():
         if name == "packs_reader":
             executions = json.loads(gcloud("run", "jobs", "executions", "list", "--job", "iyi-packs-catalog",
                                            "--region", "us-central1", "--format=json"))
-            if not isinstance(executions, list) or not any(type(e.get("succeededCount")) is int and e["succeededCount"] >= 1 for e in executions if isinstance(e, dict)):
+            if not isinstance(executions, list) or not any(successful_execution(e) for e in executions):
                 raise RuntimeError("A successful catalog execution is required")
         create_user(name, role, secret, pool)
     print("Packs credentials are present.")

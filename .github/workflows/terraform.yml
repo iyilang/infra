@@ -45,6 +45,7 @@ jobs:
           stoop run --allow-network -- terraform -chdir=terraform validate
           # The Docs plan test runs Terraform with mocked providers, which communicate locally.
           stoop run --allow-network -- python3 scripts/test-docs-plan.py
+          stoop run --allow-network -- python3 scripts/test-packs-terraform.py
           stoop run -- python3 scripts/test-plan-gate.py
           stoop run -- python3 scripts/test-packs-plan.py
           stoop run -- python3 scripts/test-images.py
@@ -514,8 +515,6 @@ jobs:
       # This preflight checks the current cloud database credential state.
       - name: Check newsletter credential before activation
         run: python3 scripts/provision-newsletter-db.py --preflight
-      - name: Provision packs database credentials
-        run: python3 scripts/provision-packs-db.py
       # The gate checks current domain readiness and writes an output used by later steps.
       - name: Read the Try and Guides public gate
         id: public_gate
@@ -663,6 +662,8 @@ jobs:
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
       # Recovery verification checks current cloud IAM state.
+      - name: Provision packs database credentials
+        run: python3 scripts/provision-packs-db.py
       - name: Verify live runner recovery
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
       # Apply changes cloud infrastructure using this run's checked plan.

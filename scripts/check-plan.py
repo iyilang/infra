@@ -671,9 +671,9 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
                     raise ValueError()
             volumes = template.get("volumes") or []
             mounts = container.get("volume_mounts") or []
-            if len(volumes) != 1 or volumes[0].get("name") != "cloud-sql" or volumes[0]["cloud_sql_instance"][0]["instances"] != ["iyi-lang:us-central1:iyi-newsletter"]:
+            if len(volumes) != 1 or volumes[0].get("name") != "cloudsql" or volumes[0]["cloud_sql_instance"][0]["instances"] != ["iyi-lang:us-central1:iyi-newsletter"]:
                 raise ValueError()
-            if len(mounts) != 1 or mounts[0].get("name") != "cloud-sql" or mounts[0].get("mount_path") != "/cloudsql":
+            if len(mounts) != 1 or mounts[0].get("name") != "cloudsql" or mounts[0].get("mount_path") != "/cloudsql":
                 raise ValueError()
         elif entries or template.get("volumes") or container.get("volume_mounts"):
             raise ValueError()

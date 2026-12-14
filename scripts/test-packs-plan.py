@@ -16,8 +16,8 @@ def secret(name, value):
     return {"name": name, "value_source": [{"secret_key_ref": [{"secret": value, "version": "latest"}]}]}
 def resource(kind, address, values):
     return {"mode": "managed", "type": kind, "address": address, "change": {"actions": ["create"], "after": values}}
-volume = [{"name": "cloud-sql", "cloud_sql_instance": [{"instances": ["iyi-lang:us-central1:iyi-newsletter"]}]}]
-mount = [{"name": "cloud-sql", "mount_path": "/cloudsql"}]
+volume = [{"name": "cloudsql", "cloud_sql_instance": [{"instances": ["iyi-lang:us-central1:iyi-newsletter"]}]}]
+mount = [{"name": "cloudsql", "mount_path": "/cloudsql"}]
 env = [secret("DATABASE_URL", "iyi-packs-writer-database-url"), secret("GITHUB_TOKEN", "iyi-packs-github-token")]
 env += [{"name": key, "value": value} for key, value in {
     "PACKS_REQUIRE_TOKEN": "1", "PACKS_MIN_MODULES": str(config["min_modules"]),
@@ -73,6 +73,8 @@ for path, value in [(("run_execution_token",), "go"), (("start_execution_token",
                     (outer + ("task_count",), 2), (outer + ("parallelism",), 2), (outer + ("delay_execution",), "10s"),
                     (tpl + ("timeout",), "3600s"), (tpl + ("max_retries",), 2),
                     (tpl + ("service_account",), "wrong"), (tpl + ("volumes",), []),
+                    (tpl + ("volumes", 0, "name"), "cloud-sql"),
+                    (c + ("volume_mounts", 0, "name"), "cloud-sql"),
                     (c + ("image",), "wrong"), (c + ("command",), ["sh"]),
                     (c + ("args",), ["--danger"]), (c + ("volume_mounts",), []),
                     (c + ("env",), env + [{"name": "EXTRA", "value": "1"}]),
@@ -87,6 +89,8 @@ for unknown in ({"run_execution_token": True}, {"template": [{"parallelism": Tru
     candidate["resource_changes"][0]["change"]["after_unknown"] = unknown
     assert check(candidate), unknown
 mutate(3, ("template", 0, "service_account"), "evil@example")
+mutate(3, ("template", 0, "volumes", 0, "name"), "cloud-sql")
+mutate(3, ("template", 0, "containers", 0, "volume_mounts", 0, "name"), "cloud-sql")
 mutate(3, ("template", 0, "containers", 0, "env", 0, "value_source", 0, "secret_key_ref", 0, "secret"), "iyi-packs-writer-database-url")
 assert check(base, {**flags, "database_ready": False})
 for kind, template in (("google_cloud_run_v2_service", [{"service_account": "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com"}]),

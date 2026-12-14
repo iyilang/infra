@@ -36,7 +36,7 @@ resource "google_cloud_run_v2_service" "services" {
     dynamic "volumes" {
       for_each = contains(keys(local.service_database), each.key) ? [1] : []
       content {
-        name = "cloud-sql"
+        name = "cloudsql"
         cloud_sql_instance {
           instances = [local.service_database[each.key].connection_name]
         }
@@ -50,7 +50,7 @@ resource "google_cloud_run_v2_service" "services" {
       dynamic "volume_mounts" {
         for_each = contains(keys(local.service_database), each.key) ? [1] : []
         content {
-          name       = "cloud-sql"
+          name       = "cloudsql"
           mount_path = "/cloudsql"
         }
       }

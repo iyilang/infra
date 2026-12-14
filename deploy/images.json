@@ -46,5 +46,11 @@
     "commit": "8b05d0a2949accddf6523ac5f53ed601ef455521",
     "context": ".",
     "dockerfile": "Dockerfile"
+  },
+  "packs-catalog": {
+    "source": "https://github.com/iyilang/packs.git",
+    "commit": "740597b7f559d5f74c9a9899a9697efe5ad087ec",
+    "context": ".",
+    "dockerfile": "infra:images/packs-catalog/Dockerfile"
   }
 }

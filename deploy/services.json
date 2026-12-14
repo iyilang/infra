@@ -10,5 +10,6 @@
   "iyi-docs": "docs",
   "iyi-try": "try",
   "iyi-try-runner": "try-runner",
-  "iyi-guides": "guides"
+  "iyi-guides": "guides",
+  "iyi-packs-catalog": "packs-catalog"
 }

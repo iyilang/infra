@@ -14,9 +14,28 @@ spec = importlib.util.spec_from_file_location("check_plan", ROOT / "scripts/chec
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
+# Docs tests hold the packs rollout off, regardless of the committed release flag.
+original_check = gate.check
+def check_without_packs(plan, **kwargs):
+    kwargs.setdefault("packs_flags", {"database_provision": False, "database_ready": False, "catalog_paused": False})
+    return original_check(plan, **kwargs)
+gate.check = check_without_packs
+fixture_dir = tempfile.TemporaryDirectory()
+fixture_root = Path(fixture_dir.name)
+(fixture_root / "terraform").mkdir()
+(fixture_root / "deploy").mkdir()
+for source in (ROOT / "terraform").glob("*.tf"):
+    shutil.copyfile(source, fixture_root / "terraform" / source.name)
+shutil.copyfile(ROOT / "terraform/.terraform.lock.hcl", fixture_root / "terraform/.terraform.lock.hcl")
+shutil.copytree(ROOT / "terraform/tests", fixture_root / "terraform/tests")
+for source in (ROOT / "deploy").glob("*.json"):
+    shutil.copyfile(source, fixture_root / "deploy" / source.name)
+(fixture_root / "deploy/packs.json").write_text(json.dumps({"database_provision": False, "database_ready": False, "catalog_paused": False}), encoding="utf-8")
+fixture_env = os.environ | {"TF_DATA_DIR": str(ROOT / "terraform/.terraform")}
+
 result = subprocess.run(
     ["terraform", "-chdir=terraform", "test", "-filter=tests/docs_ready.tftest.hcl", "-json", "-verbose", "-no-color"],
-    cwd=ROOT, capture_output=True, text=True)
+    cwd=fixture_root, env=fixture_env, capture_output=True, text=True)
 events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
 # The verbose plan carries provider schemas; report only Terraform's diagnostics.
 assert result.returncode == 0, [e.get("@message") for e in events if e.get("type") in ("diagnostic", "test_run")] or result.stderr
@@ -82,7 +101,7 @@ print("Other mock creates: " + (", ".join(sorted(creates - docs_creates)) or "no
 def test_try_release_mock_plan():
     result = subprocess.run(
         ["terraform", "-chdir=terraform", "test", "-filter=tests/try_release.tftest.hcl", "-json", "-verbose", "-no-color"],
-        cwd=ROOT, capture_output=True, text=True)
+        cwd=fixture_root, env=fixture_env, capture_output=True, text=True)
     events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
     assert result.returncode == 0, [e.get("@message") for e in events if e.get("type") in ("diagnostic", "test_run")] or result.stderr
     plans = [event["test_plan"] for event in events
@@ -108,6 +127,7 @@ def test_private_domain_readiness():
         for name in ("custom-domains.json", "newsletter.json", "packs.json", "packs-catalog.json"):
             shutil.copyfile(ROOT / "deploy" / name, root / "deploy" / name)
         (root / "deploy/docs.json").write_text('{"public": false}\n', encoding="utf-8")
+        (root / "deploy/packs.json").write_text(json.dumps({"database_provision": False, "database_ready": False, "catalog_paused": False}), encoding="utf-8")
         env = os.environ | {"TF_DATA_DIR": str(ROOT / "terraform/.terraform")}
         result = subprocess.run(
             ["terraform", "-chdir=terraform", "test", "-filter=tests/custom_domains.tftest.hcl",

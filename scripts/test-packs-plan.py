@@ -105,6 +105,23 @@ for kind, template in (("google_cloud_run_v2_service", [{"service_account": "iyi
     foreign["change"]["after_unknown"] = {"template": [{"template": [{"service_account": True}]}]} if kind.endswith("job") else {"template": [{"service_account": True}]}
     candidate = copy.deepcopy(base); candidate["resource_changes"].append(foreign)
     assert check(candidate)
+# The provider may leave scheduler-managed fields unknown while all target
+# authorization and routing fields are known. Keep rejecting unknown boundaries.
+candidate = copy.deepcopy(base)
+candidate["resource_changes"][1]["change"]["after_unknown"] = {
+    "http_target": [{"headers": True, "oauth_token": [{}], "oidc_token": []}],
+    "retry_config": [{"max_backoff_duration": True, "max_doublings": True,
+                      "max_retry_duration": True, "min_backoff_duration": True}],
+    "state": True, "id": True,
+}
+assert not check(candidate), check(candidate)
+for field in ("uri", "http_method", "oidc_token", "oauth_token", "body"):
+    candidate = copy.deepcopy(base)
+    candidate["resource_changes"][1]["change"]["after_unknown"] = {"http_target": [{field: True}]}
+    assert check(candidate), field
+candidate = copy.deepcopy(base)
+candidate["resource_changes"][1]["change"]["after_unknown"] = {"retry_config": [{"retry_count": True}]}
+assert check(candidate)
 for path, value in [(("project",), "other"), (("region",), "other"), (("name",), "other"),
                     (("schedule",), "18 */6 * * *"), (("time_zone",), "UTC"), (("paused",), True),
                     (("attempt_deadline",), "120s"), (("retry_config", 0, "retry_count"), 2),

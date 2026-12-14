@@ -745,7 +745,9 @@ def packs_scheduler_errors(resource, change, after, flags):
             "OAuth account": oauth.get("service_account_email") == "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com",
             "OAuth scope": oauth.get("scope") == "https://www.googleapis.com/auth/cloud-platform",
             "unknown fields": all(not unknown_at(unknown, k) for k in
-                ("project", "region", "name", "schedule", "time_zone", "paused", "http_target", "attempt_deadline")),
+                ("project", "region", "name", "schedule", "time_zone", "paused", "attempt_deadline")),
+            "unknown target fields": all(not unknown_at(unknown, "http_target", 0, k) for k in
+                ("uri", "http_method", "oidc_token", "oauth_token", "body")),
             "unknown retry count": not unknown_at(unknown, "retry_config", 0, "retry_count"),
         }
         return ["invalid packs scheduler: " + name for name, valid in checks.items() if not valid]

@@ -79,7 +79,7 @@ def build_fixture():
     invoker = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/run.invoker"]
     assert invoker == [{"role": "roles/run.invoker",
                         "members": ["serviceAccount:iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com"],
-                        "condition": {"expression": "resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/iyi-packs-catalog')"}}], invoker
+                        "condition": {"expression": "resource.service == 'run.googleapis.com' && resource.name == 'projects/iyi-lang/locations/us-central1/jobs/iyi-packs-catalog'"}}], invoker
     deployer = "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"
     for name, runtime, adder in (
         ("writer-database-url", "iyi-packs-catalog", True),
@@ -211,7 +211,7 @@ def fake_gcloud(words):
             role = "roles/cloudsql.client" if scenario == "packs-unscoped-sql" else "roles/run.invoker"
             extra = {"role": role, "members": [f"serviceAccount:{member}@iyi-lang.iam.gserviceaccount.com"]}
             if scenario == "catalog-wrong-job":
-                extra["condition"] = {"expression": "resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/other')"}
+                extra["condition"] = {"expression": "resource.service == 'run.googleapis.com' && resource.name == 'projects/iyi-lang/locations/us-east1/jobs/iyi-packs-catalog'"}
             bindings = bindings + [extra]
         if scenario == "docs-extra-grant" and key == f"iam service-accounts {DOCS_EMAIL}":
             bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]

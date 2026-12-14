@@ -572,7 +572,7 @@ runtime_project_preflight() {
     --arg packs "serviceAccount:iyi-packs@${PROJECT}.iam.gserviceaccount.com" \
     --arg catalog "serviceAccount:iyi-packs-catalog@${PROJECT}.iam.gserviceaccount.com" \
     --arg expression "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
-    --arg job_expression "resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/iyi-packs-catalog')" \
+    --arg job_expression "resource.service == 'run.googleapis.com' && resource.name == 'projects/${PROJECT}/locations/${REGION}/jobs/iyi-packs-catalog'" \
     'all(.bindings[]?; . as $binding | all(.members[]?; . as $member |
        (($members | index($member)) == null) or
        (($member == $newsletter or $member == $packs or $member == $catalog) and $binding.role == "roles/cloudsql.client" and $binding.condition.expression == $expression) or
@@ -964,6 +964,8 @@ if ((database_secret_present)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; t
   fi
 fi
 
+# Adopting pre-existing same-named secrets is an owner decision. Bootstrap
+# checks ownership labels but does not validate their existing IAM policies.
 for packs_secret in "$PACKS_WRITER_SECRET" "$PACKS_READER_SECRET" "$PACKS_TOKEN_SECRET"; do
   ensure_resource "packs secret ${packs_secret}" \
     gcloud secrets describe "$packs_secret" --project="$PROJECT" --format=json -- \
@@ -1021,11 +1023,12 @@ for name in iyi-packs iyi-packs-catalog; do
     gcloud projects add-iam-policy-binding "$PROJECT" \
       "--condition=title=packs-sql,expression=resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
 done
+# Live Cloud Run job IAM condition support remains unproven.
 ensure_binding "project ${PROJECT}" "serviceAccount:iyi-packs-catalog@${PROJECT}.iam.gserviceaccount.com" roles/run.invoker \
-  "resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/iyi-packs-catalog')" \
+  "resource.service == 'run.googleapis.com' && resource.name == 'projects/${PROJECT}/locations/${REGION}/jobs/iyi-packs-catalog'" \
   gcloud projects get-iam-policy "$PROJECT" --format=json -- \
   gcloud projects add-iam-policy-binding "$PROJECT" \
-    "--condition=title=packs-catalog-invoker,expression=resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/iyi-packs-catalog')"
+    "--condition=title=packs-catalog-invoker,expression=resource.service == 'run.googleapis.com' && resource.name == 'projects/${PROJECT}/locations/${REGION}/jobs/iyi-packs-catalog'"
 
 if ((state_present)); then
   bucket_binding "$STATE_BUCKET" "$DEPLOYER_MEMBER" roles/storage.objectAdmin

@@ -89,6 +89,9 @@ headers = ('HTTP/2 200\\r\\n' +
 if url.startswith(('https://runner-test.run.app', '@RUNNER@', '@RUNNER_TAG@')): status, body = '403', ''
 elif url.startswith('https://iyi-packs.web.app/'):
     if url.endswith('/health'): body = 'ok'
+    elif url.endswith('/health/catalog'):
+        status = os.environ.get('PACKS_CATALOG_STATUS', '200')
+        body = os.environ.get('PACKS_CATALOG_BODY', '{"refreshed_at":"2026-12-14T00:00:00Z","age_seconds":1,"stale":false}')
     elif url == 'https://iyi-packs.web.app/':
         body = '<link rel="canonical" href="https://iyi-packs.web.app/">'
     elif url.endswith('/packages.json'): body = pathlib.Path(os.environ['TEST_PACKS_JSON']).read_text()
@@ -305,7 +308,7 @@ with tempfile.TemporaryDirectory() as directory:
     (packs_dir / "scripts").mkdir(parents=True)
     (packs_dir / "scripts/catalog_guard.py").symlink_to(root / "scripts/catalog_guard.py")
     (packs_dir / "scripts/check-docs.py").write_text("print('docs fixture passed')\n")
-    modules = sorted(catalog_guard.REQUIRED_MODULES) + [f"github.com/example/mod{i}" for i in range(10)]
+    modules = sorted(catalog_guard.load_requirements()["required_modules"]) + [f"github.com/example/mod{i}" for i in range(10)]
     packs_json = tmp / "packs.json"
     packs_json.write_text(json.dumps({"packages": [
         {"module": name, "distribution": "GitHub"} for name in modules
@@ -314,6 +317,9 @@ with tempfile.TemporaryDirectory() as directory:
                        "IYI_TRY_PROOF_MODE": "false", "TEST_PACKS_JSON": str(packs_json)}
     for extra, success, message in (
         ({}, True, "Packs health and homepage: ok"),
+        ({"PACKS_CATALOG_STATUS": "503", "PACKS_CATALOG_BODY": '{"refreshed_at":"2026-12-14T00:00:00Z","age_seconds":50000,"stale":true}'}, True, "::warning::Packs catalog is stale."),
+        ({"PACKS_CATALOG_BODY": '{"refreshed_at":null,"age_seconds":0,"stale":true}'}, False, "Packs catalog health is invalid or missing its refresh time."),
+        ({"PACKS_CATALOG_STATUS": "500"}, False, "Packs catalog health returned HTTP 500."),
         ({"PACKS_DB_STATUS": "404"}, False, "Packs db returned HTTP 404."),
         ({"PACKS_DB_STATUS": "302"}, False, "Packs db returned HTTP 302."),
         ({"PACKS_DB_BODY": '<h1><span>db</span></h1><div class="readme">README</div>'},
@@ -327,7 +333,12 @@ with tempfile.TemporaryDirectory() as directory:
         seen = json.loads(counts.read_text())
         assert (result.returncode == 0) == success and message in result.stdout + result.stderr, (
             extra, result.stdout, result.stderr)
-        assert seen.get("GET https://iyi-packs.web.app/github.com/iyilang/db") == 1, seen
+        if "PACKS_CATALOG" not in " ".join(extra):
+            assert seen.get("GET https://iyi-packs.web.app/github.com/iyilang/db") == 1, seen
+        elif success:
+            assert seen.get("GET https://iyi-packs.web.app/github.com/iyilang/db") == 1, seen
+        else:
+            assert seen.get("GET https://iyi-packs.web.app/github.com/iyilang/db") is None, seen
         assert "GET https://iyi-packs.web.app/packages/deque" not in seen, seen
 
     for extra, success, message in (({}, True, ""), ({"SPOOF": "true"}, False, "TRY-IP-001 failed"),

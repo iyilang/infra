@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.10
 FROM ubuntu:24.04 AS toolchain
-RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential libsqlite3-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/v0.22.0/install.sh | IYI_VERSION=0.22.0 IYI_PREFIX=/opt/iyi sh
 ENV PATH=/opt/iyi/bin:$PATH
 ENV IYI_CACHE_DIR=/iyi-cache
@@ -8,55 +8,7 @@ ENV IYI_CACHE_DIR=/iyi-cache
 FROM toolchain AS build
 WORKDIR /src
 COPY . .
-COPY --from=infra scripts/catalog_guard.py /tmp/catalog_guard.py
-RUN make check && make test && make build && ./bin/migrate up
-# python3 is installed after the iyi compile steps: its tzdata dependency made iyi check fail on /UTC.
-RUN apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
-RUN --mount=type=secret,id=github_token,env=GITHUB_TOKEN <<'UPDATE'
-set -eu
-if [ -z "${GITHUB_TOKEN:-}" ]; then
-  # No catalog token for this build (a pull request, or any event other than a push to main):
-  # keep the migration-seeded catalog, checked for integrity and README bounds only.
-  python3 /tmp/catalog_guard.py --seed data/packs.db
-  exit 0
-fi
-attempt=1
-failures=0
-waited=0
-while :; do
-  # Each attempt starts from the migrated schema: a half-run never leaves a partial catalog behind.
-  rm -f data/packs.db data/packs.db-wal data/packs.db-shm
-  ./bin/migrate up
-  status=0
-  ./bin/update > /tmp/update.log 2>&1 || status=$?
-  echo "bin/update attempt $attempt exit $status"
-  python3 -c 'import os; data=open("/tmp/update.log", errors="replace").read(); data=data if len(data) <= 65536 else data[:57344] + "\n...[truncated]...\n" + data[-8192:]; print(data.replace(os.environ["GITHUB_TOKEN"], "[redacted]"))'
-  if [ "$status" -eq 0 ]; then
-    python3 /tmp/catalog_guard.py data/packs.db
-    rm -f /tmp/update.log
-    exit 0
-  fi
-  # update.iyi reports GitHub's requested wait in its 403/429 error message.
-  # A wait exceeding either limit fails instead of retrying before GitHub allows it.
-  delay=$(python3 -c 'import re; data=open("/tmp/update.log", errors="replace").read(); match=re.search(r"^update: GitHub refused .+ \((?:403|429)\):[^\n]*?\btry again in ([0-9]+)s\b", data, re.IGNORECASE | re.MULTILINE); n=(match.group(1).lstrip("0") or "0") if match else ""; print((int(n) + 5 if len(n) <= 3 else 901) if match else "")')
-  if [ -z "$delay" ]; then
-    failures=$((failures + 1))
-    if [ "$failures" -ge 8 ]; then
-      echo "bin/update failed on 8 non-rate-limit attempts" >&2
-      exit "$status"
-    fi
-    delay=20
-  fi
-  if [ "$delay" -gt 900 ] || [ "$delay" -gt $((900 - waited)) ]; then
-    echo "bin/update retry delay $delay seconds exceeds the per-wait or remaining total wait budget" >&2
-    exit "$status"
-  fi
-  echo "bin/update attempt $attempt failed; retrying in $delay seconds"
-  sleep "$delay"
-  waited=$((waited + delay))
-  attempt=$((attempt + 1))
-done
-UPDATE
+RUN make check && make test && make build
 
 # Docs fetch from the toolchain stage, never from build, so packages' source
 # does not enter the docs filesystem. Each allowlisted version is fetched into
@@ -158,12 +110,12 @@ find . -name '*.error.txt' | sort
 DOCS
 
 FROM ubuntu:24.04
-RUN for attempt in 1 2 3; do apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get install -y --no-install-recommends ca-certificates libsqlite3-0 && break; if [ "$attempt" -eq 3 ]; then echo "runtime apt failed on all 3 attempts" >&2; exit 1; fi; echo "runtime apt attempt $attempt failed; retrying in 10 seconds" >&2; sleep 10; done && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 app
+RUN for attempt in 1 2 3; do apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update && apt-get install -y --no-install-recommends ca-certificates && break; if [ "$attempt" -eq 3 ]; then echo "runtime apt failed on all 3 attempts" >&2; exit 1; fi; echo "runtime apt attempt $attempt failed; retrying in 10 seconds" >&2; sleep 10; done && rm -rf /var/lib/apt/lists/* && useradd --system --uid 10001 app
 WORKDIR /app
 COPY --from=build /src/bin/packs /usr/local/bin/packs
+COPY --from=build /src/bin/migrate /usr/local/bin/migrate
 COPY --from=build /src/public/ ./public/
 COPY --from=build /src/db/migrations/ ./db/migrations/
-COPY --from=build --chown=10001:10001 /src/data/ ./data/
 COPY --from=docs /docs/out/ ./docs/
 ENV PACKS_DOCS_DIR=/app/docs
 USER 10001

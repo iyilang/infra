@@ -181,6 +181,16 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     packs_base=${IYI_PACKS_SMOKE_URL:-https://iyi-packs.web.app}
     curl --fail --silent --show-error "$packs_base/health" >"$tmp/health"
     printf ok | cmp -s - "$tmp/health" || { echo 'Packs health did not return ok.' >&2; exit 1; }
+    catalog_status=$(curl --silent --show-error --output "$tmp/catalog-health" --write-out '%{http_code}' "$packs_base/health/catalog")
+    jq -e 'type == "object" and (.refreshed_at | type == "string" and length > 0) and
+      (.stale | type == "boolean") and (.age_seconds | type == "number" and . >= 0)' "$tmp/catalog-health" >/dev/null ||
+      { echo 'Packs catalog health is invalid or missing its refresh time.' >&2; exit 1; }
+    if jq -e '.stale == true' "$tmp/catalog-health" >/dev/null; then
+      [[ "$catalog_status" == 503 ]] || { echo "Stale catalog returned HTTP $catalog_status." >&2; exit 1; }
+      echo '::warning::Packs catalog is stale.'
+    else
+      [[ "$catalog_status" == 200 ]] || { echo "Packs catalog health returned HTTP $catalog_status." >&2; exit 1; }
+    fi
     status=$(curl --silent --show-error --output "$tmp/body" --dump-header "$tmp/headers" --write-out '%{http_code}' "$packs_base/")
     [[ "$status" == 200 ]] || { echo "Packs returned HTTP $status." >&2; exit 1; }
     grep -iqE '^x-robots-tag:[[:space:]]*.*noindex' "$tmp/headers" || { echo 'Packs noindex header missing.' >&2; exit 1; }

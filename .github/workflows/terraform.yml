@@ -92,8 +92,6 @@ jobs:
           fetch-depth: 0
       # Image builds produce an artifact consumed by the apply job.
       - name: Build changed pinned images
-        env:
-          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}
         run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
       - name: Prove built Packs legacy export and docs link
         run: |
@@ -103,9 +101,10 @@ jobs:
           scratch=$(mktemp -d)
           holder=
           server=
-          trap '[[ -z "$server" ]] || docker rm -f "$server" >/dev/null 2>&1 || :; [[ -z "$holder" ]] || docker rm -f "$holder" >/dev/null 2>&1 || :; rm -rf "$scratch"' EXIT
+          postgres=
+          network="packs-proof-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          trap '[[ -z "$server" ]] || docker rm -f "$server" >/dev/null 2>&1 || :; [[ -z "$holder" ]] || docker rm -f "$holder" >/dev/null 2>&1 || :; [[ -z "$postgres" ]] || docker rm -f "$postgres" >/dev/null 2>&1 || :; docker network rm "$network" >/dev/null 2>&1 || :; rm -rf "$scratch"' EXIT
           holder=$(docker create "$image")
-          docker cp "$holder:/app/data/packs.db" "$scratch/packs.db"
           docker cp "$holder:/app/docs" "$scratch/docs"
           docker rm "$holder" >/dev/null
           holder=
@@ -120,31 +119,33 @@ jobs:
             fi
           done < "$scratch/docs/packages.txt"
           [[ -n "$module" ]] || { echo 'Packs image has no package with a built latest version.' >&2; exit 1; }
-          slug=$(python3 - "$scratch/packs.db" "$module" <<'PY'
-          import sqlite3, sys
-          db = sqlite3.connect(sys.argv[1])
-          selected = sys.argv[2]
-          for index, module in enumerate(dict.fromkeys(("github.com/iyilang/db", selected))):
-              repo = "https://" + module
-              row = db.execute("SELECT slug FROM packages WHERE repo=? OR module=? LIMIT 1", (repo, module)).fetchone()
-              if row:
-                  slug = row[0]
-                  db.execute("UPDATE packages SET module=?, license='MIT' WHERE slug=?", (module, slug))
-              else:
-                  slug = "docs-proof-" + str(index)
-                  db.execute("INSERT INTO packages (slug, name, module, repo, category, source, usage, license, distribution) SELECT ?, 'docs proof', ?, ?, slug, ?, '', 'MIT', 'GitHub' FROM categories LIMIT 1", (slug, module, repo, repo))
-              if module == selected:
-                  selected_slug = slug
-          db.commit()
-          db.close()
-          print(selected_slug)
-          PY
-          )
-          chmod 777 "$scratch"
-          chmod 666 "$scratch/packs.db"
-          server=$(docker run -d --rm -p 127.0.0.1::8080 -e PORT=8080 \
-            -e DOCS_URL=https://docs.iyi.dev -e 'DATABASE_URL=sqlite3:/proof/packs.db?foreign_keys=on' \
-            -v "$scratch:/proof" "$image")
+          docker network create "$network" >/dev/null
+          postgres=$(docker run -d --rm --network "$network" --network-alias packs-db \
+            -e POSTGRES_PASSWORD=packs-proof -e POSTGRES_DB=packs postgres:16)
+          for attempt in {1..30}; do
+            if docker exec "$postgres" pg_isready -U postgres -d packs >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          docker exec "$postgres" pg_isready -U postgres -d packs >/dev/null
+          database_url='postgres://postgres:packs-proof@packs-db:5432/packs?sslmode=disable'
+          docker run --rm --network "$network" -e "DATABASE_URL=$database_url" \
+            --entrypoint /usr/local/bin/migrate "$image" up
+          docker exec -i "$postgres" psql -v ON_ERROR_STOP=1 -U postgres -d packs -v module="$module" <<'SQL'
+          INSERT INTO packages (slug, name, module, manifest_module, repo, category, source, usage, license, distribution)
+          SELECT 'docs-proof-db', 'docs proof', 'github.com/iyilang/db', 'github.com/iyilang/db',
+                 'https://github.com/iyilang/db', slug, 'https://github.com/iyilang/db', '', 'MIT', 'GitHub'
+          FROM categories ORDER BY position LIMIT 1;
+          INSERT INTO packages (slug, name, module, manifest_module, repo, category, source, usage, license, distribution)
+          SELECT 'docs-proof-selected', 'docs proof', :'module', :'module',
+                 'https://' || :'module', slug, 'https://' || :'module', '', 'MIT', 'GitHub'
+          FROM categories WHERE :'module' <> 'github.com/iyilang/db' ORDER BY position LIMIT 1;
+          INSERT INTO catalog_state (id, refreshed_at, modules, kept) VALUES (true, now(), 2, 0);
+          SQL
+          slug=docs-proof-selected
+          [[ "$module" != github.com/iyilang/db ]] || slug=docs-proof-db
+          server=$(docker run -d --rm --network "$network" -p 127.0.0.1::8080 -e PORT=8080 \
+            -e DOCS_URL=https://docs.iyi.dev -e "DATABASE_URL=$database_url" \
+            -e PACKS_CATALOG_MAX_AGE=46800 "$image")
           address=$(docker port "$server" 8080/tcp)
           for attempt in {1..20}; do
             if curl -fsS --max-time 3 "http://$address/health" -o /dev/null; then break; fi
@@ -161,9 +162,9 @@ jobs:
           grep -Fq "href=\"/$module/" "$scratch/page"
           echo "Packs image served the db v0.5.0 export and the docs link for $module."
           docker rm -f "$server" >/dev/null
-          server=$(docker run -d --rm -p 127.0.0.1::8080 -e PORT=8080 \
+          server=$(docker run -d --rm --network "$network" -p 127.0.0.1::8080 -e PORT=8080 \
             -e DOCS_URL=https://docs.iyi.dev -e PACKS_DOCS_DIR=/proof/missing \
-            -e 'DATABASE_URL=sqlite3:/proof/packs.db?foreign_keys=on' -v "$scratch:/proof" "$image")
+            -e "DATABASE_URL=$database_url" -e PACKS_CATALOG_MAX_AGE=46800 "$image")
           address=$(docker port "$server" 8080/tcp)
           for attempt in {1..20}; do
             if curl -fsS --max-time 3 "http://$address/health" -o /dev/null; then break; fi

@@ -52,6 +52,14 @@ run "enabled_catalog" {
     error_message = "Enabled database, scheduler and catalog job must all be planned."
   }
   assert {
+    condition = (
+      one(one(one(google_cloud_run_v2_job.jobs["iyi-packs-catalog"].template).template).volumes).name == "cloudsql" &&
+      one(one(one(one(google_cloud_run_v2_job.jobs["iyi-packs-catalog"].template).template).containers).volume_mounts).name == "cloudsql" &&
+      one(one(one(one(google_cloud_run_v2_job.jobs["iyi-packs-catalog"].template).template).containers).volume_mounts).mount_path == "/cloudsql"
+    )
+    error_message = "The job must use the reserved Cloud SQL volume name and mount path."
+  }
+  assert {
     condition = google_cloud_scheduler_job.packs_catalog[0].schedule == "17 */6 * * *" && google_cloud_scheduler_job.packs_catalog[0].paused == false
     error_message = "The scheduler must use the approved cadence and be unpaused."
   }
@@ -86,3 +94,50 @@ run "enabled_catalog" {
         if not any(scheduler in line and dependency in line and ' -> ' in line for line in lines):
             raise AssertionError(f"scheduler dependency missing: {dependency}")
     print("Enabled Terraform plan passes the plan gate; Scheduler job/database dependency edges passed.")
+
+    (temp / "deploy/packs.json").write_text(json.dumps({"database_provision": True, "database_ready": True, "catalog_paused": False}))
+    (temp / "deploy/newsletter.json").write_text(json.dumps({"database_provision": True, "database_ready": True}))
+    (tests / "packs_services.tftest.hcl").write_text('''
+mock_provider "google" {}
+mock_provider "google-beta" {}
+variables {
+  docs_accounts_ready = true
+  service_images = {
+    iyi-packs-catalog = "example.test/packs-catalog:approved"
+    iyi-packs = "example.test/packs:approved"
+    iyi-newsletter = "example.test/newsletter:approved"
+  }
+}
+run "service_mounts" {
+  command = plan
+  override_data {
+    target = data.google_service_account.runtime["iyi-packs"]
+    values = { email = "iyi-packs@iyi-lang.iam.gserviceaccount.com" }
+  }
+  override_data {
+    target = data.google_service_account.runtime["iyi-packs-catalog"]
+    values = { email = "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com" }
+  }
+  assert {
+    condition = alltrue([
+      for name in ["iyi-packs", "iyi-newsletter"] :
+      one(one(google_cloud_run_v2_service.services[name].template).volumes).name == "cloudsql" &&
+      one(one(one(google_cloud_run_v2_service.services[name].template).containers).volume_mounts).name == "cloudsql" &&
+      one(one(one(google_cloud_run_v2_service.services[name].template).containers).volume_mounts).mount_path == "/cloudsql"
+    ])
+    error_message = "Both services must use the reserved Cloud SQL volume name and mount path."
+  }
+}
+''')
+    result = subprocess.run(["terraform", f"-chdir={tf}", "test", "-filter=tests/packs_services.tftest.hcl", "-json", "-verbose", "-no-color"],
+                            check=True, env=env, capture_output=True, text=True)
+    events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+    service_plans = [event["test_plan"] for event in events if event.get("type") == "test_plan" and event.get("@testrun") == "service_mounts"]
+    if len(service_plans) != 1:
+        raise AssertionError("service mount mock plan missing")
+    errors = gate.check(service_plans[0], database_provision=True, database_ready=True, docs_public=False,
+                        packs_flags={"database_provision": True, "database_ready": True, "catalog_paused": False},
+                        packs_image="example.test/packs-catalog:approved")
+    if errors:
+        raise AssertionError(("service mount Terraform plan refused", errors))
+    print("Packs and newsletter service mounts use cloudsql and pass the plan gate.")

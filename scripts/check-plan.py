@@ -735,7 +735,9 @@ def packs_scheduler_errors(resource, change, after, flags):
             "time zone": after.get("time_zone") == "Etc/UTC",
             "pause flag": type(after.get("paused")) is bool and after["paused"] is flags["catalog_paused"],
             "schedule": after.get("schedule") == "17 */6 * * *",
-            "deadline": after.get("attempt_deadline") == "180s",
+            # The Google provider suppresses 180s against an empty value. For an
+            # HTTP target, Cloud Scheduler's omitted deadline is exactly 180s.
+            "deadline": after.get("attempt_deadline") in (None, "", "180s"),
             "retry count": len(after.get("retry_config", [])) == 1 and type(after["retry_config"][0].get("retry_count")) is int and after["retry_config"][0]["retry_count"] == 1,
             "URI": target.get("uri") == "https://run.googleapis.com/v2/projects/iyi-lang/locations/us-central1/jobs/iyi-packs-catalog:run",
             "method": target.get("http_method") == "POST",

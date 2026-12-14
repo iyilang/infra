@@ -580,7 +580,9 @@ def packs_run_errors(resource, change, after, flags):
         return ["packs secret used outside its intended runtime"] if contains_packs_secret(after) else []
     try:
         if job:
-            if not is_job or name != "iyi-packs-catalog" or address != 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]' or not flags["database_provision"]:
+            if (not is_job or name != "iyi-packs-catalog" or address != 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]' or
+                    not flags["database_provision"] or after.get("project") != "iyi-lang" or
+                    after.get("location") != "us-central1"):
                 raise ValueError()
             template = after["template"][0]["template"][0]
             if template.get("service_account") != "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com":
@@ -599,6 +601,13 @@ def packs_run_errors(resource, change, after, flags):
         container = containers[0]
         env = container.get("env") or []
         entries = [item for item in env if item.get("name") in expected or contains_packs_secret(item)]
+        # Scrub only the admitted environment entries, then inspect the entire
+        # resource so a secret cannot be smuggled into another field.
+        remainder = copy.deepcopy(after)
+        remainder_template = remainder["template"][0]["template"][0] if job else remainder["template"][0]
+        remainder_template["containers"][0]["env"] = [item for item in env if item not in entries]
+        if contains_packs_secret(remainder):
+            raise ValueError()
         if attached:
             if len(entries) != len(expected):
                 raise ValueError()

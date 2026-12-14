@@ -43,10 +43,12 @@ volume = [{"name": "cloud-sql", "cloud_sql_instance": [{"instances": ["iyi-lang:
 mount = [{"name": "cloud-sql", "mount_path": "/cloudsql"}]
 runtime = {"service_account": "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com", "volumes": volume,
            "containers": [{"volume_mounts": mount, "env": [secret("DATABASE_URL", "iyi-packs-writer-database-url"), secret("GITHUB_TOKEN", "iyi-packs-github-token")]}]}
-job = plan("google_cloud_run_v2_job", 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]', {"name": "iyi-packs-catalog", "template": [{"template": [runtime]}]})
+job = plan("google_cloud_run_v2_job", 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]', {"name": "iyi-packs-catalog", "project": "iyi-lang", "location": "us-central1", "template": [{"template": [runtime]}]})
 assert not check(job) and check(job, off)
 prefix = ("template", 0, "template", 0)
-reject_changes(job, [(prefix + ("service_account",), "other"),
+reject_changes(job, [(("project",), "other"), (("location",), "other"),
+                     (("labels",), {"leak": "iyi-packs-github-token"}),
+                     (prefix + ("service_account",), "other"),
                      (prefix + ("volumes", 0, "cloud_sql_instance", 0, "instances"), ["other"]),
                      (prefix + ("containers", 0, "volume_mounts", 0, "mount_path"), "/other"),
                      (prefix + ("containers", 0, "env", 0, "value_source", 0, "secret_key_ref", 0, "secret"), "other"),

@@ -601,13 +601,17 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
                 raise ValueError("job identity")
             outer = after["template"][0]
             template = outer["template"][0]
-            if (outer.get("task_count") != 1 or type(outer.get("task_count")) is not int or
-                    outer.get("parallelism") != 1 or type(outer.get("parallelism")) is not int or
-                    outer.get("delay_execution") not in (None, "") or
-                    template.get("timeout") != "1800s" or type(template.get("max_retries")) is not int or
-                    template["max_retries"] != 1 or
-                    any(after.get(field) not in (None, "") for field in ("run_execution_token", "start_execution_token"))):
-                raise ValueError("job execution limits")
+            limits = {
+                "task count": type(outer.get("task_count")) is int and outer["task_count"] == 1,
+                "parallelism": type(outer.get("parallelism")) is int and outer["parallelism"] == 1,
+                "delay": outer.get("delay_execution") in (None, ""),
+                "timeout": template.get("timeout") == "1800s",
+                "retries": type(template.get("max_retries")) is int and template["max_retries"] == 1,
+                "execution token": all(after.get(field) in (None, "") for field in ("run_execution_token", "start_execution_token")),
+            }
+            failed = [key for key, value in limits.items() if not value]
+            if failed:
+                raise ValueError("job execution limits: " + ", ".join(failed))
             unknown = change.get("after_unknown") or {}
             if (not isinstance(unknown, dict) or any(unknown_at(unknown, field)
                     for field in ("run_execution_token", "start_execution_token")) or

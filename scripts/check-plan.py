@@ -598,7 +598,7 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
             if (not is_job or name != "iyi-packs-catalog" or address != 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]' or
                     not flags["database_provision"] or after.get("project") != "iyi-lang" or
                     after.get("location") != "us-central1"):
-                raise ValueError()
+                raise ValueError("job identity")
             outer = after["template"][0]
             template = outer["template"][0]
             if (outer.get("task_count") != 1 or type(outer.get("task_count")) is not int or
@@ -607,35 +607,35 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
                     template.get("timeout") != "1800s" or type(template.get("max_retries")) is not int or
                     template["max_retries"] != 1 or
                     any(after.get(field) not in (None, "") for field in ("run_execution_token", "start_execution_token"))):
-                raise ValueError()
+                raise ValueError("job execution limits")
             unknown = change.get("after_unknown") or {}
             if (not isinstance(unknown, dict) or any(unknown_at(unknown, field)
                     for field in ("run_execution_token", "start_execution_token")) or
                     any(unknown_at(unknown, "template", 0, field) for field in ("task_count", "parallelism", "delay_execution")) or
                     any(unknown_at(unknown, "template", 0, "template", 0, field)
                         for field in ("timeout", "max_retries"))):
-                raise ValueError()
+                raise ValueError("unknown job execution limits")
             if template.get("service_account") != "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com":
-                raise ValueError()
+                raise ValueError("job service account")
             expected = {"DATABASE_URL": "iyi-packs-writer-database-url", "GITHUB_TOKEN": "iyi-packs-github-token"}
             attached = True
         else:
             if is_job or name != "iyi-packs" or address != 'google_cloud_run_v2_service.services["iyi-packs"]':
-                raise ValueError()
+                raise ValueError("service identity")
             template = after["template"][0]
             expected = {"DATABASE_URL": "iyi-packs-reader-database-url"}
             attached = flags["database_ready"]
             if attached and template.get("service_account") != "iyi-packs@iyi-lang.iam.gserviceaccount.com":
-                raise ValueError()
+                raise ValueError("reader service account")
         containers = template["containers"]
         if not isinstance(containers, list) or len(containers) != 1:
-            raise ValueError()
+            raise ValueError("container count")
         container = containers[0]
         env = container.get("env") or []
         if job:
             if (not isinstance(approved_image, str) or not approved_image or container.get("image") != approved_image or
                     container.get("command") not in (None, []) or container.get("args") not in (None, [])):
-                raise ValueError()
+                raise ValueError("job image or command")
             expected_plain = {
                 "PACKS_REQUIRE_TOKEN": "1",
                 "PACKS_MIN_MODULES": str(catalog_config["min_modules"]),
@@ -643,11 +643,11 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
                 "PACKS_REQUIRED_READMES": ",".join(catalog_config["required_readmes"]),
             }
             if len(env) != len(expected) + len(expected_plain):
-                raise ValueError()
+                raise ValueError("job environment count")
             for key, value in expected_plain.items():
                 matches = [entry for entry in env if entry.get("name") == key]
                 if len(matches) != 1 or matches[0].get("value") != value or matches[0].get("value_source") not in (None, []):
-                    raise ValueError()
+                    raise ValueError("job environment values")
         entries = [item for item in env if item.get("name") in expected or contains_packs_secret(item)]
         # Scrub only the admitted environment entries, then inspect the entire
         # resource so a secret cannot be smuggled into another field.
@@ -655,28 +655,28 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
         remainder_template = remainder["template"][0]["template"][0] if job else remainder["template"][0]
         remainder_template["containers"][0]["env"] = [item for item in env if item not in entries]
         if contains_packs_secret(remainder):
-            raise ValueError()
+            raise ValueError("unexpected secret reference")
         if attached:
             if len(entries) != len(expected):
-                raise ValueError()
+                raise ValueError("secret entry count")
             for key, secret in expected.items():
                 matches = [e for e in entries if e.get("name") == key]
                 if len(matches) != 1 or matches[0].get("value") not in (None, ""):
-                    raise ValueError()
+                    raise ValueError("secret entry value")
                 sources = matches[0]["value_source"]
                 if len(sources) != 1 or set(sources[0]) != {"secret_key_ref"} or len(sources[0]["secret_key_ref"]) != 1:
-                    raise ValueError()
+                    raise ValueError("secret source shape")
                 ref = sources[0]["secret_key_ref"][0]
                 if ref.get("secret") != secret or ref.get("version") != "latest":
-                    raise ValueError()
+                    raise ValueError("secret reference")
             volumes = template.get("volumes") or []
             mounts = container.get("volume_mounts") or []
             if len(volumes) != 1 or volumes[0].get("name") != "cloudsql" or volumes[0]["cloud_sql_instance"][0]["instances"] != ["iyi-lang:us-central1:iyi-newsletter"]:
-                raise ValueError()
+                raise ValueError("Cloud SQL volume")
             if len(mounts) != 1 or mounts[0].get("name") != "cloudsql" or mounts[0].get("mount_path") != "/cloudsql":
-                raise ValueError()
+                raise ValueError("Cloud SQL mount")
         elif entries or template.get("volumes") or container.get("volume_mounts"):
-            raise ValueError()
+            raise ValueError("disabled reader wiring")
         # The selected safety fields must be known at plan time.
         unknown = change.get("after_unknown") or {}
         if not isinstance(unknown, dict):
@@ -695,7 +695,7 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
                 else:
                     masked_template = {}
             if unknown_at(masked_template, "service_account") or unknown_at(masked_template, "volumes"):
-                raise ValueError()
+                raise ValueError("unknown service account or volume")
             masked_containers = masked_template.get("containers")
             if masked_containers not in (None, False, []):
                 if not isinstance(masked_containers, list) or len(masked_containers) != 1 or not isinstance(masked_containers[0], dict):
@@ -703,19 +703,21 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
                 masked = masked_containers[0]
                 if (unknown_at(masked, "volume_mounts") or
                         (job and any(unknown_at(masked, field) for field in ("image", "args", "command")))):
-                    raise ValueError()
+                    raise ValueError("unknown mounts or job command")
                 masked_env = masked.get("env")
                 if masked_env not in (None, False, []):
                     if not isinstance(masked_env, list) or len(masked_env) != len(env):
-                        raise ValueError()
+                        raise ValueError("unknown environment shape")
                     for entry, mask_entry in zip(env, masked_env):
                         if (not isinstance(mask_entry, dict) or
                                 mask_entry.get("name") not in (None, False) or
                                 unknown_at(mask_entry, "value_source") or
                                 ((job or entry.get("name") in expected) and mask_entry.get("value") not in (None, False))):
-                            raise ValueError()
-    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
-        errors.append("invalid packs runtime or secret wiring")
+                            raise ValueError("unknown environment value or source")
+    except ValueError as exc:
+        errors.append(f"invalid packs runtime or secret wiring: {'job' if job else 'service'}: {exc}")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        errors.append(f"invalid packs runtime or secret wiring: {'job' if job else 'service'}: malformed template")
     return errors
 
 

@@ -88,6 +88,21 @@ for unknown in ({"run_execution_token": True}, {"template": [{"parallelism": Tru
     candidate = copy.deepcopy(base)
     candidate["resource_changes"][0]["change"]["after_unknown"] = unknown
     assert check(candidate), unknown
+# Provider plans may leave an unrelated Hosting URL unresolved, while the
+# reader identity, mount and secret reference must remain known.
+candidate = copy.deepcopy(base)
+service_change = candidate["resource_changes"][3]["change"]
+service_change["after"]["template"][0]["containers"][0]["env"].append({"name": "PACKS_URL"})
+service_change["after_unknown"] = {"template": [{"volumes": [{"cloud_sql_instance": [{"instances": [False]}]}],
+    "containers": [{"env": [{"value_source": [{"secret_key_ref": [{}]}]}, {"value": True}],
+                    "volume_mounts": [{}]}]}]}
+assert not check(candidate), check(candidate)
+for mask in ({"template": [{"service_account": True}]},
+             {"template": [{"volumes": True}]},
+             {"template": [{"containers": [{"env": [{"value_source": True}]}]}]}):
+    candidate = copy.deepcopy(base)
+    candidate["resource_changes"][3]["change"]["after_unknown"] = mask
+    assert check(candidate), mask
 mutate(3, ("template", 0, "service_account"), "evil@example")
 mutate(3, ("template", 0, "volumes", 0, "name"), "cloud-sql")
 mutate(3, ("template", 0, "containers", 0, "volume_mounts", 0, "name"), "cloud-sql")

@@ -15,6 +15,11 @@ the website image. Cloud Scheduler runs the catalog job at 00:17, 06:17,
 12:17, and 18:17 UTC. Wait for a successful job execution before setting
 `database_ready` and switching the website image. The reader credential is
 created with the `packs_read` database role only after a successful execution.
+The apply provisions that credential after the plan gate and before deploying
+the website revision. Its image builds without catalog data or a GitHub token.
+The deployed `/health/catalog` response includes `refreshed_at` and reports
+staleness with HTTP 503. Smoke warns on a stale catalog and fails if the refresh
+time is missing or the health response is invalid.
 
 Pause the scheduled job by setting `catalog_paused` to true. To undo the website
 cutover, revert its image and reader flag changes through CI. For later schema

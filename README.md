@@ -5,11 +5,10 @@ probe. The configuration describes intended resources, not deployed services.
 
 ## Packs catalog
 
-`deploy/packs.json` keeps database provisioning and reader wiring disabled by default.
-Once the shared Cloud SQL instance and bootstrap permissions are in place, the
-catalog runs as a scheduled Cloud Run job with a separate image and identity.
-The website remains on its existing catalog until the reader flag is enabled.
-See [cutover](docs/CUTOVER.md) for ordering and rollback.
+The catalog runs as a scheduled Cloud Run job with a separate image and identity.
+The website reads the shared Cloud SQL database using its reader credential.
+`/health/catalog` reports the last refresh and whether it is stale. See
+[cutover](docs/CUTOVER.md) for ordering and rollback.
 
 ## CI
 

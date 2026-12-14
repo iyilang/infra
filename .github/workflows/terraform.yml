@@ -139,7 +139,8 @@ jobs:
           SELECT 'docs-proof-selected', 'docs proof', :'module', :'module',
                  'https://' || :'module', slug, 'https://' || :'module', '', 'MIT', 'GitHub'
           FROM categories WHERE :'module' <> 'github.com/iyilang/db' ORDER BY position LIMIT 1;
-          INSERT INTO catalog_state (id, refreshed_at, modules, kept) VALUES (true, now(), 2, 0);
+          INSERT INTO catalog_state (id, refreshed_at, modules, kept)
+          SELECT true, now(), count(*), 0 FROM packages WHERE distribution = 'GitHub';
           SQL
           slug=docs-proof-selected
           [[ "$module" != github.com/iyilang/db ]] || slug=docs-proof-db

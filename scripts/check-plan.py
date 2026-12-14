@@ -650,8 +650,18 @@ def packs_run_errors(resource, change, after, flags):
                 if not isinstance(masked_containers, list) or len(masked_containers) != 1 or not isinstance(masked_containers[0], dict):
                     raise ValueError()
                 masked = masked_containers[0]
-                if masked.get("env") not in (None, False, []) or masked.get("volume_mounts") not in (None, False, []):
+                if masked.get("volume_mounts") not in (None, False, []):
                     raise ValueError()
+                masked_env = masked.get("env")
+                if masked_env not in (None, False, []):
+                    if not isinstance(masked_env, list) or len(masked_env) != len(env):
+                        raise ValueError()
+                    for entry, mask_entry in zip(env, masked_env):
+                        if (not isinstance(mask_entry, dict) or
+                                mask_entry.get("name") not in (None, False) or
+                                mask_entry.get("value_source") not in (None, False, []) or
+                                (entry.get("name") in expected and mask_entry.get("value") not in (None, False))):
+                            raise ValueError()
     except (KeyError, IndexError, TypeError, AttributeError, ValueError):
         errors.append("invalid packs runtime or secret wiring")
     return errors

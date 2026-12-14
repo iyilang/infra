@@ -57,6 +57,12 @@ reject_changes(job, [(("project",), "other"), (("location",), "other"),
 candidate = copy.deepcopy(job)
 candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{"template": [{"volumes": True}]}]}
 assert check(candidate)
+candidate = copy.deepcopy(job)
+candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{"template": [{"containers": [{"env": [{"name": True}, {}]}]}]}]}
+assert check(candidate)
+candidate = copy.deepcopy(job)
+candidate["resource_changes"][0]["change"]["after_unknown"] = {"template": [{"template": [{"containers": [{"env": [{"value_source": True}, {}]}]}]}]}
+assert check(candidate)
 website = plan("google_cloud_run_v2_service", 'google_cloud_run_v2_service.services["iyi-packs"]', {"name": "iyi-packs", "template": [{"volumes": volume, "containers": [{"volume_mounts": mount, "env": [secret("DATABASE_URL", "iyi-packs-reader-database-url")]}]}]})
 assert not check(website)
 assert check(website, {**flags, "database_ready": False})

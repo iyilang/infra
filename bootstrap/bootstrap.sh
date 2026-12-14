@@ -16,6 +16,9 @@ SUM_BUCKET=iyi-iyi-lang-sum-staging-objects
 SECRET=iyi-sum-staging-signing-key
 NEWSLETTER_SECRET=iyi-newsletter-resend-api-key
 NEWSLETTER_DATABASE_SECRET=iyi-newsletter-database-url
+PACKS_WRITER_SECRET=iyi-packs-writer-database-url
+PACKS_READER_SECRET=iyi-packs-reader-database-url
+PACKS_TOKEN_SECRET=iyi-packs-github-token
 NEWSLETTER_INSTANCE=iyi-newsletter
 REGISTRY=iyi
 BUDGET_NAME='iyi-lang monthly alert'
@@ -41,10 +44,10 @@ RECOVERY_ROLE_NAME="projects/${PROJECT}/roles/${RECOVERY_ROLE}"
 RECOVERY_SERVICE=iyi-try-runner
 RECOVERY_ACTION=
 BILLING_SET=0
-APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update,cloudsql.instances.create,cloudsql.instances.get,cloudsql.databases.create,cloudsql.databases.get,cloudsql.databases.list,cloudsql.databases.update,cloudsql.users.create,cloudsql.users.list'
+APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update,cloudsql.instances.create,cloudsql.instances.get,cloudsql.databases.create,cloudsql.databases.get,cloudsql.databases.list,cloudsql.databases.update,cloudsql.users.create,cloudsql.users.list,cloudscheduler.jobs.create,cloudscheduler.jobs.get,cloudscheduler.jobs.list,cloudscheduler.jobs.update,cloudscheduler.jobs.pause,cloudscheduler.jobs.enable,monitoring.alertPolicies.create,monitoring.alertPolicies.get,monitoring.alertPolicies.list,monitoring.alertPolicies.update,monitoring.uptimeCheckConfigs.create,monitoring.uptimeCheckConfigs.get,monitoring.uptimeCheckConfigs.list,monitoring.uptimeCheckConfigs.update,monitoring.notificationChannels.create,monitoring.notificationChannels.get,monitoring.notificationChannels.list,monitoring.notificationChannels.update'
 PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list'
-RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-newsletter iyi-try iyi-try-runner iyi-guides iyi-docs)
-APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com cloudbilling.googleapis.com sqladmin.googleapis.com)
+RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-packs-catalog iyi-newsletter iyi-try iyi-try-runner iyi-guides iyi-docs)
+APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com cloudbilling.googleapis.com sqladmin.googleapis.com cloudscheduler.googleapis.com)
 MODE=check
 MODE_SET=0
 ACTIVATE_REGISTRY_CLEANUP=0
@@ -553,7 +556,7 @@ runtime_project_preflight() {
   local -a runtime_members=()
   if [[ "$MODE" == dry-run ]]; then
     print_read_command gcloud projects get-iam-policy "$PROJECT" --format=json
-    echo 'Effective preflight: runtime accounts have no project grants except the instance-scoped newsletter Cloud SQL client grant.'
+    echo 'Effective preflight: runtime project grants are limited to the instance-scoped Cloud SQL clients and the catalog job invoker.'
     return 0
   fi
   for name in "${RUNTIME_ACCOUNTS[@]}"; do runtime_members+=("serviceAccount:${name}@${PROJECT}.iam.gserviceaccount.com"); done
@@ -566,10 +569,14 @@ runtime_project_preflight() {
   require_iam_policy "project IAM policy on ${PROJECT}" "$policy" || exit 1
   if ! jq -e --argjson members "$members" \
     --arg newsletter "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" \
+    --arg packs "serviceAccount:iyi-packs@${PROJECT}.iam.gserviceaccount.com" \
+    --arg catalog "serviceAccount:iyi-packs-catalog@${PROJECT}.iam.gserviceaccount.com" \
     --arg expression "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
+    --arg job_expression "resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/iyi-packs-catalog')" \
     'all(.bindings[]?; . as $binding | all(.members[]?; . as $member |
        (($members | index($member)) == null) or
-       ($member == $newsletter and $binding.role == "roles/cloudsql.client" and $binding.condition.expression == $expression)))' \
+       (($member == $newsletter or $member == $packs or $member == $catalog) and $binding.role == "roles/cloudsql.client" and $binding.condition.expression == $expression) or
+       ($member == $catalog and $binding.role == "roles/run.invoker" and $binding.condition.expression == $job_expression)))' \
     <<<"$policy" >/dev/null; then
     drift "project ${PROJECT} grants a project role to a runtime account; refusing adoption. Review and remove the grant by hand."
   fi
@@ -957,6 +964,29 @@ if ((database_secret_present)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; t
   fi
 fi
 
+for packs_secret in "$PACKS_WRITER_SECRET" "$PACKS_READER_SECRET" "$PACKS_TOKEN_SECRET"; do
+  ensure_resource "packs secret ${packs_secret}" \
+    gcloud secrets describe "$packs_secret" --project="$PROJECT" --format=json -- \
+    gcloud secrets create "$packs_secret" --project="$PROJECT" --replication-policy=automatic --labels="$OWNER_LABELS"
+  if ((PRESENT)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; then
+    if ! jq -e '.labels.stack == "iyi" and .labels.managed_by == "iyi_infra"' <<<"$DESCRIPTION" >/dev/null; then
+      drift "packs secret ${packs_secret} lacks the ownership labels; refusing adoption"
+      PRESENT=0
+    fi
+  fi
+  if ((PRESENT)); then
+    secret_binding "$packs_secret" "$DEPLOYER_MEMBER" roles/secretmanager.viewer
+    if [[ "$packs_secret" != "$PACKS_TOKEN_SECRET" ]]; then
+      secret_binding "$packs_secret" "$DEPLOYER_MEMBER" roles/secretmanager.secretVersionAdder
+    fi
+    if [[ "$packs_secret" == "$PACKS_READER_SECRET" ]]; then
+      secret_binding "$packs_secret" "serviceAccount:iyi-packs@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
+    else
+      secret_binding "$packs_secret" "serviceAccount:iyi-packs-catalog@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
+    fi
+  fi
+done
+
 ensure_role "$APPLY_ROLE" "$APPLY_PERMISSIONS"
 ensure_role "$PLAN_ROLE" "$PLAN_PERMISSIONS"
 ensure_role "$BUCKET_READ_ROLE" 'storage.buckets.get'
@@ -983,6 +1013,19 @@ ensure_binding "project ${PROJECT}" "serviceAccount:iyi-newsletter@${PROJECT}.ia
   gcloud projects add-iam-policy-binding "$PROJECT" \
     "--condition=title=newsletter-sql,expression=resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
 
+
+for name in iyi-packs iyi-packs-catalog; do
+  ensure_binding "project ${PROJECT}" "serviceAccount:${name}@${PROJECT}.iam.gserviceaccount.com" roles/cloudsql.client \
+    "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
+    gcloud projects get-iam-policy "$PROJECT" --format=json -- \
+    gcloud projects add-iam-policy-binding "$PROJECT" \
+      "--condition=title=packs-sql,expression=resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
+done
+ensure_binding "project ${PROJECT}" "serviceAccount:iyi-packs-catalog@${PROJECT}.iam.gserviceaccount.com" roles/run.invoker \
+  "resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/iyi-packs-catalog')" \
+  gcloud projects get-iam-policy "$PROJECT" --format=json -- \
+  gcloud projects add-iam-policy-binding "$PROJECT" \
+    "--condition=title=packs-catalog-invoker,expression=resource.service == 'run.googleapis.com' && resource.name.endsWith('/jobs/iyi-packs-catalog')"
 
 if ((state_present)); then
   bucket_binding "$STATE_BUCKET" "$DEPLOYER_MEMBER" roles/storage.objectAdmin

@@ -47,6 +47,12 @@ def mutate(index, path, value):
     target[path[-1]] = value
     assert check(candidate), (index, path, value)
 assert not check(base), check(base)
+# Existing Cloud Run jobs report the optional boolean delay_execution as false.
+candidate = copy.deepcopy(base)
+candidate["resource_changes"][0]["change"]["after"]["template"][0]["delay_execution"] = False
+assert not check(candidate), check(candidate)
+candidate["resource_changes"][0]["change"]["after"]["template"][0]["delay_execution"] = True
+assert check(candidate), "delayed execution must be rejected"
 assert check(base, off) and check(base, flags, False) and check(base, flags, True, None)
 for bad in ({"database_provision": False, "database_ready": True, "catalog_paused": False},
             {"database_provision": 1, "database_ready": False, "catalog_paused": False},
@@ -83,6 +89,7 @@ for path, value in [(("run_execution_token",), "go"), (("start_execution_token",
                     (c + ("env", 1, "value_source", 0, "secret_key_ref", 0, "version"), "1")]:
     mutate(0, path, value)
 for unknown in ({"run_execution_token": True}, {"template": [{"parallelism": True}]},
+                {"template": [{"delay_execution": True}]},
                 {"template": [{"template": [{"service_account": True}]}]},
                 {"template": [{"template": [{"containers": [{"image": True}]}]}]}):
     candidate = copy.deepcopy(base)

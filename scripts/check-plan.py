@@ -604,7 +604,7 @@ def packs_run_errors(resource, change, after, flags, approved_image, catalog_con
             limits = {
                 "task count": type(outer.get("task_count")) is int and outer["task_count"] == 1,
                 "parallelism": type(outer.get("parallelism")) is int and outer["parallelism"] == 1,
-                "delay": outer.get("delay_execution") in (None, ""),
+                "delay": outer.get("delay_execution") is False or outer.get("delay_execution") in (None, ""),
                 "timeout": template.get("timeout") == "1800s",
                 "retries": type(template.get("max_retries")) is int and template["max_retries"] == 1,
                 "execution token": all(after.get(field) in (None, "") for field in ("run_execution_token", "start_execution_token")),

@@ -10,6 +10,7 @@ from pathlib import Path
 
 ALLOWED = {
     "google_cloud_run_v2_job",
+    "google_cloud_scheduler_job",
     "google_cloud_run_v2_service",
     "google_cloud_run_v2_service_iam_member",
     "google_firebase_hosting_custom_domain",
@@ -22,6 +23,7 @@ ALLOWED = {
 SERVICES = {
     "run.googleapis.com",
     "sqladmin.googleapis.com",
+    "cloudscheduler.googleapis.com",
 }
 
 CUSTOM_DOMAINS = {
@@ -555,8 +557,197 @@ def docs_resource_errors(plan, changes, approved_image):
     return []
 
 
+PACKS_SECRETS = {"iyi-packs-writer-database-url", "iyi-packs-reader-database-url", "iyi-packs-github-token"}
+
+
+def contains_packs_secret(value):
+    if isinstance(value, str):
+        return any(secret in value for secret in PACKS_SECRETS)
+    if isinstance(value, dict):
+        return any(contains_packs_secret(v) for v in value.values())
+    if isinstance(value, list):
+        return any(contains_packs_secret(v) for v in value)
+    return False
+
+
+def packs_run_errors(resource, change, after, flags, approved_image, catalog_config):
+    errors = []
+    address, name = resource.get("address"), after.get("name")
+    is_job = resource.get("type") == "google_cloud_run_v2_job"
+    job = name == "iyi-packs-catalog" or address == 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]'
+    site = name == "iyi-packs" or address == 'google_cloud_run_v2_service.services["iyi-packs"]'
+    if not job and not site:
+        if contains_packs_secret(after):
+            return ["packs secret used outside its intended runtime"]
+        try:
+            template = after["template"][0]
+            mask = (change.get("after_unknown") or {}).get("template") or [{}]
+            if is_job:
+                template = template["template"][0]
+                mask = (mask[0].get("template") or [{}])
+            identity = template.get("service_account")
+            if (not isinstance(identity, str) or not identity or
+                    identity == "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com" or
+                    mask[0].get("service_account") not in (None, False)):
+                return ["unexpected or unknown Cloud Run identity"]
+        except (KeyError, IndexError, TypeError, AttributeError):
+            return ["unexpected or unknown Cloud Run identity"]
+        return []
+    try:
+        if job:
+            if (not is_job or name != "iyi-packs-catalog" or address != 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]' or
+                    not flags["database_provision"] or after.get("project") != "iyi-lang" or
+                    after.get("location") != "us-central1"):
+                raise ValueError()
+            outer = after["template"][0]
+            template = outer["template"][0]
+            if (outer.get("task_count") != 1 or type(outer.get("task_count")) is not int or
+                    outer.get("parallelism") != 1 or type(outer.get("parallelism")) is not int or
+                    outer.get("delay_execution") not in (None, "") or
+                    template.get("timeout") != "1800s" or type(template.get("max_retries")) is not int or
+                    template["max_retries"] != 1 or
+                    any(after.get(field) not in (None, "") for field in ("run_execution_token", "start_execution_token"))):
+                raise ValueError()
+            unknown = change.get("after_unknown") or {}
+            if (not isinstance(unknown, dict) or any(unknown_at(unknown, field)
+                    for field in ("run_execution_token", "start_execution_token")) or
+                    any(unknown_at(unknown, "template", 0, field) for field in ("task_count", "parallelism", "delay_execution")) or
+                    any(unknown_at(unknown, "template", 0, "template", 0, field)
+                        for field in ("timeout", "max_retries"))):
+                raise ValueError()
+            if template.get("service_account") != "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com":
+                raise ValueError()
+            expected = {"DATABASE_URL": "iyi-packs-writer-database-url", "GITHUB_TOKEN": "iyi-packs-github-token"}
+            attached = True
+        else:
+            if is_job or name != "iyi-packs" or address != 'google_cloud_run_v2_service.services["iyi-packs"]':
+                raise ValueError()
+            template = after["template"][0]
+            expected = {"DATABASE_URL": "iyi-packs-reader-database-url"}
+            attached = flags["database_ready"]
+            if attached and template.get("service_account") != "iyi-packs@iyi-lang.iam.gserviceaccount.com":
+                raise ValueError()
+        containers = template["containers"]
+        if not isinstance(containers, list) or len(containers) != 1:
+            raise ValueError()
+        container = containers[0]
+        env = container.get("env") or []
+        if job:
+            if (not isinstance(approved_image, str) or not approved_image or container.get("image") != approved_image or
+                    container.get("command") not in (None, []) or container.get("args") not in (None, [])):
+                raise ValueError()
+            expected_plain = {
+                "PACKS_REQUIRE_TOKEN": "1",
+                "PACKS_MIN_MODULES": str(catalog_config["min_modules"]),
+                "PACKS_REQUIRED_MODULES": ",".join(catalog_config["required_modules"]),
+                "PACKS_REQUIRED_READMES": ",".join(catalog_config["required_readmes"]),
+            }
+            if len(env) != len(expected) + len(expected_plain):
+                raise ValueError()
+            for key, value in expected_plain.items():
+                matches = [entry for entry in env if entry.get("name") == key]
+                if len(matches) != 1 or matches[0].get("value") != value or matches[0].get("value_source") not in (None, []):
+                    raise ValueError()
+        entries = [item for item in env if item.get("name") in expected or contains_packs_secret(item)]
+        # Scrub only the admitted environment entries, then inspect the entire
+        # resource so a secret cannot be smuggled into another field.
+        remainder = copy.deepcopy(after)
+        remainder_template = remainder["template"][0]["template"][0] if job else remainder["template"][0]
+        remainder_template["containers"][0]["env"] = [item for item in env if item not in entries]
+        if contains_packs_secret(remainder):
+            raise ValueError()
+        if attached:
+            if len(entries) != len(expected):
+                raise ValueError()
+            for key, secret in expected.items():
+                matches = [e for e in entries if e.get("name") == key]
+                if len(matches) != 1 or matches[0].get("value") not in (None, ""):
+                    raise ValueError()
+                sources = matches[0]["value_source"]
+                if len(sources) != 1 or set(sources[0]) != {"secret_key_ref"} or len(sources[0]["secret_key_ref"]) != 1:
+                    raise ValueError()
+                ref = sources[0]["secret_key_ref"][0]
+                if ref.get("secret") != secret or ref.get("version") != "latest":
+                    raise ValueError()
+            volumes = template.get("volumes") or []
+            mounts = container.get("volume_mounts") or []
+            if len(volumes) != 1 or volumes[0].get("name") != "cloud-sql" or volumes[0]["cloud_sql_instance"][0]["instances"] != ["iyi-lang:us-central1:iyi-newsletter"]:
+                raise ValueError()
+            if len(mounts) != 1 or mounts[0].get("name") != "cloud-sql" or mounts[0].get("mount_path") != "/cloudsql":
+                raise ValueError()
+        elif entries or template.get("volumes") or container.get("volume_mounts"):
+            raise ValueError()
+        # The selected safety fields must be known at plan time.
+        unknown = change.get("after_unknown") or {}
+        if not isinstance(unknown, dict):
+            raise ValueError()
+        mask = unknown.get("template")
+        if mask not in (None, False, []):
+            if not isinstance(mask, list) or len(mask) != 1 or not isinstance(mask[0], dict):
+                raise ValueError()
+            masked_template = mask[0]
+            if job:
+                nested = masked_template.get("template")
+                if nested not in (None, False, []):
+                    if not isinstance(nested, list) or len(nested) != 1 or not isinstance(nested[0], dict):
+                        raise ValueError()
+                    masked_template = nested[0]
+                else:
+                    masked_template = {}
+            if unknown_at(masked_template, "service_account") or unknown_at(masked_template, "volumes"):
+                raise ValueError()
+            masked_containers = masked_template.get("containers")
+            if masked_containers not in (None, False, []):
+                if not isinstance(masked_containers, list) or len(masked_containers) != 1 or not isinstance(masked_containers[0], dict):
+                    raise ValueError()
+                masked = masked_containers[0]
+                if (unknown_at(masked, "volume_mounts") or
+                        (job and any(unknown_at(masked, field) for field in ("image", "args", "command")))):
+                    raise ValueError()
+                masked_env = masked.get("env")
+                if masked_env not in (None, False, []):
+                    if not isinstance(masked_env, list) or len(masked_env) != len(env):
+                        raise ValueError()
+                    for entry, mask_entry in zip(env, masked_env):
+                        if (not isinstance(mask_entry, dict) or
+                                mask_entry.get("name") not in (None, False) or
+                                unknown_at(mask_entry, "value_source") or
+                                ((job or entry.get("name") in expected) and mask_entry.get("value") not in (None, False))):
+                            raise ValueError()
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+        errors.append("invalid packs runtime or secret wiring")
+    return errors
+
+
+def packs_scheduler_errors(resource, change, after, flags):
+    try:
+        target = after["http_target"][0]
+        oauth = target["oauth_token"][0]
+        unknown = change.get("after_unknown") or {}
+        valid = (flags["database_provision"] and
+                 resource.get("address") == "google_cloud_scheduler_job.packs_catalog[0]" and
+                 after.get("project") == "iyi-lang" and after.get("region") == "us-central1" and
+                 after.get("name") == "iyi-packs-catalog" and after.get("time_zone") == "Etc/UTC" and
+                 type(after.get("paused")) is bool and after["paused"] is flags["catalog_paused"] and
+                 after.get("schedule") == "17 */6 * * *" and after.get("attempt_deadline") == "180s" and
+                 len(after.get("retry_config", [])) == 1 and
+                 type(after["retry_config"][0].get("retry_count")) is int and after["retry_config"][0]["retry_count"] == 1 and
+                 target.get("uri") == "https://run.googleapis.com/v2/projects/iyi-lang/locations/us-central1/jobs/iyi-packs-catalog:run" and
+                 target.get("http_method") == "POST" and target.get("oidc_token") in (None, []) and
+                 target.get("body") in (None, "") and target.get("headers") in (None, {}) and
+                 oauth.get("service_account_email") == "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com" and
+                 oauth.get("scope") == "https://www.googleapis.com/auth/cloud-platform" and
+                 isinstance(unknown, dict) and all(not unknown_at(unknown, k) for k in
+                    ("project", "region", "name", "schedule", "time_zone", "paused", "http_target", "attempt_deadline")) and
+                 not unknown_at(unknown, "retry_config", 0, "retry_count"))
+    except (KeyError, IndexError, TypeError, AttributeError):
+        valid = False
+    return [] if valid else ["invalid packs scheduler"]
+
+
 def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False,
-          public_probe_allow_image_reference=False, docs_public=None, docs_image=None, try_traffic="any"):
+          public_probe_allow_image_reference=False, docs_public=None, docs_image=None, try_traffic="any",
+          packs_flags=None, packs_image=None):
     if try_traffic not in ("any", "pinned"):
         return ["invalid Try traffic mode"]
     if database_provision is None:
@@ -568,6 +759,29 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         database_provision = rollout["database_provision"]
         if rollout["database_ready"] and not database_provision:
             return ["newsletter ready without provisioning"]
+    if packs_flags is None:
+        try:
+            with (Path(__file__).resolve().parent.parent / "deploy/packs.json").open(encoding="utf-8") as source:
+                packs_flags = json.load(source)
+        except (OSError, ValueError):
+            return ["invalid packs rollout flags"]
+    if (not isinstance(packs_flags, dict) or set(packs_flags) != {"database_provision", "database_ready", "catalog_paused"} or
+            any(type(v) is not bool for v in packs_flags.values()) or
+            (packs_flags["database_ready"] and not packs_flags["database_provision"]) or
+            (packs_flags["database_provision"] and not database_provision)):
+        return ["invalid packs rollout flags"]
+    try:
+        with (Path(__file__).resolve().parent.parent / "deploy/packs-catalog.json").open(encoding="utf-8") as source:
+            catalog_config = json.load(source)
+        if (not isinstance(catalog_config, dict) or set(catalog_config) != {"min_modules", "required_modules", "required_readmes"} or
+                type(catalog_config["min_modules"]) is not int or catalog_config["min_modules"] < 1 or
+                any(not isinstance(catalog_config[k], list) or not catalog_config[k] or
+                    any(not isinstance(item, str) or not item or "," in item for item in catalog_config[k]) or
+                    sorted(set(catalog_config[k])) != catalog_config[k]
+                    for k in ("required_modules", "required_readmes"))):
+            raise ValueError()
+    except (OSError, ValueError, TypeError):
+        return ["invalid packs catalog config"]
     if docs_public is None:
         try:
             with (Path(__file__).resolve().parent.parent / "deploy/docs.json").open(encoding="utf-8") as source:
@@ -604,6 +818,25 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         errors.append("empty resource changes with managed prior state")
     if docs_public:
         errors.extend(docs_resource_errors(plan, changes, docs_image))
+    if packs_flags["database_provision"]:
+        required = {'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]': "google_cloud_run_v2_job",
+                    "google_cloud_scheduler_job.packs_catalog[0]": "google_cloud_scheduler_job"}
+        changes = list(changes)
+        planned = plan.get("planned_values", {}).get("root_module", {}).get("resources", [])
+        if not isinstance(planned, list):
+            return errors + ["invalid planned resources"]
+        for address, kind in required.items():
+            matching = [r for r in changes if isinstance(r, dict) and r.get("mode") == "managed" and r.get("address") == address]
+            if not matching:
+                matching_planned = [r for r in planned if isinstance(r, dict) and r.get("address") == address]
+                if len(matching_planned) == 1 and matching_planned[0].get("mode") == "managed" and matching_planned[0].get("type") == kind:
+                    changes.append({"address": address, "mode": "managed", "type": kind,
+                                    "change": {"actions": ["no-op"], "after": matching_planned[0].get("values")}})
+                    matching = [changes[-1]]
+            if len(matching) != 1:
+                errors.append("packs provisioning requires its catalog job and scheduler")
+        if not isinstance(packs_image, str) or not packs_image.strip():
+            errors.append("packs provisioning requires its catalog image")
     protected = {address for address, _ in TRY_SERVICES.values()} | {'google_cloud_run_v2_service.services["iyi-probe-public"]'}
     addresses = Counter(resource.get("address") for resource in changes
                         if isinstance(resource, dict) and resource.get("mode") == "managed" and
@@ -644,6 +877,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             errors.append("invalid resource values")
             continue
         if kind in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
+            errors.extend(packs_run_errors(resource, change, after, packs_flags, packs_image, catalog_config))
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
             if kind == "google_cloud_run_v2_service":
@@ -652,6 +886,10 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
                         after.get("name") == "iyi-docs"):
                     errors.extend(check_docs_service(resource, after, change, docs_public, docs_image))
+        if kind not in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"} and contains_packs_secret(after):
+            errors.append("packs secret used outside its intended runtime")
+        if kind == "google_cloud_scheduler_job":
+            errors.extend(packs_scheduler_errors(resource, change, after, packs_flags))
         if kind == "google_cloud_run_v2_service_iam_member":
             if recoveries and actions == ["update"]:
                 errors.append("IAM updates are forbidden during runner recovery")
@@ -727,7 +965,8 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                     )):
                 errors.append("unexpected Hosting custom domain")
         if kind == "google_project_service":
-            if after.get("project") != "iyi-lang" or after.get("service") not in SERVICES:
+            if (after.get("project") != "iyi-lang" or after.get("service") not in SERVICES or
+                    (after.get("service") == "cloudscheduler.googleapis.com" and not packs_flags["database_provision"])):
                 errors.append("API or project outside the intended scope")
         if kind == "google_sql_database_instance":
             try:
@@ -755,9 +994,13 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             if not valid:
                 errors.append("unexpected Cloud SQL instance")
         if kind == "google_sql_database":
-            if (resource.get("address") != "google_sql_database.newsletter[0]" or after.get("project") != "iyi-lang"
-                    or after.get("instance") != "iyi-newsletter" or after.get("name") != "newsletter"
-                    or after.get("deletion_policy") != "PREVENT"):
+            allowed = {"google_sql_database.newsletter[0]": "newsletter"}
+            if packs_flags["database_provision"]:
+                allowed["google_sql_database.packs[0]"] = "packs"
+            unknown = change.get("after_unknown") or {}
+            if (allowed.get(resource.get("address")) != after.get("name") or after.get("project") != "iyi-lang"
+                    or after.get("instance") != "iyi-newsletter" or after.get("deletion_policy") != "PREVENT"
+                    or not isinstance(unknown, dict) or any(unknown_at(unknown, k) for k in ("project", "instance", "name", "deletion_policy"))):
                 errors.append("unexpected Cloud SQL database")
     errors.extend(try_relationship_errors(changes))
     return errors
@@ -879,7 +1122,8 @@ def main():
         if not isinstance(service_images, dict):
             raise ValueError("invalid service images")
         errors = check(plan, recovery_allow_tag=is_pr, public_probe_allow_image_reference=is_pr,
-                       docs_image=service_images.get("iyi-docs"), try_traffic=args.try_traffic)
+                       docs_image=service_images.get("iyi-docs"), packs_image=service_images.get("iyi-packs-catalog"),
+                       try_traffic=args.try_traffic)
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):
         print("Terraform plan rejected: invalid or unavailable plan data.")

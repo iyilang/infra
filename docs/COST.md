@@ -49,6 +49,13 @@ The deployer can create project log exclusions and enable project APIs. Those pe
 
 The existing Firebase admin service account holds project-wide token-creator permission. The deployer must not be able to impersonate it. Effective permission checks and the first CI plan remain unproven until the one-time bootstrap has run.
 
+## Packs catalog
+
+The planned packs database shares the newsletter Cloud SQL instance. A scheduled
+Cloud Run job adds execution, Cloud Scheduler, database storage and GitHub API
+usage. Actual charges depend on use and billing; the instance is provisioned
+only when the newsletter provisioning flag is enabled.
+
 ## Newsletter database credential
 
 The trusted main CI job initializes the database credential outside Terraform state only if the newsletter user and all secret versions are absent. If both exist and the latest version is enabled, it makes no changes. If exactly one exists, or initialization fails after SQL accepted the user creation but before the secret version was added, it stops for manual recovery. Never enable database wiring while the credential state is partial or uncertain.

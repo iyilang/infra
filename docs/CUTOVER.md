@@ -2,6 +2,45 @@
 
 This guide describes the gates for moving the package stack from temporary Firebase Hosting hostnames to custom domains. The site IDs and URLs below describe intended endpoints, not evidence that any site is deployed.
 
+## Packs catalog database
+
+Keep `deploy/packs.json` disabled until the shared newsletter instance is
+provisioned and the bootstrap permissions and GitHub token are in place.
+The packs credential step creates the writer only when its user and secret are
+both absent. Partial credential state requires manual recovery. No passwords
+or database URLs should be printed.
+
+Enable `database_provision` and pin the `packs-catalog` image separately from
+the website image. Cloud Scheduler runs the catalog job at 00:17, 06:17,
+12:17, and 18:17 UTC. Wait for a successful job execution before setting
+`database_ready` and switching the website image. The reader credential is
+created with the `packs_read` database role only after a successful execution.
+
+Pause the scheduled job by setting `catalog_paused` to true. To undo the website
+cutover, revert its image and reader flag changes through CI. For later schema
+changes, release the catalog job first and let it migrate before releasing the
+website image. Schema changes must remain compatible with the website revision
+currently serving traffic.
+
+After the catalog job exists, an owner can grant its service account job-level
+invocation access proactively or if Scheduler receives a 403. The project IAM
+condition may not take effect because Cloud Run is absent from the IAM
+Conditions supported services list:
+
+```sh
+gcloud run jobs add-iam-policy-binding iyi-packs-catalog --region us-central1 --project iyi-lang --member=serviceAccount:iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com --role=roles/run.invoker
+```
+
+## Residual risks
+
+The deployer retains project-wide `run.jobs.run`, a pre-existing permission; the
+same CI identity can update the job. Scheduler uses the catalog job service
+account, which has invoker access to that job. The writer is a default Cloud SQL
+user with `cloudsqlsuperuser` privileges on the shared instance, including the
+newsletter database. The job image is pinned and reviewed, and the job has no
+inbound service. Adopting existing same-named users or secrets is an owner-only
+action; the credential script checks the state described above, not provenance.
+
 ## Temporary endpoints
 
 Each site has two Firebase Hosting hostnames:

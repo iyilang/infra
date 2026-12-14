@@ -1,5 +1,4 @@
-# The newsletter's own Cloud SQL instance, dedicated to it. It is not the shared
-# crystal-postgres instance in crystalshards-org.
+# Cloud SQL instance shared by the newsletter and packs databases.
 #
 # Public IPv4 has no authorized networks. Connector access is controlled by IAM.
 # The dedicated instance permits the newsletter user its default cloudsqlsuperuser role.

@@ -33,12 +33,25 @@ locals {
     if try(length(trimspace(var.service_images[name])) > 0, false) && (var.try_accounts_ready || !contains(["iyi-try", "iyi-guides"], name)) && (var.docs_accounts_ready || name != "iyi-docs")
   }
 
-  job_definitions = {
-    iyi-ingest = { account = "iyi-ingest", args = ["ingest"], env = {} }
+  packs_config   = jsondecode(file("${path.module}/../deploy/packs.json"))
+  catalog_config = jsondecode(file("${path.module}/../deploy/packs-catalog.json"))
+
+  job_definitions = merge({
+    iyi-ingest = { account = "iyi-ingest", args = ["ingest"], env = {}, timeout = null, max_retries = null }
     iyi-sum-sequencer = { account = "iyi-sum-sequencer", args = ["sequence"], env = {
       PROXY_ORIGIN = try(google_cloud_run_v2_service.services["iyi-proxy"].uri, "")
-    } }
-  }
+    }, timeout = null, max_retries = null }
+    }, local.packs_config.database_provision ? {
+    iyi-packs-catalog = {
+      account = "iyi-packs-catalog", args = [], timeout = "1800s", max_retries = 1
+      env = {
+        PACKS_REQUIRE_TOKEN    = "1"
+        PACKS_MIN_MODULES      = tostring(local.catalog_config.min_modules)
+        PACKS_REQUIRED_MODULES = join(",", local.catalog_config.required_modules)
+        PACKS_REQUIRED_READMES = join(",", local.catalog_config.required_readmes)
+      }
+    }
+  } : {})
 
   enabled_jobs = {
     for name, account in local.job_definitions : name => account
@@ -47,13 +60,28 @@ locals {
 
   newsletter_database_ready     = jsondecode(file("${path.module}/../deploy/newsletter.json")).database_ready
   newsletter_database_provision = jsondecode(file("${path.module}/../deploy/newsletter.json")).database_provision
-  service_database = local.newsletter_database_ready ? {
+  service_database = merge(local.newsletter_database_ready ? {
     iyi-newsletter = {
       connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
       secret_env = merge(
         { DATABASE_URL = "iyi-newsletter-database-url" },
         var.enable_newsletter_resend ? { RESEND_API_KEY = "iyi-newsletter-resend-api-key" } : {},
       )
+    }
+    } : {}, local.packs_config.database_ready ? {
+    iyi-packs = {
+      connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
+      secret_env      = { DATABASE_URL = "iyi-packs-reader-database-url" }
+    }
+  } : {})
+
+  job_database = local.packs_config.database_provision ? {
+    iyi-packs-catalog = {
+      connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
+      secret_env = {
+        DATABASE_URL = "iyi-packs-writer-database-url"
+        GITHUB_TOKEN = "iyi-packs-github-token"
+      }
     }
   } : {}
 

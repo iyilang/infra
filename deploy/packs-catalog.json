@@ -1,0 +1,15 @@
+{
+  "min_modules": 19,
+  "required_modules": [
+    "github.com/iyilang/db",
+    "github.com/iyilang/jwt",
+    "github.com/iyilang/miyrate",
+    "github.com/iyilang/mysql",
+    "github.com/iyilang/pg",
+    "github.com/iyilang/redis",
+    "github.com/iyilang/sqlite",
+    "github.com/jwaldrip/markd",
+    "github.com/sdogruyol/iyi-web"
+  ],
+  "required_readmes": ["github.com/iyilang/db"]
+}

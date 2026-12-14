@@ -105,7 +105,7 @@ def test_private_domain_readiness():
             shutil.copyfile(source, tf / source.name)
         shutil.copyfile(ROOT / "terraform/.terraform.lock.hcl", tf / ".terraform.lock.hcl")
         shutil.copyfile(ROOT / "terraform/tests/custom_domains.tftest.hcl", tf / "tests/custom_domains.tftest.hcl")
-        for name in ("custom-domains.json", "newsletter.json"):
+        for name in ("custom-domains.json", "newsletter.json", "packs.json", "packs-catalog.json"):
             shutil.copyfile(ROOT / "deploy" / name, root / "deploy" / name)
         (root / "deploy/docs.json").write_text('{"public": false}\n', encoding="utf-8")
         env = os.environ | {"TF_DATA_DIR": str(ROOT / "terraform/.terraform")}

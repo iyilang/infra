@@ -29,7 +29,7 @@ def run_docs_cli(args, *, docs_public=False, **kwargs):
         (root / "deploy").mkdir()
         cli = root / "scripts" / path.name
         cli.write_bytes(path.read_bytes())
-        for name in ("newsletter.json", "custom-domains.json"):
+        for name in ("newsletter.json", "custom-domains.json", "packs.json", "packs-catalog.json"):
             (root / "deploy" / name).write_bytes((path.parent.parent / "deploy" / name).read_bytes())
         (root / "deploy" / "docs.json").write_text(json.dumps({"public": docs_public}) + "\n", encoding="utf-8")
         return subprocess.run(["python3", str(cli), *args], **kwargs)
@@ -557,7 +557,9 @@ assert "image reference and non-image fields" in module.summary(template_update,
 assert not module.check(plan("google_project_service", ["create"], {
     "project": "iyi-lang", "service": "run.googleapis.com",
 }))
-assert not module.check(plan("google_cloud_run_v2_job", ["create"], {"name": "iyi-ingest"}))
+assert not module.check(plan("google_cloud_run_v2_job", ["create"], {
+    "name": "iyi-ingest", "template": [{"template": [{"service_account": "iyi-ingest@iyi-lang.iam.gserviceaccount.com"}]}]
+}))
 assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": "iyi-packs"}))
 assert not module.check(plan("google_firebase_hosting_site", ["create"], {"site_id": "iyi-newsletter"}))
 
@@ -760,7 +762,7 @@ with (Path(__file__).resolve().parent.parent / "deploy/newsletter.json").open(en
     import json
     rollout = json.load(source)
 assert set(rollout) == {"database_provision", "database_ready"} and all(type(v) is bool for v in rollout.values())
-service = {"name": "iyi-newsletter", "template": [{"containers": [{"env": [
+service = {"name": "iyi-newsletter", "template": [{"service_account": "iyi-newsletter@iyi-lang.iam.gserviceaccount.com", "containers": [{"env": [
     {"name": "DATABASE_URL", "value_source": [{"secret_key_ref": [
         {"secret": "iyi-newsletter-database-url", "version": "latest"}]}]}]}]}]}
 assert module.check(plan("google_cloud_run_v2_service", ["create"], service))
@@ -1132,7 +1134,7 @@ test_duplicate_proof_invokers()
 def test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch():
     before = {"name": "iyi-probe-public",
               "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
-              "template": [{"containers": [{"image": "probe:test", "env": [
+              "template": [{"service_account": "iyi-probe@iyi-lang.iam.gserviceaccount.com", "containers": [{"image": "probe:test", "env": [
                   {"name": "IYI_PROBE_EPOCH", "value": "1"},
                   {"name": "PUBLIC_BASE_URL", "value": "https://iyi-probe.web.app"}]}]}]}
     after = copy.deepcopy(before)
@@ -1192,7 +1194,7 @@ test_public_probe_epoch_plan_keeps_traffic_and_only_changes_epoch()
 def test_public_probe_rejects_other_service_fields_and_ambiguous_epochs():
     before = {"name": "iyi-probe-public",
               "traffic": [{"type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST", "percent": 100}],
-              "template": [{"containers": [{"image": "probe:test", "env": [
+              "template": [{"service_account": "iyi-probe@iyi-lang.iam.gserviceaccount.com", "containers": [{"image": "probe:test", "env": [
                   {"name": "IYI_PROBE_EPOCH", "value": "1"}]}]}]}
     after = copy.deepcopy(before)
     after["template"][0]["containers"][0]["env"][0]["value"] = "2"

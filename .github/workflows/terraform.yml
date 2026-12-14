@@ -46,6 +46,7 @@ jobs:
           # The Docs plan test runs Terraform with mocked providers, which communicate locally.
           stoop run --allow-network -- python3 scripts/test-docs-plan.py
           stoop run -- python3 scripts/test-plan-gate.py
+          stoop run -- python3 scripts/test-packs-plan.py
           stoop run -- python3 scripts/test-images.py
           stoop run -- python3 scripts/test-check-docs.py
           stoop run -- python3 scripts/test-catalog-guard.py
@@ -70,6 +71,7 @@ jobs:
           stoop run -- python3 scripts/test-runner-recovery-bootstrap.py
           stoop run -- python3 scripts/test-terraform-state.py
           stoop run -- python3 scripts/test-newsletter-credential.py
+          stoop run -- python3 scripts/test-packs-credential.py
           stoop run -- python3 scripts/test-try-rollout.py
           stoop run -- python3 scripts/test-try-rollout-progress.py
           stoop run -- python3 scripts/test-try-proof-lib.py
@@ -512,6 +514,8 @@ jobs:
       # This preflight checks the current cloud database credential state.
       - name: Check newsletter credential before activation
         run: python3 scripts/provision-newsletter-db.py --preflight
+      - name: Provision packs database credentials
+        run: python3 scripts/provision-packs-db.py
       # The gate checks current domain readiness and writes an output used by later steps.
       - name: Read the Try and Guides public gate
         id: public_gate

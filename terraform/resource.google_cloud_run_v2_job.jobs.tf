@@ -8,10 +8,43 @@ resource "google_cloud_run_v2_job" "jobs" {
   template {
     template {
       service_account = data.google_service_account.runtime[each.value.account].email
+      timeout         = each.value.timeout
+      max_retries     = each.value.max_retries
+
+      dynamic "volumes" {
+        for_each = contains(keys(local.job_database), each.key) ? [1] : []
+        content {
+          name = "cloud-sql"
+          cloud_sql_instance {
+            instances = [local.job_database[each.key].connection_name]
+          }
+        }
+      }
 
       containers {
         image = var.service_images[each.key]
         args  = each.value.args
+
+        dynamic "volume_mounts" {
+          for_each = contains(keys(local.job_database), each.key) ? [1] : []
+          content {
+            name       = "cloud-sql"
+            mount_path = "/cloudsql"
+          }
+        }
+
+        dynamic "env" {
+          for_each = try(local.job_database[each.key].secret_env, {})
+          content {
+            name = env.key
+            value_source {
+              secret_key_ref {
+                secret  = env.value
+                version = "latest"
+              }
+            }
+          }
+        }
 
         dynamic "env" {
           for_each = each.value.env

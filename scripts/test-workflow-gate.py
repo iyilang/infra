@@ -199,7 +199,8 @@ def public_release_contract(body):
     reads = re.findall(r"(?m)^\s*public=\$\(jq -r '\.public' ([^)]+)\)$", gate)
     schema = "jq -e 'keys == [\"public\"] and (.public | type == \"boolean\")' deploy/try-guides.json"
     names = (
-        "Resolve pinned image digests", "Read the Docs public gate",
+        "Resolve pinned image digests", "Check newsletter credential before activation",
+        "Provision packs database credentials", "Read the Docs public gate",
         "Reconcile and classify Try release", "Close Try and Guides to anonymous callers before deploy",
         "Release Try traffic pins", "Pin Try traffic", "Create and check plan",
         "Verify live runner recovery", "Apply checked plan", "Stage Try release candidates",
@@ -282,7 +283,7 @@ def validation_stoop_contract(body):
         "stoop run --allow-network -- terraform -chdir=terraform validate",
         "stoop run --allow-network -- python3 scripts/test-docs-plan.py",
         *[f"stoop run -- python3 scripts/{name}" for name in (
-            "test-plan-gate.py", "test-images.py", "test-check-docs.py",
+            "test-plan-gate.py", "test-packs-plan.py", "test-images.py", "test-check-docs.py",
             "test-catalog-guard.py", "test-workflow-gate.py",
             "check-bootstrap-gcloud-help.py", "test-bootstrap-check.py",
             "test-sanitized-log.py", "test-public-bases.py", "test-try-readiness.py",
@@ -290,7 +291,7 @@ def validation_stoop_contract(body):
             "test-docs-public-plan.py", "test-docs-release.py", "test-try-quarantine.py", "test-try-public.py",
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
-            "test-terraform-state.py", "test-newsletter-credential.py",
+            "test-terraform-state.py", "test-newsletter-credential.py", "test-packs-credential.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
             "test-try-compat-proof.py", "test-try-live-smoke.py",
             "test-try-recover.py",

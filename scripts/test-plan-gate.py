@@ -29,7 +29,7 @@ def run_docs_cli(args, *, docs_public=False, **kwargs):
         (root / "deploy").mkdir()
         cli = root / "scripts" / path.name
         cli.write_bytes(path.read_bytes())
-        for name in ("newsletter.json", "custom-domains.json"):
+        for name in ("newsletter.json", "custom-domains.json", "packs.json"):
             (root / "deploy" / name).write_bytes((path.parent.parent / "deploy" / name).read_bytes())
         (root / "deploy" / "docs.json").write_text(json.dumps({"public": docs_public}) + "\n", encoding="utf-8")
         return subprocess.run(["python3", str(cli), *args], **kwargs)

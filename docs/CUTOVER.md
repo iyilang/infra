@@ -2,6 +2,26 @@
 
 This guide describes the gates for moving the package stack from temporary Firebase Hosting hostnames to custom domains. The site IDs and URLs below describe intended endpoints, not evidence that any site is deployed.
 
+## Packs catalog database
+
+Keep `deploy/packs.json` disabled until the shared newsletter instance is
+provisioned and the bootstrap permissions and GitHub token are in place.
+The packs credential step creates the writer only when its user and secret are
+both absent. Partial credential state requires manual recovery. No passwords
+or database URLs should be printed.
+
+Enable `database_provision` and pin the `packs-catalog` image separately from
+the website image. Cloud Scheduler runs the catalog job at 00:17, 06:17,
+12:17, and 18:17 UTC. Wait for a successful job execution before setting
+`database_ready` and switching the website image. The reader credential is
+created with the `packs_read` database role only after a successful execution.
+
+Pause the scheduled job by setting `catalog_paused` to true. To undo the website
+cutover, revert its image and reader flag changes through CI. For later schema
+changes, release the catalog job first and let it migrate before releasing the
+website image. Schema changes must remain compatible with the website revision
+currently serving traffic.
+
 ## Temporary endpoints
 
 Each site has two Firebase Hosting hostnames:

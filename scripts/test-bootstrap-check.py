@@ -72,10 +72,10 @@ def build_fixture():
     ]), fixture["policies"][database_key]
     cloudsql = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/cloudsql.client"]
     sql_expression = "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"
-    assert sorted((m, b["condition"]["expression"]) for b in cloudsql for m in b["members"]) == [
+    assert sorted((m, b["condition"]["expression"]) for b in cloudsql for m in b["members"]) == sorted(
         (f"serviceAccount:{name}@iyi-lang.iam.gserviceaccount.com", sql_expression)
         for name in ("iyi-newsletter", "iyi-packs", "iyi-packs-catalog")
-    ], cloudsql
+    ), cloudsql
     invoker = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/run.invoker"]
     assert invoker == [{"role": "roles/run.invoker",
                         "members": ["serviceAccount:iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com"],

@@ -14,7 +14,11 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 # These isolated fixtures exercise the private policy unless a case opts into public mode.
-_check = module.check
+_raw_check = module.check
+def _check(plan, **kwargs):
+    kwargs.setdefault("packs_flags", {"database_provision": False, "database_ready": False, "catalog_paused": False})
+    return _raw_check(plan, **kwargs)
+
 def private_check(plan, **kwargs):
     kwargs.setdefault("docs_public", False)
     return _check(plan, **kwargs)
@@ -29,8 +33,9 @@ def run_docs_cli(args, *, docs_public=False, **kwargs):
         (root / "deploy").mkdir()
         cli = root / "scripts" / path.name
         cli.write_bytes(path.read_bytes())
-        for name in ("newsletter.json", "custom-domains.json", "packs.json", "packs-catalog.json"):
+        for name in ("newsletter.json", "custom-domains.json", "packs-catalog.json"):
             (root / "deploy" / name).write_bytes((path.parent.parent / "deploy" / name).read_bytes())
+        (root / "deploy" / "packs.json").write_text(json.dumps({"database_provision": False, "database_ready": False, "catalog_paused": False}), encoding="utf-8")
         (root / "deploy" / "docs.json").write_text(json.dumps({"public": docs_public}) + "\n", encoding="utf-8")
         return subprocess.run(["python3", str(cli), *args], **kwargs)
 
@@ -457,7 +462,7 @@ mutated = source.replace(predicate, "if False:", 1)
 assert mutated != source, "readiness mutation did not apply"
 namespace = {"__name__": "mutated_check_plan", "__file__": str(path)}
 exec(compile(mutated, str(path), "exec"), namespace)
-assert not namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE), \
+assert not namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE, packs_flags={"database_provision": False, "database_ready": False, "catalog_paused": False}), \
     "removing readiness must admit this otherwise valid public plan"
 print("mutation detected: removing public Docs readiness admits an unready complete plan")
 strict = source.replace('(readiness["value"] is not True and readiness["value"] != "true")',
@@ -465,14 +470,14 @@ strict = source.replace('(readiness["value"] is not True and readiness["value"] 
 assert strict != source, "strict-only mutation did not apply"
 strict_namespace = {"__name__": "strict_check_plan", "__file__": str(path)}
 exec(compile(strict, str(path), "exec"), strict_namespace)
-assert strict_namespace["check"](real_ready, docs_public=True, docs_image=fixture.IMAGE) == [
+assert strict_namespace["check"](real_ready, docs_public=True, docs_image=fixture.IMAGE, packs_flags={"database_provision": False, "database_ready": False, "catalog_paused": False}) == [
     "public docs require bootstrapped accounts"], "real saved-plan regression must detect strict-only guard"
 print("mutation detected: strict-only guard rejects the real saved Terraform plan")
 unknown_mutant = source.replace('set(readiness) != {"value"}', 'False', 1)
 assert unknown_mutant != source, "unknown readiness mutation did not apply"
 unknown_namespace = {"__name__": "unknown_check_plan", "__file__": str(path)}
 exec(compile(unknown_mutant, str(path), "exec"), unknown_namespace)
-assert not unknown_namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE), \
+assert not unknown_namespace["check"](candidate, docs_public=True, docs_image=fixture.IMAGE, packs_flags={"database_provision": False, "database_ready": False, "catalog_paused": False}), \
     "removing the exact readiness shape guard must admit an unknown input"
 print("mutation detected: readiness with an unknown flag is accepted without the shape guard")
 assert module.check(docs_service(docs), docs_public=True), "public mode must match the service IAM setting"

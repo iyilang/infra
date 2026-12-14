@@ -724,25 +724,33 @@ def packs_scheduler_errors(resource, change, after, flags):
         target = after["http_target"][0]
         oauth = target["oauth_token"][0]
         unknown = change.get("after_unknown") or {}
-        valid = (flags["database_provision"] and
-                 resource.get("address") == "google_cloud_scheduler_job.packs_catalog[0]" and
-                 after.get("project") == "iyi-lang" and after.get("region") == "us-central1" and
-                 after.get("name") == "iyi-packs-catalog" and after.get("time_zone") == "Etc/UTC" and
-                 type(after.get("paused")) is bool and after["paused"] is flags["catalog_paused"] and
-                 after.get("schedule") == "17 */6 * * *" and after.get("attempt_deadline") == "180s" and
-                 len(after.get("retry_config", [])) == 1 and
-                 type(after["retry_config"][0].get("retry_count")) is int and after["retry_config"][0]["retry_count"] == 1 and
-                 target.get("uri") == "https://run.googleapis.com/v2/projects/iyi-lang/locations/us-central1/jobs/iyi-packs-catalog:run" and
-                 target.get("http_method") == "POST" and target.get("oidc_token") in (None, []) and
-                 target.get("body") in (None, "") and target.get("headers") in (None, {}) and
-                 oauth.get("service_account_email") == "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com" and
-                 oauth.get("scope") == "https://www.googleapis.com/auth/cloud-platform" and
-                 isinstance(unknown, dict) and all(not unknown_at(unknown, k) for k in
-                    ("project", "region", "name", "schedule", "time_zone", "paused", "http_target", "attempt_deadline")) and
-                 not unknown_at(unknown, "retry_config", 0, "retry_count"))
-    except (KeyError, IndexError, TypeError, AttributeError):
-        valid = False
-    return [] if valid else ["invalid packs scheduler"]
+        if not isinstance(unknown, dict):
+            raise ValueError()
+        checks = {
+            "provision flag": flags["database_provision"],
+            "address": resource.get("address") == "google_cloud_scheduler_job.packs_catalog[0]",
+            "project": after.get("project") == "iyi-lang",
+            "region": after.get("region") == "us-central1",
+            "name": after.get("name") == "iyi-packs-catalog",
+            "time zone": after.get("time_zone") == "Etc/UTC",
+            "pause flag": type(after.get("paused")) is bool and after["paused"] is flags["catalog_paused"],
+            "schedule": after.get("schedule") == "17 */6 * * *",
+            "deadline": after.get("attempt_deadline") == "180s",
+            "retry count": len(after.get("retry_config", [])) == 1 and type(after["retry_config"][0].get("retry_count")) is int and after["retry_config"][0]["retry_count"] == 1,
+            "URI": target.get("uri") == "https://run.googleapis.com/v2/projects/iyi-lang/locations/us-central1/jobs/iyi-packs-catalog:run",
+            "method": target.get("http_method") == "POST",
+            "OIDC": target.get("oidc_token") in (None, []),
+            "body": target.get("body") in (None, ""),
+            "headers": target.get("headers") in (None, {}),
+            "OAuth account": oauth.get("service_account_email") == "iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com",
+            "OAuth scope": oauth.get("scope") == "https://www.googleapis.com/auth/cloud-platform",
+            "unknown fields": all(not unknown_at(unknown, k) for k in
+                ("project", "region", "name", "schedule", "time_zone", "paused", "http_target", "attempt_deadline")),
+            "unknown retry count": not unknown_at(unknown, "retry_config", 0, "retry_count"),
+        }
+        return ["invalid packs scheduler: " + name for name, valid in checks.items() if not valid]
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError):
+        return ["invalid packs scheduler: malformed fields"]
 
 
 def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False,

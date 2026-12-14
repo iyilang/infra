@@ -59,7 +59,7 @@ def valid_plan():
 
 
 def check(plan, approved=IMAGE):
-    kwargs = {"docs_public": True}
+    kwargs = {"docs_public": True, "packs_flags": {"database_provision": False, "database_ready": False, "catalog_paused": False}}
     if "docs_image" in inspect.signature(gate.check).parameters:
         kwargs["docs_image"] = approved
     return gate.check(plan, **kwargs)

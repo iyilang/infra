@@ -53,7 +53,10 @@ def build_fixture():
     assert matching == [{"role": "roles/storage.objectUser",
                          "members": ["serviceAccount:iyi-sum-sequencer@iyi-lang.iam.gserviceaccount.com"],
                          "condition": {"expression": expected}}], matching
-    for permission in ("run.jobs.run", "run.executions.get", "run.executions.list"):
+    for permission in ("run.jobs.run", "run.executions.get", "run.executions.list",
+                       *(f"cloudscheduler.jobs.{verb}" for verb in ("create", "get", "list", "update", "pause", "enable")),
+                       *(f"monitoring.{kind}.{verb}" for kind in ("alertPolicies", "uptimeCheckConfigs", "notificationChannels")
+                         for verb in ("create", "get", "list", "update"))):
         assert permission in fixture["roles"]["iyiTerraformApply"]
     proxy_key = "storage buckets gs://iyi-iyi-lang-proxy-objects"
     assert {"role": "roles/storage.objectViewer",
@@ -67,11 +70,30 @@ def build_fixture():
         ("roles/secretmanager.viewer", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
         ("roles/secretmanager.secretAccessor", "serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"),
     ]), fixture["policies"][database_key]
-    # The only conditional project grant for the database is Cloud SQL Client on the one instance.
     cloudsql = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/cloudsql.client"]
-    assert cloudsql == [{"role": "roles/cloudsql.client",
-                         "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"],
-                         "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}], cloudsql
+    sql_expression = "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"
+    assert sorted((m, b["condition"]["expression"]) for b in cloudsql for m in b["members"]) == sorted(
+        (f"serviceAccount:{name}@iyi-lang.iam.gserviceaccount.com", sql_expression)
+        for name in ("iyi-newsletter", "iyi-packs", "iyi-packs-catalog")
+    ), cloudsql
+    invoker = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/run.invoker"]
+    assert invoker == [{"role": "roles/run.invoker",
+                        "members": ["serviceAccount:iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com"],
+                        "condition": {"expression": "resource.service == 'run.googleapis.com' && resource.name == 'projects/iyi-lang/locations/us-central1/jobs/iyi-packs-catalog'"}}], invoker
+    deployer = "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"
+    for name, runtime, adder in (
+        ("writer-database-url", "iyi-packs-catalog", True),
+        ("reader-database-url", "iyi-packs", True),
+        ("github-token", "iyi-packs-catalog", False),
+    ):
+        grants = [("roles/secretmanager.viewer", deployer),
+                  ("roles/secretmanager.secretAccessor", f"serviceAccount:{runtime}@iyi-lang.iam.gserviceaccount.com")]
+        if adder:
+            grants.append(("roles/secretmanager.secretVersionAdder", deployer))
+        actual = fixture["policies"][f"secrets iyi-packs-{name}"]
+        assert sorted((b["role"], m) for b in actual for m in b["members"]) == sorted(grants), actual
+    catalog_account = fixture["policies"]["iam service-accounts iyi-packs-catalog@iyi-lang.iam.gserviceaccount.com"]
+    assert catalog_account == [{"role": "roles/iam.serviceAccountUser", "members": [deployer]}], catalog_account
     sql_role = fixture["roles"]["iyiNewsletterSqlInstance"]
     assert set(sql_role) == {"cloudsql.instances.update"}
     assert not any(p.startswith("cloudsql.") for p in fixture["roles"]["iyiTerraformPlanRead"])
@@ -81,8 +103,6 @@ def build_fixture():
     assert scoped == [{"role": "projects/iyi-lang/roles/iyiNewsletterSqlInstance",
                        "members": ["serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"],
                        "condition": {"expression": "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"}}]
-    assert not any("serviceAccount:iyi-packs@iyi-lang.iam.gserviceaccount.com" in binding["members"]
-                   for bindings in fixture["policies"].values() for binding in bindings)
     for name in NEW_ACCOUNTS:
         email = f"{name}@iyi-lang.iam.gserviceaccount.com"
         key = f"iam service-accounts {email}"
@@ -111,7 +131,7 @@ def fake_gcloud(words):
         print("\n".join(["iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
                          "cloudresourcemanager.googleapis.com", "artifactregistry.googleapis.com",
                          "secretmanager.googleapis.com", "storage.googleapis.com", "billingbudgets.googleapis.com",
-                         "cloudbilling.googleapis.com", "sqladmin.googleapis.com"]))
+                         "cloudbilling.googleapis.com", "sqladmin.googleapis.com", "cloudscheduler.googleapis.com"]))
         return
     elif words[:3] == ["billing", "projects", "describe"]:
         account = "XYZ999-XYZ999-XYZ999" if scenario == "billing-other-account" else "ABC123-DEF456-ABC123"
@@ -186,6 +206,13 @@ def fake_gcloud(words):
             bindings = bindings + [{"role": "roles/run.invoker", "members": ["serviceAccount:iyi-try-runner@iyi-lang.iam.gserviceaccount.com"]}]
         if scenario == "newsletter-unscoped-role" and key == "projects iyi-lang":
             bindings = bindings + [{"role": "roles/cloudsql.client", "members": ["serviceAccount:iyi-newsletter@iyi-lang.iam.gserviceaccount.com"]}]
+        if scenario in ("packs-unscoped-sql", "catalog-unscoped-invoker", "catalog-wrong-job") and key == "projects iyi-lang":
+            member = ("iyi-packs" if scenario == "packs-unscoped-sql" else "iyi-packs-catalog")
+            role = "roles/cloudsql.client" if scenario == "packs-unscoped-sql" else "roles/run.invoker"
+            extra = {"role": role, "members": [f"serviceAccount:{member}@iyi-lang.iam.gserviceaccount.com"]}
+            if scenario == "catalog-wrong-job":
+                extra["condition"] = {"expression": "resource.service == 'run.googleapis.com' && resource.name == 'projects/iyi-lang/locations/us-east1/jobs/iyi-packs-catalog'"}
+            bindings = bindings + [extra]
         if scenario == "docs-extra-grant" and key == f"iam service-accounts {DOCS_EMAIL}":
             bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]
         if scenario == "docs-project-runtime-role" and key == "projects iyi-lang":
@@ -260,6 +287,9 @@ def main():
             ("docs-project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
             ("docs-user-managed-key", f"DRIFT: service account {DOCS_EMAIL} has a user-managed key"),
             ("newsletter-unscoped-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("packs-unscoped-sql", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("catalog-unscoped-invoker", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("catalog-wrong-job", "DRIFT: project iyi-lang grants a project role to a runtime account"),
             ("user-managed-key", f"DRIFT: service account {RUNTIME_EMAIL} has a user-managed key"),
         ):
             result = run_check(directory, scenario)

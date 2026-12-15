@@ -16,6 +16,9 @@ ALLOWED = {
     "google_firebase_hosting_custom_domain",
     "google_firebase_hosting_site",
     "google_logging_project_exclusion",
+    "google_monitoring_alert_policy",
+    "google_monitoring_notification_channel",
+    "google_monitoring_uptime_check_config",
     "google_project_service",
     "google_sql_database",
     "google_sql_database_instance",
@@ -763,6 +766,147 @@ def packs_scheduler_errors(resource, change, after, flags):
         return ["invalid packs scheduler: malformed fields"]
 
 
+UPTIME_FILTER = 'metric.type = "monitoring.googleapis.com/uptime_check/check_passed" AND resource.type = "uptime_url" AND metric.labels.check_id = "{}"'
+JOB_FAILURE_FILTER = 'metric.type = "run.googleapis.com/job/completed_execution_count" AND resource.type = "cloud_run_job" AND resource.labels.job_name = "iyi-packs-catalog" AND metric.labels.result = "failed"'
+MONITORING_ADDRESSES = {
+    "google_monitoring_notification_channel.packs": "google_monitoring_notification_channel",
+    "google_monitoring_uptime_check_config.packs": "google_monitoring_uptime_check_config",
+    "google_monitoring_alert_policy.packs": "google_monitoring_alert_policy",
+}
+
+
+def monitoring_reference(plan, path, resource, attribute):
+    """Accept a computed ID only when the saved configuration references its owner."""
+    try:
+        resources = plan["configuration"]["root_module"]["resources"]
+        matching = [item for item in resources if item.get("address") == "google_monitoring_alert_policy.packs"]
+        if len(matching) != 1:
+            return False
+        expression = matching[0]["expressions"]
+        for key in path:
+            expression = expression[key]
+        return set(expression["references"]) == {resource, resource + "." + attribute}
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return False
+
+
+def monitoring_after(changes, address):
+    matching = [r for r in changes if isinstance(r, dict) and r.get("address") == address and r.get("mode") == "managed"]
+    if len(matching) != 1:
+        return {}
+    return matching[0].get("change", {}).get("after") or {}
+
+
+def packs_monitoring_errors(resource, change, after, plan, changes):
+    kind = resource.get("type")
+    address = resource.get("address")
+    unknown = change.get("after_unknown") or {}
+    try:
+        if MONITORING_ADDRESSES.get(address) != kind or after.get("project") != "iyi-lang" or not isinstance(unknown, dict):
+            raise ValueError("identity")
+        if unknown_at(unknown, "project"):
+            raise ValueError("unknown project")
+        if kind == "google_monitoring_notification_channel":
+            if (after.get("type") != "email" or after.get("display_name") != "Packs catalog alerts" or
+                    after.get("enabled") is not True or after.get("labels") != {"email_address": "jason@waldrip.net"} or
+                    after.get("sensitive_labels") not in (None, []) or
+                    any(unknown_at(unknown, k) for k in ("type", "display_name", "enabled", "labels", "sensitive_labels"))):
+                raise ValueError("email channel")
+        elif kind == "google_monitoring_uptime_check_config":
+            monitored = after["monitored_resource"]
+            http = after["http_check"]
+            if (after.get("display_name") != "Packs catalog health" or after.get("timeout") != "10s" or
+                    after.get("period") != "900s" or len(monitored) != 1 or
+                    monitored[0].get("type") != "uptime_url" or
+                    monitored[0].get("labels") != {"project_id": "iyi-lang", "host": "packs.iyi.dev"} or
+                    len(http) != 1):
+                raise ValueError("uptime identity")
+            http = http[0]
+            codes = http.get("accepted_response_status_codes")
+            if (http.get("path") != "/health/catalog" or http.get("port") != 443 or
+                    http.get("request_method") != "GET" or http.get("use_ssl") is not True or http.get("validate_ssl") is not True or
+                    not isinstance(codes, list) or len(codes) != 1 or codes[0].get("status_value") != 200 or
+                    codes[0].get("status_class") not in (None, "") or
+                    http.get("body") not in (None, "") or http.get("auth_info") not in (None, []) or
+                    http.get("headers") not in (None, {}) or http.get("content_type") not in (None, "") or
+                    http.get("custom_content_type") not in (None, "") or http.get("ping_config") not in (None, []) or
+                    http.get("mask_headers") not in (None, False) or
+                    http.get("service_agent_authentication") not in (None, []) or
+                    after.get("content_matchers") not in (None, []) or after.get("resource_group") not in (None, []) or
+                    after.get("synthetic_monitor") not in (None, []) or after.get("tcp_check") not in (None, [])):
+                raise ValueError("uptime target")
+            if (any(unknown_at(unknown, k) for k in ("display_name", "timeout", "period", "monitored_resource",
+                    "content_matchers", "resource_group", "synthetic_monitor", "tcp_check")) or
+                    any(unknown_at(unknown, "http_check", 0, k) for k in
+                         ("path", "port", "request_method", "use_ssl", "validate_ssl", "accepted_response_status_codes",
+                         "body", "auth_info", "content_type", "custom_content_type", "ping_config", "mask_headers",
+                         "service_agent_authentication"))):
+                raise ValueError("unknown uptime target")
+        elif kind == "google_monitoring_alert_policy":
+            conditions = after["conditions"]
+            if (after.get("display_name") != "Packs catalog health" or after.get("combiner") != "OR" or
+                    after.get("enabled") is not True or len(conditions) != 2 or
+                    any(unknown_at(unknown, k) for k in ("display_name", "combiner", "enabled"))):
+                raise ValueError("alert policy identity")
+            channel = after.get("notification_channels")
+            channel_unknown = unknown_at(unknown, "notification_channels")
+            if channel_unknown:
+                if (channel not in (None, [], [None]) or not monitoring_reference(plan, ["notification_channels"],
+                        "google_monitoring_notification_channel.packs", "name")):
+                    raise ValueError("unknown notification channel")
+            else:
+                expected_channel = monitoring_after(changes, "google_monitoring_notification_channel.packs").get("name")
+                if not isinstance(expected_channel, str) or not expected_channel or channel != [expected_channel]:
+                    raise ValueError("notification channel")
+            for index, (label, period, aligner, reducer) in enumerate((
+                    ("Packs catalog uptime failure", "1200s", "ALIGN_NEXT_OLDER", "REDUCE_COUNT_FALSE"),
+                    ("Packs catalog execution failure", "3600s", "ALIGN_SUM", "REDUCE_SUM"))):
+                condition = conditions[index]
+                if condition.get("display_name") != label or len(condition.get("condition_threshold") or []) != 1:
+                    raise ValueError("condition identity")
+                if any(condition.get(k) not in (None, []) for k in
+                       ("condition_absent", "condition_matched_log", "condition_monitoring_query_language",
+                        "condition_prometheus_query_language", "condition_sql")):
+                    raise ValueError("condition kind")
+                threshold = condition["condition_threshold"][0]
+                aggregations = threshold.get("aggregations") or []
+                if (threshold.get("comparison") != "COMPARISON_GT" or threshold.get("duration") != "0s" or
+                        type(threshold.get("threshold_value")) not in (int, float) or threshold["threshold_value"] != 0 or
+                        len(aggregations) != 1 or aggregations[0].get("alignment_period") != period or
+                        aggregations[0].get("per_series_aligner") != aligner or aggregations[0].get("cross_series_reducer") != reducer or
+                        aggregations[0].get("group_by_fields") not in (None, []) or
+                        threshold.get("denominator_filter") not in (None, "") or
+                        any(threshold.get(k) not in (None, []) for k in ("denominator_aggregations", "forecast_options", "trigger"))):
+                    raise ValueError("condition threshold")
+                for field in ("display_name", "condition_absent", "condition_matched_log", "condition_monitoring_query_language",
+                              "condition_prometheus_query_language", "condition_sql"):
+                    if unknown_at(unknown, "conditions", index, field):
+                        raise ValueError("unknown condition")
+                for field in ("comparison", "duration", "threshold_value", "aggregations", "denominator_filter",
+                              "denominator_aggregations", "forecast_options", "trigger"):
+                    if unknown_at(unknown, "conditions", index, "condition_threshold", 0, field):
+                        raise ValueError("unknown threshold")
+                filter_unknown = unknown_at(unknown, "conditions", index, "condition_threshold", 0, "filter")
+                if index == 0 and filter_unknown:
+                    if (threshold.get("filter") is not None or not monitoring_reference(plan,
+                            ["conditions", 0, "condition_threshold", 0, "filter"],
+                            "google_monitoring_uptime_check_config.packs", "uptime_check_id")):
+                        raise ValueError("unknown uptime filter")
+                elif filter_unknown:
+                    raise ValueError("unknown execution filter")
+                elif index == 0:
+                    check_id = monitoring_after(changes, "google_monitoring_uptime_check_config.packs").get("uptime_check_id")
+                    if not isinstance(check_id, str) or not check_id or threshold.get("filter") != UPTIME_FILTER.format(check_id):
+                        raise ValueError("uptime filter")
+                elif threshold.get("filter") != JOB_FAILURE_FILTER:
+                    raise ValueError("execution filter")
+    except ValueError as exc:
+        return ["invalid packs monitoring: " + str(exc)]
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return ["invalid packs monitoring: malformed fields"]
+    return []
+
+
 def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False,
           public_probe_allow_image_reference=False, docs_public=None, docs_image=None, try_traffic="any",
           packs_flags=None, packs_image=None):
@@ -836,6 +980,11 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         errors.append("empty resource changes with managed prior state")
     if docs_public:
         errors.extend(docs_resource_errors(plan, changes, docs_image))
+    monitoring_present = [item.get("address") for item in changes
+                          if isinstance(item, dict) and item.get("mode") == "managed" and
+                          item.get("type") in set(MONITORING_ADDRESSES.values())]
+    if monitoring_present and any(monitoring_present.count(address) != 1 for address in MONITORING_ADDRESSES):
+        errors.append("packs monitoring requires the complete unique resource set")
     if packs_flags["database_provision"]:
         required = {'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]': "google_cloud_run_v2_job",
                     "google_cloud_scheduler_job.packs_catalog[0]": "google_cloud_scheduler_job"}
@@ -904,6 +1053,8 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
                         after.get("name") == "iyi-docs"):
                     errors.extend(check_docs_service(resource, after, change, docs_public, docs_image))
+        if kind in {"google_monitoring_notification_channel", "google_monitoring_uptime_check_config", "google_monitoring_alert_policy"}:
+            errors.extend(packs_monitoring_errors(resource, change, after, plan, changes))
         if kind not in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"} and contains_packs_secret(after):
             errors.append("packs secret used outside its intended runtime")
         if kind == "google_cloud_scheduler_job":

@@ -46,6 +46,7 @@ jobs:
           # The Docs plan test runs Terraform with mocked providers, which communicate locally.
           stoop run --allow-network -- python3 scripts/test-docs-plan.py
           stoop run --allow-network -- python3 scripts/test-packs-terraform.py
+          stoop run --allow-network -- python3 scripts/test-packs-monitoring.py
           stoop run -- python3 scripts/test-plan-gate.py
           stoop run -- python3 scripts/test-packs-plan.py
           stoop run -- python3 scripts/test-images.py

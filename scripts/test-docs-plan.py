@@ -8,6 +8,7 @@ import shutil
 from pathlib import Path
 import subprocess
 import tempfile
+from test_support_monitoring import attach_configuration
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("check_plan", ROOT / "scripts/check-plan.py")
@@ -17,6 +18,7 @@ spec.loader.exec_module(gate)
 # Docs tests hold the packs rollout off, regardless of the committed release flag.
 original_check = gate.check
 def check_without_packs(plan, **kwargs):
+    attach_configuration(plan)
     kwargs.setdefault("packs_flags", {"database_provision": False, "database_ready": False, "catalog_paused": False})
     return original_check(plan, **kwargs)
 gate.check = check_without_packs

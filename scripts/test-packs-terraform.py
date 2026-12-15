@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from test_support_monitoring import attach_configuration
 
 root = Path(__file__).resolve().parent.parent
 with tempfile.TemporaryDirectory() as tmp:
@@ -75,6 +76,7 @@ run "enabled_catalog" {
     plans = [event["test_plan"] for event in events if event.get("type") == "test_plan" and event.get("@testrun") == "enabled_catalog"]
     if len(plans) != 1:
         raise AssertionError("enabled catalog mock plan missing")
+    attach_configuration(plans[0])
     spec = importlib.util.spec_from_file_location("gate", root / "scripts/check-plan.py")
     gate = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gate)
@@ -145,6 +147,7 @@ run "service_mounts" {
     service_plans = [event["test_plan"] for event in events if event.get("type") == "test_plan" and event.get("@testrun") == "service_mounts"]
     if len(service_plans) != 1:
         raise AssertionError("service mount mock plan missing")
+    attach_configuration(service_plans[0])
     errors = gate.check(service_plans[0], database_provision=True, database_ready=True, docs_public=False,
                         packs_flags={"database_provision": True, "database_ready": True, "catalog_paused": False},
                         packs_image="example.test/packs-catalog:approved")

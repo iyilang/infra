@@ -288,6 +288,7 @@ def validation_stoop_contract(body):
         "stoop run --allow-network -- terraform -chdir=terraform validate",
         "stoop run --allow-network -- python3 scripts/test-docs-plan.py",
         "stoop run --allow-network -- python3 scripts/test-packs-terraform.py",
+        "stoop run --allow-network -- python3 scripts/test-packs-monitoring.py",
         *[f"stoop run -- python3 scripts/{name}" for name in (
             "test-plan-gate.py", "test-packs-plan.py", "test-images.py", "test-check-docs.py",
             "test-catalog-guard.py", "test-workflow-gate.py",

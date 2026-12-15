@@ -273,23 +273,27 @@ require(yaml_valid(workflow), "the workflow must parse as YAML with unique keys,
 apply_model = job_model(apply, "apply")
 
 def validation_stoop_contract(body):
-    action = ("      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1\n"
+    action = ("      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1\n"
               "        with:\n          scope: validate\n")
     script = step(body, "Validate without cloud credentials")
-    if body.count(action) != 1 or not script or body.index(action) > body.index("      - name: Validate without cloud credentials\n"):
+    init = step(body, "Initialize Terraform without cloud credentials")
+    if (body.count(action) != 1 or not script or not init or
+            body.index(action) > body.index("      - name: Validate without cloud credentials\n") or
+            "shell: stoop sh {0}" not in script or
+            "run: terraform -chdir=terraform init -backend=false -input=false" not in init or
+            "stoop sh" in init):
         return False
-    commands = [line.strip() for line in script.splitlines()
+    commands = [line.strip() for line in script.split("        run: |\n", 1)[1].splitlines()
                 if line.startswith("          ") and not line.lstrip().startswith("#")]
     return commands == [
-        "stoop run -- ./node_modules/.bin/firebase --version",
-        "stoop run -- terraform -chdir=terraform fmt -check -diff -recursive",
-        "terraform -chdir=terraform init -backend=false -input=false",
-        "stoop run --allow-network -- terraform -chdir=terraform test",
-        "stoop run --allow-network -- terraform -chdir=terraform validate",
-        "stoop run --allow-network -- python3 scripts/test-docs-plan.py",
-        "stoop run --allow-network -- python3 scripts/test-packs-terraform.py",
-        "stoop run --allow-network -- python3 scripts/test-packs-monitoring.py",
-        *[f"stoop run -- python3 scripts/{name}" for name in (
+        "./node_modules/.bin/firebase --version",
+        "terraform -chdir=terraform fmt -check -diff -recursive",
+        "terraform -chdir=terraform test",
+        "terraform -chdir=terraform validate",
+        "python3 scripts/test-docs-plan.py",
+        "python3 scripts/test-packs-terraform.py",
+        "python3 scripts/test-packs-monitoring.py",
+        *[f"python3 scripts/{name}" for name in (
             "test-plan-gate.py", "test-packs-plan.py", "test-images.py", "test-check-docs.py",
             "test-catalog-guard.py", "test-workflow-gate.py",
             "check-bootstrap-gcloud-help.py", "test-bootstrap-check.py",
@@ -303,20 +307,20 @@ def validation_stoop_contract(body):
             "test-try-compat-proof.py", "test-try-live-smoke.py",
             "test-try-recover.py",
         )],
-        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
+        "shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
     ]
 
 
 require(validation_stoop_contract(validate), "validate must wrap every check with the pinned stoop action")
 require(workflow.count("jwaldrip/stoop@") == 1, "stoop must only be installed in credential-free validation")
 require(not validation_stoop_contract(validate.replace(
-    "stoop run -- python3 scripts/test-images.py", "python3 scripts/test-images.py", 1)),
+    "shell: stoop sh {0}", "shell: bash", 1)),
     "stoop gate must reject an unwrapped validation check")
 require(not validation_stoop_contract(validate.replace("scope: validate", "scope: other", 1)),
         "stoop gate must reject a different proof scope")
 require(not validation_stoop_contract(validate.replace(
-    "terraform -chdir=terraform init -backend=false -input=false",
-    "stoop run -- terraform -chdir=terraform init -backend=false -input=false", 1)),
+    "run: terraform -chdir=terraform init -backend=false -input=false",
+    "shell: stoop sh {0}\n        run: terraform -chdir=terraform init -backend=false -input=false", 1)),
     "stoop gate must reject skipping provider initialization")
 
 require(not re.search(r"(?m)^\s*(pull_request_target|workflow_dispatch):", workflow),

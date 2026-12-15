@@ -14,8 +14,8 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    # Recording unattested: no id-token while cloud trust may admit PR subjects;
-    # see jwaldrip/stoop#426.
+    # Recording unattested: bootstrap's WIF condition admits pull_request
+    # subjects for this workflow; see jwaldrip/stoop#426.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

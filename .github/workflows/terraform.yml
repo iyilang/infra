@@ -38,9 +38,10 @@ jobs:
       # Init installs providers and prepares .terraform for the following checks.
       - name: Initialize Terraform without cloud credentials
         run: terraform -chdir=terraform init -backend=false -input=false
-      # Provider processes communicate locally; without a probe, network use
-      # causes stoop to run the validation step without recording it.
+      # Provider processes are external to the trace, so always run validation.
       - name: Validate without cloud credentials
+        env:
+          STOOP_FULL: "1"
         shell: stoop sh {0}
         run: |
           ./node_modules/.bin/firebase --version

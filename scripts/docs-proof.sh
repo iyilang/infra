@@ -263,7 +263,7 @@ grep -Fq 'Text and strings' "$tmp/body" || fail 'Docs standard library index is 
 fetch /browse 200
 content_type /browse text/html
 grep -Fq '<h1 class="docs-type-name">Browse documentation</h1>' "$tmp/body" || fail 'Docs browse page is missing.'
-grep -Fq 'in 17 groups' "$tmp/body" || fail 'Docs browse page is missing its groups.'
+grep -Fq 'No community packages are documented here yet.' "$tmp/body" || fail 'Docs browse page is missing its packages empty state.'
 
 fetch /packages 200
 content_type /packages text/html

@@ -102,11 +102,11 @@ elif path == "/std":
     if mutant == "csp": headers["Content-Security-Policy"] = csp + "; script-src *"
     if mutant == "nosniff": headers.pop("X-Content-Type-Options")
 elif path == "/browse":
-    body = '<h1 class="docs-type-name">Browse documentation</h1> in 17 groups'
+    body = '<h1 class="docs-type-name">Browse documentation</h1> No community packages are documented here yet.'
     if mutant == "browse-status": status = 404
     if mutant == "browse-type": headers["Content-Type"] = "text/plain"
-    if mutant == "browse-heading": body = "in 17 groups"
-    if mutant == "browse-groups": body = '<h1 class="docs-type-name">Browse documentation</h1>'
+    if mutant == "browse-heading": body = "No community packages are documented here yet."
+    if mutant == "browse-empty": body = '<h1 class="docs-type-name">Browse documentation</h1>'
 elif path == "/packages":
     body = "No community packages are documented here yet."
     if mutant == "packages-status": status = 404
@@ -460,7 +460,7 @@ echo domain-test-token
                             "/" + alternate["EXPORT"], "/" + alternate["RECORD"]], paths
 
     for mutant in ("health", "std-page", "std-groups", "std-category", "csp", "duplicate-csp", "nosniff",
-                   "browse-status", "browse-type", "browse-heading", "browse-groups",
+                   "browse-status", "browse-type", "browse-heading", "browse-empty",
                    "packages-status", "packages-type", "packages-empty",
                    "search-status", "search-type", "search-heading", "search-result", "module-page",
                    "markdown-type", "markdown-body", "json-type", "compiler", "module-export",

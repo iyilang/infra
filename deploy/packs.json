@@ -1,5 +1,5 @@
 {
   "database_provision": true,
-  "database_ready": false,
+  "database_ready": true,
   "catalog_paused": false
 }

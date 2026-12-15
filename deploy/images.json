@@ -19,7 +19,7 @@
   },
   "packs": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "59781450a5144759bf875b9973a6b4bf783bc5c7",
+    "commit": "740597b7f559d5f74c9a9899a9697efe5ad087ec",
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
   },

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Plan enabled packs resources with mock providers and inspect dependency edges."""
+import copy
 import importlib.util
 import json
 import os
@@ -80,6 +81,15 @@ run "enabled_catalog" {
     errors = gate.check(plans[0], database_provision=True, docs_public=False,
                         packs_flags={"database_provision": True, "database_ready": False, "catalog_paused": False},
                         packs_image="example.test/packs-catalog:approved")
+    refreshed = copy.deepcopy(plans[0])
+    job = next(item for item in refreshed["resource_changes"]
+               if item.get("address") == 'google_cloud_run_v2_job.jobs["iyi-packs-catalog"]')
+    job["change"]["after"]["template"][0]["delay_execution"] = False
+    refreshed_errors = gate.check(refreshed, database_provision=True, docs_public=False,
+                                  packs_flags={"database_provision": True, "database_ready": False, "catalog_paused": False},
+                                  packs_image="example.test/packs-catalog:approved")
+    if refreshed_errors:
+        raise AssertionError(("refreshed job plan refused", refreshed_errors))
     if errors:
         for item in plans[0]["resource_changes"]:
             if item.get("address") in ('google_cloud_run_v2_job.jobs["iyi-packs-catalog"]',

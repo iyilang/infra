@@ -376,41 +376,26 @@ require(job_permissions(build.replace("      contents: read\n", "      contents:
         "permission gate must reject a broadened permission")
 require(job_permissions(build.replace("    permissions:\n      contents: read\n", "", 1)) != BUILD_PERMISSIONS,
         "permission gate must reject an absent permissions block")
-def build_token_is_scoped(body, full_workflow):
-    step = re.search(r"(?ms)^      - name: Build changed pinned images\n(.*?)(?=^      - |\Z)", body)
+def build_is_credential_free(body, full_workflow):
     checkout = re.search(r"(?ms)^      - uses: actions/checkout@[^\n]+\n(.*?)(?=^      - |\Z)", body)
-    expected = "          IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}"
     prefix = full_workflow.split("\njobs:", 1)[0]
     workflow_env = re.findall(r"(?ms)^env:\n(.*?)(?=^[^ \n]|\Z)", prefix)
-    if not step or not checkout or len(workflow_env) != 1:
-        return False
-    if workflow_env[0].strip() != "TF_IN_AUTOMATION: 'true'":
+    if not checkout or len(workflow_env) != 1 or workflow_env[0].strip() != "TF_IN_AUTOMATION: 'true'":
         return False
     if not re.search(r"(?m)^          persist-credentials: false$", checkout.group(1)):
         return False
-    if re.findall(r"(?m)^[ \t]*env:[ \t]*$", body) != ["        env:"]:
-        return False
-    if expected not in step.group(1) or body.count(expected) != 1:
-        return False
-    env_block = re.search(r"(?ms)^        env:\n(.*?)(?=^        [A-Za-z_-]+:|\Z)", step.group(1))
-    if not env_block or env_block.group(1).strip() != expected.strip():
-        return False
-    # No other context references or environment keys in the build step.
-    without = body.replace(expected, "")
-    return not re.search(r"(?i)github\s*(?:\.|\[)\s*['\"]?token|secrets\s*(?:\.|\[)|(?:^|\n)\s*[A-Z][A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD)\s*:", without)
+    return not re.search(r"(?i)github\s*(?:\.|\[)\s*['\"]?token|secrets\s*(?:\.|\[)|(?:^|\n)\s*[A-Z][A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD)\s*:", body)
 
 
-require(build_token_is_scoped(build, workflow), "build must receive only its step-scoped GitHub token")
-require(not build_token_is_scoped(build.replace("IMAGE_BUILD_GITHUB_TOKEN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.token || '' }}", "IMAGE_BUILD_GITHUB_TOKEN: ${{ github.token }}"), workflow),
-        "build gate must reject the token without the push-to-main condition")
-require(not build_token_is_scoped(build.replace("persist-credentials: false", "persist-credentials: true"), workflow),
+require(build_is_credential_free(build, workflow), "image build must not receive credentials")
+require(not build_is_credential_free(build.replace("persist-credentials: false", "persist-credentials: true"), workflow),
         "build gate must reject persistent checkout credentials")
-require(not build_token_is_scoped(build.replace("fetch-depth: 0", "fetch-depth: 0\n        env:\n          SECOND: ${{ secrets['EXTRA'] }}"), workflow),
+require(not build_is_credential_free(build.replace("fetch-depth: 0", "fetch-depth: 0\n        env:\n          SECOND: ${{ secrets['EXTRA'] }}"), workflow),
         "build gate must reject credentials on another step")
-require(not build_token_is_scoped(build, workflow.replace("TF_IN_AUTOMATION: 'true'", "TF_IN_AUTOMATION: 'true'\n  EXTRA: ${{ secrets['EXTRA'] }}")),
+require(not build_is_credential_free(build, workflow.replace("TF_IN_AUTOMATION: 'true'", "TF_IN_AUTOMATION: 'true'\n  EXTRA: ${{ secrets['EXTRA'] }}")),
         "build gate must reject inherited workflow credentials")
-require(not build_token_is_scoped(build.replace("IMAGE_BUILD_GITHUB_TOKEN:", "SECOND: ${{ secrets['EXTRA'] }}\n          IMAGE_BUILD_GITHUB_TOKEN:"), workflow),
-        "build gate must reject a second credential on the build step")
+require(not build_is_credential_free(build.replace("run: python3 scripts/images.py build", "env:\n          API_TOKEN: ${{ github.token }}\n        run: python3 scripts/images.py build"), workflow),
+        "build gate must reject a build credential")
 require("scripts/images.py build" in build and "actions/upload-artifact@" in build,
         "image build must publish its artifact")
 require("id-token: write" in plan and "pull-requests: write" in plan,

@@ -27,7 +27,7 @@ newer["status"] = {"failedCount": 1}
 assert not m.current_catalog_succeeded(job, [execution, newer])
 
 
-def run(users=(), secret=False):
+def run(users=(), secret=False, on_demand=False):
     events = []
     def api(method, path, body=None):
         events.append((method, path, body))
@@ -45,7 +45,7 @@ def run(users=(), secret=False):
         if args[:4] == ("run", "jobs", "executions", "list"):
             return json.dumps([execution]).encode()
         return b""
-    config = {"public": True, "pipeline": "dark", "on_demand": False}
+    config = {"public": True, "pipeline": "on" if on_demand else "dark", "on_demand": on_demand}
     with patch("builtins.open", return_value=io.StringIO(json.dumps(config))), \
          patch.dict("os.environ", {"TF_VAR_docs_pipeline_ready": "true"}), \
          patch.object(m.packs, "api", api), patch.object(m.packs, "gcloud", gcloud), \
@@ -58,6 +58,11 @@ user = next(event[2] for event in created if event[0] == "POST")
 assert user["name"] == "docs_worker_login" and user["databaseRoles"] == ["docs_worker"]
 secret_write = next(event for event in created if event[0] == "gcloud" and event[1][:3] == ("secrets", "versions", "add"))
 assert user["password"].encode() in secret_write[2] and b"max_pool_size" not in secret_write[2]
+both = run(on_demand=True)
+created_users = [event[2] for event in both if event[0] == "POST"]
+assert [(user["name"], user["databaseRoles"]) for user in created_users] == [
+    ("docs_worker_login", ["docs_worker"]), ("docs_web_login", ["docs_web"])]
+assert any(event[0] == "gcloud" and event[1][:4] == ("secrets", "versions", "add", "iyi-docs-database-url") for event in both)
 existing = {"name": "docs_worker_login", "databaseRoles": ["docs_worker"]}
 assert not any(event[0] == "POST" for event in run([existing], True))
 for users, version in (([existing], False), ([], True), ([{**existing, "databaseRoles": []}], True)):

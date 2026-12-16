@@ -214,7 +214,7 @@ sys.exit(2)
         result, written, log = run_gate(value, ready=ready_state)
         assert (result.returncode == 0) == expected and not log, (value, result.stderr, log)
         if expected:
-            assert written == [f"public={str(value['public']).lower()}", "has_image=true", "pipeline=off"], written
+            assert written == [f"public={str(value['public']).lower()}", "has_image=true", "pipeline=off", "on_demand=false"], written
 
     for value in (
         {"public": True, "pipeline": "invalid", "on_demand": False},

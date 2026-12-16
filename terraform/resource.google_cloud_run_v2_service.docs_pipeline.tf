@@ -98,7 +98,7 @@ resource "google_cloud_run_v2_service" "docs_worker" {
       dynamic "env" {
         for_each = {
           DOCS_BUCKET                 = data.google_storage_bucket.objects["docs"].name
-          DOCS_REQUESTS               = "0"
+          DOCS_REQUESTS               = local.docs_config.on_demand ? "1" : "0"
           DOCS_BUILDER_CONCURRENCY    = "2"
           DOCS_BUDGET_TOTAL_SECONDS   = "28800"
           DOCS_BUDGET_REQUEST_SECONDS = "14400"

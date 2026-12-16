@@ -402,7 +402,7 @@ def try_relationship_errors(changes):
     return errors
 
 
-def check_docs_service(resource, after, change, public, approved_image, pipeline="off"):
+def check_docs_service(resource, after, change, public, approved_image, pipeline="off", on_demand=False):
     """Reject unsafe Docs runtime and store settings."""
     errors = []
     unknown = change.get("after_unknown", {})
@@ -439,7 +439,18 @@ def check_docs_service(resource, after, change, public, approved_image, pipeline
         mounted = pipeline == "on"
         volumes = template.get("volumes")
         if mounted:
-            volume = single_block(volumes)
+            if not isinstance(volumes, list) or len(volumes) != (2 if on_demand else 1):
+                raise ValueError("unexpected docs volumes")
+            by_name = {entry.get("name"): entry for entry in volumes}
+            if len(by_name) != len(volumes) or set(by_name) != ({"docs-store", "cloudsql"} if on_demand else {"docs-store"}):
+                raise ValueError("unexpected docs volume names")
+            if on_demand:
+                sql_volume = by_name["cloudsql"]
+                sql = single_block(sql_volume.get("cloud_sql_instance"))
+                if (sql.get("instances") != ["iyi-lang:us-central1:iyi-newsletter"] or
+                        any(sql_volume.get(kind) not in (None, []) for kind in ("gcs", "empty_dir", "secret", "nfs"))):
+                    errors.append("docs Cloud SQL mount must target the shared instance")
+            volume = by_name["docs-store"]
             gcs = single_block(volume.get("gcs"))
             if (template.get("execution_environment") != "EXECUTION_ENVIRONMENT_GEN2" or
                     volume.get("name") != "docs-store" or
@@ -459,10 +470,16 @@ def check_docs_service(resource, after, change, public, approved_image, pipeline
             raise ValueError("invalid containers")
         container = containers[0]
         if mounted:
-            mount = single_block(container.get("volume_mounts"))
+            mounts = container.get("volume_mounts")
+            if not isinstance(mounts, list) or len(mounts) != (2 if on_demand else 1):
+                raise ValueError("unexpected docs mounts")
+            mount_map = {entry.get("name"): entry.get("mount_path") for entry in mounts}
+            expected_mounts = {"docs-store": "/docs-store"}
+            if on_demand:
+                expected_mounts["cloudsql"] = "/cloudsql"
             probe = single_block(container.get("startup_probe"))
             http = single_block(probe.get("http_get"))
-            if (mount.get("name") != "docs-store" or mount.get("mount_path") != "/docs-store" or
+            if (mount_map != expected_mounts or
                     http.get("path") != "/health" or http.get("port") != 8080):
                 errors.append("docs store mount and startup health probe are required")
         elif container.get("volume_mounts") not in (None, []):
@@ -481,11 +498,20 @@ def check_docs_service(resource, after, change, public, approved_image, pipeline
         env = container.get("env", [])
         expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/docs-store" if mounted else "/app/docs-store"),
                         ("DOCS_CANONICAL_ORIGIN", "https://docs.iyi.dev")}
-        if (not isinstance(env, list) or len(env) != len(expected_env) or
-                any(not isinstance(entry, dict) or entry.get("value_source") not in (None, [])
-                    for entry in env) or
-                {(entry.get("name"), entry.get("value")) for entry in env} != expected_env):
-            errors.append("docs environment must contain only the expected literal runtime values")
+        if not isinstance(env, list) or any(not isinstance(entry, dict) for entry in env):
+            raise ValueError("invalid docs environment")
+        literals = [entry for entry in env if entry.get("name") != "DATABASE_URL"]
+        secret = [entry for entry in env if entry.get("name") == "DATABASE_URL"]
+        if (len(literals) != len(expected_env) or
+                any(entry.get("value_source") not in (None, []) for entry in literals) or
+                {(entry.get("name"), entry.get("value")) for entry in literals} != expected_env or
+                len(secret) != (1 if on_demand else 0)):
+            errors.append("docs environment must contain only the expected runtime values")
+        if on_demand:
+            ref = single_block(single_block(secret[0].get("value_source")).get("secret_key_ref"))
+            if (ref.get("secret") != "iyi-docs-database-url" or ref.get("version") != "latest" or
+                    secret[0].get("value") not in (None, "")):
+                errors.append("docs web credential must use the expected secret")
         unknown_template = unknown.get("template", [])
         if unknown_template:
             if not isinstance(unknown_template, list) or len(unknown_template) != 1:
@@ -1344,7 +1370,8 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         if has_docs_unsafe(after):
             errors.append("DOCS_BUILDER_UNSAFE is forbidden")
         if (contains_docs_secret(after) and
-                resource.get("address") != "google_cloud_run_v2_service.docs_worker[0]"):
+                resource.get("address") not in ("google_cloud_run_v2_service.docs_worker[0]",
+                                                'google_cloud_run_v2_service.services["iyi-docs"]')):
             errors.append("docs secret used outside its intended runtime")
         if (resource.get("address") == "google_cloud_run_v2_service.docs_worker[0]" and
                 "iyi-docs-database-url" in json.dumps(after)):
@@ -1361,7 +1388,8 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
                         after.get("name") == "iyi-docs"):
                     errors.extend(check_docs_service(resource, after, change, docs_public, docs_image,
-                                                     docs_rollout["pipeline"] if docs_rollout else "off"))
+                                                     docs_rollout["pipeline"] if docs_rollout else "off",
+                                                     docs_rollout["on_demand"] if docs_rollout else False))
         if kind in {"google_monitoring_notification_channel", "google_monitoring_uptime_check_config", "google_monitoring_alert_policy"}:
             errors.extend(packs_monitoring_errors(resource, change, after, plan, changes))
         if kind not in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"} and contains_packs_secret(after):

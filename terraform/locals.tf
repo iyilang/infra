@@ -75,6 +75,11 @@ locals {
       connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
       secret_env      = { DATABASE_URL = "iyi-packs-reader-database-url" }
     }
+    } : {}, local.docs_config.on_demand ? {
+    iyi-docs = {
+      connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
+      secret_env      = { DATABASE_URL = "iyi-docs-database-url" }
+    }
   } : {})
 
   job_database = local.packs_config.database_provision ? {

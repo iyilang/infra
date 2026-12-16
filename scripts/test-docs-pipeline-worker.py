@@ -32,6 +32,12 @@ def check(value, unknown=None):
 
 
 assert not check(valid)
+enabled = copy.deepcopy(valid)
+next(e for e in enabled["template"][0]["containers"][0]["env"] if e["name"] == "DOCS_REQUESTS")["value"] = "1"
+assert not gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker[0]"},
+                                             {"after_unknown": {}}, enabled, image, True)
+assert gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker[0]"},
+                                         {"after_unknown": {}}, valid, image, True)
 for name, value in (("DOCS_BUDGET_TOTAL_SECONDS", "0"), ("DOCS_BUDGET_REQUEST_SECONDS", "86401"),
                     ("DOCS_BUDGET_OWNER_SECONDS", "nan"), ("DOCS_REQUESTS", "1"),
                     ("DOCS_PIN_GENERATION", "../escape"), ("DOCS_PIN_GENERATION", "..")):

@@ -984,7 +984,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
         "public_gate": {"public": public},
-        "docs_gate": {"public": docs_public, "has_image": enabled, "pipeline": docs_pipeline},
+        "docs_gate": {"public": docs_public, "has_image": enabled, "pipeline": docs_pipeline, "on_demand": "false"},
         "docs_pipeline_audiences": {"builder": "https://builder.run.app", "worker": "https://worker.run.app"},
         "docs_builder_auth": {"id_token": "fake-builder-token"},
         "docs_worker_auth": {"id_token": "fake-worker-token"},

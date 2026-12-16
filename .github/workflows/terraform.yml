@@ -606,7 +606,8 @@ jobs:
           else
             has_image=false
           fi
-          printf 'public=%s\nhas_image=%s\npipeline=%s\n' "$public" "$has_image" "$pipeline" >> "$GITHUB_OUTPUT"
+          on_demand=$(jq -r '.on_demand' deploy/docs.json)
+          printf 'public=%s\nhas_image=%s\npipeline=%s\non_demand=%s\n' "$public" "$has_image" "$pipeline" "$on_demand" >> "$GITHUB_OUTPUT"
       # Reconcile any previous transaction before deciding which release path is safe.
       - name: Reconcile and classify Try release
         id: try_release
@@ -707,7 +708,7 @@ jobs:
       # Recovery verification checks current cloud IAM state.
       - name: Provision packs database credentials
         run: python3 scripts/provision-packs-db.py
-      - name: Provision docs worker credential
+      - name: Provision docs database credentials
         if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
         run: python3 scripts/provision-docs-db.py
       - name: Verify live runner recovery
@@ -817,6 +818,13 @@ jobs:
       - name: Check public docs routes
         if: ${{ steps.docs_gate.outputs.pipeline == 'on' }}
         run: python3 scripts/docs-public-smoke.py
+      - name: Check on-demand documentation
+        if: ${{ steps.docs_gate.outputs.on_demand == 'true' }}
+        env:
+          IYI_DOCS_WORKER_URL: ${{ steps.docs_pipeline_audiences.outputs.worker }}
+          IYI_DOCS_WORKER_TOKEN: ${{ steps.docs_worker_auth.outputs.id_token }}
+          IYI_DOCS_RUN_ID: ${{ github.run_id }}
+        run: python3 scripts/docs-on-demand-smoke.py
       - name: Stage Try release candidates
         if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
         timeout-minutes: 15

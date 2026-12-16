@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Provision the Docs worker login after the current catalog migration succeeds."""
+"""Provision Docs login roles after the current catalog migration succeeds."""
 import importlib.util
 import json
 import os
@@ -52,11 +52,16 @@ def provision():
     users = packs.api("GET", f"/instances/{packs.INSTANCE}/users").get("items", [])
     if not isinstance(users, list):
         raise RuntimeError("Unexpected Cloud SQL user list")
-    name, secret = "docs_worker_login", "iyi-docs-worker-database-url"
+    provision_login(users, "docs_worker_login", "docs_worker", "iyi-docs-worker-database-url")
+    if config["on_demand"]:
+        provision_login(users, "docs_web_login", "docs_web", "iyi-docs-database-url")
+
+
+def provision_login(users, name, role, secret):
     matches = [u for u in users if u.get("name") == name]
     if (len(matches) > 1 or (matches and
             (matches[0].get("type", "BUILT_IN") != "BUILT_IN"
-             or matches[0].get("databaseRoles") != ["docs_worker"]))):
+             or matches[0].get("databaseRoles") != [role]))):
         raise RuntimeError("Unexpected Cloud SQL user identity or role membership")
     exists = bool(matches)
     version = packs.enabled_secret(secret)
@@ -70,7 +75,7 @@ def provision():
         from urllib.parse import quote
         password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(40))
         operation = packs.api("POST", f"/instances/{packs.INSTANCE}/users", {
-            "name": name, "password": password, "databaseRoles": ["docs_worker"]})
+            "name": name, "password": password, "databaseRoles": [role]})
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
             result = packs.api("GET", "/operations/" + quote(operation["name"], safe=""))
@@ -83,7 +88,7 @@ def provision():
             raise RuntimeError("Cloud SQL user operation timed out")
         url = f"postgres://{name}:{password}@/packs?host=/cloudsql/{packs.PROJECT}:us-central1:{packs.INSTANCE}"
         packs.gcloud("secrets", "versions", "add", secret, "--data-file=-", input_bytes=url.encode())
-    print("Docs worker credential is present.")
+    print(f"Docs {role} credential is present.")
 
 
 if __name__ == "__main__":

@@ -40,3 +40,25 @@ for mutate in (
 for mask in ({"template": [{"volumes": True}]}, {"template": [{"execution_environment": True}]},
              {"template": [{"containers": [{"startup_probe": True}]}]}):
     assert check(service, mask), mask
+
+web = copy.deepcopy(service)
+web_template = web["template"][0]
+web_container = web_template["containers"][0]
+web_template["volumes"].append({"name": "cloudsql", "cloud_sql_instance": [{"instances": ["iyi-lang:us-central1:iyi-newsletter"]}]})
+web_container["volume_mounts"].append({"name": "cloudsql", "mount_path": "/cloudsql"})
+web_container["env"].append({"name": "DATABASE_URL", "value_source": [{"secret_key_ref": [{"secret": "iyi-docs-database-url", "version": "latest"}]}]})
+def check_web(value):
+    return gate.check_docs_service(resource, value, change, True, image, "on", True)
+assert not check_web(web), check_web(web)
+for mutate in (
+    lambda s: s["template"][0]["volumes"][1]["cloud_sql_instance"][0].update(instances=["other"]),
+    lambda s: s["template"][0]["containers"][0]["volume_mounts"][1].update(mount_path="/other"),
+    lambda s: s["template"][0]["containers"][0]["env"][-1]["value_source"][0]["secret_key_ref"][0].update(secret="other"),
+    lambda s: s["template"][0]["containers"][0]["env"][-1]["value_source"][0]["secret_key_ref"][0].update(version="1"),
+    lambda s: s["template"][0]["containers"][0]["env"][-1].update(value="literal"),
+    lambda s: s["template"][0]["containers"][0]["env"].pop(),
+):
+    candidate = copy.deepcopy(web)
+    mutate(candidate)
+    assert check_web(candidate), candidate
+assert check(web)

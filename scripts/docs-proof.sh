@@ -284,9 +284,9 @@ fetch /std/json/-/exports.json 200
 content_type /std/json/-/exports.json application/json
 jq -e '.compiler == "0.22.0" and any(.modules[]?; .module == "json" or .module == "std/json")' "$tmp/body" >/dev/null ||
   fail 'Docs JSON exports do not identify the expected compiler and module.'
-fetch /docs-assets/docs.css 200
-content_type /docs-assets/docs.css text/css
-grep -Fq '@font-face' "$tmp/body" || fail 'Docs stylesheet is missing.'
+fetch /chrome/fonts.css 200
+content_type /chrome/fonts.css text/css
+grep -Fq '@font-face' "$tmp/body" || fail 'Docs font stylesheet is missing.'
 
 # Derive the real baked object paths from the renderer's authenticated index.
 fetch /std/-/exports.json 200

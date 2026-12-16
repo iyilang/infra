@@ -146,7 +146,7 @@ elif path == "/std/-/exports.json":
              "std": {"modules": modules, "exports": {"std/json": mapped_export}},
              "objects": [{"path": p} for p in objects]}
     body = "not-json" if mutant == "index-json" else json.dumps(index)
-elif path == "/docs-assets/docs.css":
+elif path == "/chrome/fonts.css":
     headers["Content-Type"] = "text/css; charset=utf-8" if mutant != "css-type" else "text/html"
     body = "@font-face{font-family:test}" if mutant != "css-body" else "error"
 else:
@@ -321,7 +321,7 @@ echo domain-test-token
     result, _ = run(**public_options, MUTANT="robots-late-scope")
     assert result.returncode != 0, "a later agent-scoped noindex is not a general directive"
     required = {"/health", "/", "/std", "/browse", "/packages", "/search", "/std/json",
-                "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                "/std/json/-/index.md", "/std/json/-/exports.json", "/chrome/fonts.css",
                 "/std/-/exports.json"}
     controls = set()
     for host in hosts:
@@ -346,13 +346,13 @@ echo domain-test-token
     assert len(repeated) == len(hosts) and controls.isdisjoint(repeated), (controls, repeated)
 
     hosting_paths = ["/", "/health", "/std", "/browse", "/packages", "/search", "/std/json",
-                     "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                     "/std/json/-/index.md", "/std/json/-/exports.json", "/chrome/fonts.css",
                      "@control", *("/" + path for path in STORE)]
     targets = [("iyi-docs.web.app", path) for path in hosting_paths]
     targets += [(host, path) for host in ("iyi-docs.firebaseapp.com", "iyi-docs-example-uc.a.run.app")
                 for path in ("/std", "/health", "@control", "/current")]
     targets += [("docs.iyi.dev", path) for path in ("/health", "/search", "/robots.txt", "/sitemap.xml",
-                "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css", "@control", "/current")]
+                "/std/json/-/index.md", "/std/json/-/exports.json", "/chrome/fonts.css", "@control", "/current")]
     for host, path in targets:
         result, _ = run(**public_options, MUTANT="robots-invalid", MUTANT_HOST=host, MUTANT_PATH=path)
         assert result.returncode != 0, ("invalid noindex accepted", host, path)
@@ -443,7 +443,7 @@ echo domain-test-token
     assert result.returncode == 0, (result.stdout, result.stderr)
     paths = [entry["url"].split(".app", 1)[1].split("?", 1)[0] for entry in log]
     assert paths[:10] == ["/health", "/std", "/browse", "/packages", "/search", "/std/json",
-                          "/std/json/-/index.md", "/std/json/-/exports.json", "/docs-assets/docs.css",
+                          "/std/json/-/index.md", "/std/json/-/exports.json", "/chrome/fonts.css",
                           "/std/-/exports.json"], paths
     assert re.fullmatch(r"/docs-proof-[0-9a-f]{32}", paths[10]), paths
     assert paths[11:] == [*("/" + p for p in STORE), "/health"], paths

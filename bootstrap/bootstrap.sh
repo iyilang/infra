@@ -555,6 +555,56 @@ secret_binding() {
     gcloud secrets add-iam-policy-binding "$secret" --project="$PROJECT"
 }
 
+# Direct policy allowlists do not establish effective access through inheritance or groups.
+docs_direct_policy_check() {
+  local kind=$1 resource=$2 policy binding member role condition allowed
+  shift 2
+  if [[ "$MODE" == dry-run ]]; then
+    print_read_command "$@" --format=json --quiet
+    return 0
+  fi
+  if ! capture_output "$@" --format=json --quiet; then
+    if [[ "$kind" == service ]] && printf '%s' "$CAPTURE_ERROR" | grep -Eiq 'NOT_FOUND|not found|does not exist|(^|[^0-9])404([^0-9]|$)'; then
+      printf 'Cloud Run service %s: ABSENT (no direct policy to inspect)\n' "$resource"
+      return 0
+    fi
+    printf 'UNREADABLE IAM policy on %s: %s\n' "$resource" "$CAPTURE_ERROR" >&2
+    STATUS=1
+    return 1
+  fi
+  policy=$CAPTURED
+  if ! require_iam_policy "$resource" "$policy"; then STATUS=1; return 1; fi
+  while IFS= read -r binding; do
+    role=$(jq -r '.role' <<<"$binding")
+    condition=$(jq -r '.condition.expression // ""' <<<"$binding")
+    while IFS= read -r member; do
+      allowed=0
+      case "$kind" in
+        bucket)
+          case "$role:$member:$condition" in
+            "projects/${PROJECT}/roles/${BUCKET_READ_ROLE}:${DEPLOYER_MEMBER}:"|"projects/${PROJECT}/roles/${BUCKET_READ_ROLE}:${PR_MEMBER}:"|"roles/storage.objectViewer:${DEPLOYER_MEMBER}:"|"roles/storage.objectViewer:serviceAccount:iyi-docs@${PROJECT}.iam.gserviceaccount.com:"|"roles/storage.objectViewer:serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com:") allowed=1 ;;
+            "roles/storage.objectCreator:${DEPLOYER_MEMBER}:resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/attest/\")") allowed=1 ;;
+            "roles/storage.objectCreator:serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com:resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/index/\") || resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/exports/\") || resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/builds/\")") allowed=1 ;;
+            "roles/storage.objectUser:serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com:resource.name == \"projects/_/buckets/${DOCS_BUCKET}/objects/current\"") allowed=1 ;;
+          esac ;;
+        secret)
+          case "$role:$member:$condition" in
+            "roles/secretmanager.viewer:${DEPLOYER_MEMBER}:"|"roles/secretmanager.secretVersionAdder:${DEPLOYER_MEMBER}:"|"projects/${PROJECT}/roles/${SECRET_READ_ROLE}:${PR_MEMBER}:") allowed=1 ;;
+            "roles/secretmanager.secretAccessor:serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com:") if [[ "$resource" == "$DOCS_WORKER_SECRET" ]]; then allowed=1; fi ;;
+            "roles/secretmanager.secretAccessor:serviceAccount:iyi-docs@${PROJECT}.iam.gserviceaccount.com:") if [[ "$resource" == "$DOCS_WEB_SECRET" ]]; then allowed=1; fi ;;
+          esac ;;
+        service)
+          case "$role:$member:$condition" in
+            "roles/run.invoker:serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com:"|"roles/run.invoker:${DEPLOYER_MEMBER}:") allowed=1 ;;
+          esac ;;
+      esac
+      if (( ! allowed )); then
+        drift "unexpected direct IAM binding on ${resource}: ${member} ${role} (condition: ${condition:-none})"
+      fi
+    done < <(jq -r '.members[]' <<<"$binding")
+  done < <(jq -c '.bindings[]?' <<<"$policy")
+}
+
 # Ancestor policies are an additional read-only check. Lack of access cannot
 # establish that inherited grants are absent.
 builder_ancestor_preflight() {
@@ -567,16 +617,18 @@ builder_ancestor_preflight() {
     return 0
   fi
   if ! capture_output gcloud projects get-ancestors "$PROJECT" --format=json --quiet; then
-    echo 'inherited grants: unproven (could not read)'
-    return 0
+    echo 'inherited grants: unproven (could not read); group membership cannot be resolved' >&2
+    STATUS=1
+    return 1
   fi
   ancestors=$CAPTURED
   if ! jq -e --arg project "$PROJECT" 'type == "array" and length > 0 and all(.[];
     ((.resourceId // .) | (.type == "project" or .type == "folder" or .type == "organization") and
       (.id | type == "string" and length > 0))) and
     any(.[]; (.resourceId // .) | .type == "project" and .id == $project)' <<<"$ancestors" >/dev/null 2>&1; then
-    echo 'inherited grants: unproven (could not read)'
-    return 0
+    echo 'inherited grants: unproven (invalid inventory); group membership cannot be resolved' >&2
+    STATUS=1
+    return 1
   fi
   while IFS=$'\t' read -r type id; do
     case "$type" in
@@ -594,9 +646,11 @@ builder_ancestor_preflight() {
     fi
   done < <(jq -r '.[] | (.resourceId // .) | [.type, .id] | @tsv' <<<"$ancestors")
   if ((unproven)); then
-    echo 'inherited grants: unproven (could not read)'
+    echo 'inherited grants: unproven (could not read); group membership cannot be resolved' >&2
+    STATUS=1
+    return 1
   else
-    echo 'inherited grants: inspected readable ancestor policies'
+    echo 'inherited grants: inspected readable ancestor policies; group membership cannot be resolved'
   fi
 }
  
@@ -1144,10 +1198,22 @@ if ((docs_present)); then
     "resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/attest/\")"
   bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
   bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
-  bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectCreator
+  bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectCreator \
+    "resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/index/\") || resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/exports/\") || resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/builds/\")"
   bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectUser \
     "resource.name == \"projects/_/buckets/${DOCS_BUCKET}/objects/current\""
 fi
+if ((docs_present)); then
+  docs_direct_policy_check bucket "gs://${DOCS_BUCKET}" gcloud storage buckets get-iam-policy "gs://${DOCS_BUCKET}" --project="$PROJECT"
+fi
+for docs_secret in "$DOCS_WORKER_SECRET" "$DOCS_WEB_SECRET"; do
+  docs_direct_policy_check secret "$docs_secret" gcloud secrets get-iam-policy "$docs_secret" --project="$PROJECT"
+done
+for docs_service in iyi-docs-worker iyi-docs-builder; do
+  docs_direct_policy_check service "$docs_service" gcloud run services get-iam-policy "$docs_service" --project="$PROJECT" --region="$REGION"
+done
+echo 'Direct IAM inspection does not cover inherited access, group membership, or custom-role effective permissions.'
+
 if ((registry_present)); then
   registry_binding "$DEPLOYER_MEMBER" roles/artifactregistry.writer
   registry_binding "$PR_MEMBER" "projects/${PROJECT}/roles/${REGISTRY_READ_ROLE}"
@@ -1187,7 +1253,7 @@ Firebase Hosting Admin can modify and delete every Hosting site in the project, 
 run.services.setIamPolicy applies project-wide and can change access on any Cloud Run service.
 API enablement, Cloud Run creation/updates, and log exclusions are project-wide.
 Deploying code as the individually authorized runtime identities can exercise their data and staging-key access.
-PR access to state may expose any sensitive values stored there. IAM policies outside the project, readable ancestors, and bootstrap's inspected resources are not checked for builder grants.
+PR access to state may expose any sensitive values stored there. Group membership and IAM policies outside the inspected resources are not checked for builder grants.
 EOF
 if [[ "$MODE" == check ]]; then
   if ((STATUS == 0)); then

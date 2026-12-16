@@ -130,7 +130,8 @@ def build_fixture():
         grant("roles/storage.objectCreator", deployer, 'resource.name.startsWith("projects/_/buckets/iyi-iyi-lang-docs-objects/objects/attest/")'),
         grant("roles/storage.objectViewer", "serviceAccount:iyi-docs@iyi-lang.iam.gserviceaccount.com"),
         grant("roles/storage.objectViewer", WORKER),
-        grant("roles/storage.objectCreator", WORKER),
+        grant("roles/storage.objectCreator", WORKER,
+              'resource.name.startsWith("projects/_/buckets/iyi-iyi-lang-docs-objects/objects/index/") || resource.name.startsWith("projects/_/buckets/iyi-iyi-lang-docs-objects/objects/exports/") || resource.name.startsWith("projects/_/buckets/iyi-iyi-lang-docs-objects/objects/builds/")'),
         grant("roles/storage.objectUser", WORKER, 'resource.name == "projects/_/buckets/iyi-iyi-lang-docs-objects/objects/current"'),
     ], docs_bucket
     for secret, runtime in (("iyi-docs-worker-database-url", WORKER),
@@ -162,9 +163,10 @@ def fake_gcloud(words):
         if scenario == "ancestors-unreadable":
             print("PERMISSION_DENIED", file=sys.stderr)
             raise SystemExit(1)
-        result = [{"resourceId": {"type": "project", "id": "iyi-lang"}},
-                  {"resourceId": {"type": "folder", "id": "123"}},
-                  {"resourceId": {"type": "organization", "id": "456"}}]
+        result = "invalid" if scenario == "ancestors-malformed" else [
+            {"resourceId": {"type": "project", "id": "iyi-lang"}},
+            {"resourceId": {"type": "folder", "id": "123"}},
+            {"resourceId": {"type": "organization", "id": "456"}}]
     elif words[:2] == ["services", "list"]:
         print("\n".join(["iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
                          "cloudresourcemanager.googleapis.com", "artifactregistry.googleapis.com",
@@ -240,6 +242,21 @@ def fake_gcloud(words):
                     else:
                         binding["condition"]["expression"] += " && false"
         bindings = state["policies"].get(key, [])
+        if scenario == "ancestor-policy-unreadable" and key == "resource-manager folders 123":
+            print("PERMISSION_DENIED", file=sys.stderr)
+            raise SystemExit(1)
+        if scenario == "docs-worker-unconditional" and key == "storage buckets gs://iyi-iyi-lang-docs-objects":
+            bindings = bindings + [{"role": "roles/storage.objectCreator", "members": [WORKER]}]
+        if scenario == "docs-bucket-outsider" and key == "storage buckets gs://iyi-iyi-lang-docs-objects":
+            bindings = bindings + [{"role": "roles/storage.objectAdmin", "members": ["user:attacker@example.test"]}]
+        if scenario == "docs-web-bucket-writer" and key == "storage buckets gs://iyi-iyi-lang-docs-objects":
+            bindings = bindings + [{"role": "roles/storage.objectCreator", "members": [f"serviceAccount:{DOCS_EMAIL}"]}]
+        if scenario == "docs-web-worker-secret" and key == "secrets iyi-docs-worker-database-url":
+            bindings = bindings + [{"role": "roles/secretmanager.secretAccessor", "members": [f"serviceAccount:{DOCS_EMAIL}"]}]
+        if scenario in ("docs-service-outsider", "docs-worker-service-outsider") and key == (
+            "run services iyi-docs-builder" if scenario == "docs-service-outsider" else "run services iyi-docs-worker"
+        ):
+            bindings = bindings + [{"role": "roles/run.invoker", "members": ["user:attacker@example.test"]}]
         if scenario == "builder-project-grant" and key == "projects iyi-lang":
             bindings = bindings + [{"role": "roles/viewer", "members": [BUILDER]}]
         if scenario == "builder-bucket-grant" and key == "storage buckets gs://iyi-iyi-lang-docs-objects":
@@ -322,8 +339,8 @@ def main():
             if "Bootstrap check: all required resources are present and compatible." not in result.stdout:
                 raise AssertionError(f"{scenario}: missing clean summary")
         result = run_check(directory, "ancestors-unreadable")
-        if result.returncode != 0 or "inherited grants: unproven (could not read)" not in result.stdout:
-            raise AssertionError(f"unreadable ancestors not reported honestly: {result.stdout}\n{result.stderr}")
+        if result.returncode == 0 or "inherited grants: unproven (could not read)" not in result.stderr:
+            raise AssertionError(f"unreadable ancestors were accepted: {result.stdout}\n{result.stderr}")
         result = run_check(directory, "missing-new-accounts")
         if result.returncode == 0:
             raise AssertionError("missing new runtime accounts were accepted")
@@ -332,6 +349,14 @@ def main():
             if expected not in result.stdout + result.stderr:
                 raise AssertionError(f"missing account not reported: {expected}\n{result.stderr}\n{result.stdout}")
         for scenario, expected in (
+            ("ancestors-malformed", "inherited grants: unproven (invalid inventory)"),
+            ("ancestor-policy-unreadable", "inherited grants: unproven (could not read)"),
+            ("docs-worker-unconditional", f"unexpected direct IAM binding on gs://iyi-iyi-lang-docs-objects: {WORKER} roles/storage.objectCreator"),
+            ("docs-bucket-outsider", "unexpected direct IAM binding on gs://iyi-iyi-lang-docs-objects: user:attacker@example.test roles/storage.objectAdmin"),
+            ("docs-web-bucket-writer", f"unexpected direct IAM binding on gs://iyi-iyi-lang-docs-objects: serviceAccount:{DOCS_EMAIL} roles/storage.objectCreator"),
+            ("docs-web-worker-secret", f"unexpected direct IAM binding on iyi-docs-worker-database-url: serviceAccount:{DOCS_EMAIL} roles/secretmanager.secretAccessor"),
+            ("docs-service-outsider", "unexpected direct IAM binding on iyi-docs-builder: user:attacker@example.test roles/run.invoker"),
+            ("docs-worker-service-outsider", "unexpected direct IAM binding on iyi-docs-worker: user:attacker@example.test roles/run.invoker"),
             ("billing-other-account", "DRIFT: the supplied billing account"),
             ("billing-disabled", "DRIFT: the supplied billing account"),
             ("account-extra-grant", f"DRIFT: service account {RUNTIME_EMAIL} grants access beyond"),

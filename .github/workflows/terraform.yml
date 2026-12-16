@@ -682,6 +682,15 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-apply.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1
           fi
+      # The catalog job applies its migrations before refreshing the catalog.
+      - name: Run updated Packs catalog job
+        run: |
+          changed=$(jq -r 'if type != "array" or any(.[]; type != "string") then error("invalid image list") else any(.[]; startswith("us-central1-docker.pkg.dev/iyi-lang/iyi/packs-catalog:")) end' "$RUNNER_TEMP/iyi-images/tags.json")
+          case "$changed" in
+            true) gcloud run jobs execute iyi-packs-catalog --project="$IYI_PROJECT_ID" --region=us-central1 --wait ;;
+            false) echo 'Packs catalog image unchanged.' ;;
+            *) echo '::error::Invalid Packs catalog image selection.' >&2; exit 1 ;;
+          esac
       - name: Stage Try release candidates
         if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
         timeout-minutes: 15

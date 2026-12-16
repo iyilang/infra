@@ -31,7 +31,7 @@
   },
   "try": {
     "source": "https://github.com/iyilang/try.git",
-    "commit": "f7ec323102dd8ea20fa1ce12bdb7ba4bc2a5af50",
+    "commit": "f02dc9a7b1c35837c8a997cedb741cd01b51c74b",
     "context": ".",
     "dockerfile": "Dockerfile"
   },
@@ -43,7 +43,7 @@
   },
   "guides": {
     "source": "https://github.com/iyilang/guides.git",
-    "commit": "d12e1eb79f93e3e39243e34b2fd0f923de519563",
+    "commit": "4ba7997b0d6471be777744e7ab1b4eaa00e01009",
     "context": ".",
     "dockerfile": "Dockerfile"
   },

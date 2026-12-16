@@ -339,7 +339,9 @@ def validation_stoop_contract(body):
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py", "test-packs-credential.py",
             "test-docs-credential.py", "test-docs-builder-probes.py", "test-docs-builder-proof.py",
-            "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py", "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py",
+            "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py",
+            "test-docs-store-mirror.py", "test-docs-preapply.py", "test-docs-recovery-order.py", "test-docs-origin-check.py",
+            "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py",
             "test-docs-pipeline-worker.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
             "test-try-compat-proof.py", "test-try-live-smoke.py",
@@ -1002,6 +1004,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
         "docs_proof_auth": {"id_token": "fake-token"},
         "docs_public_origin": {"url": "https://iyi-docs-example-uc.a.run.app"},
+        "docs_public_origin_check": {},
         "docs_public_deploy": {},
         "docs_public_proof": {},
         "docs_containment_auth": {},
@@ -1080,6 +1083,7 @@ SCENARIOS = (
     (("Check docs worker publication",), {"docs_pipeline": "dark"}, TRY_FAILED),
     ((), {"docs_public": "true"}, OK),
     (("docs_public_origin",), {"docs_public": "true"}, DOCS_FAILED),
+    (("docs_public_origin_check",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_deploy",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_proof",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_proof", "docs_rollback"), {"docs_public": "true"}, DOCS_FAILED),
@@ -1133,6 +1137,17 @@ def scenarios_hold(text):
     return True
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
+
+# After rollback Hosting has no rewrite. A normal deploy must verify the origin,
+# restore Hosting, and only then call the public host.
+_, ran, outputs = replay_apply(job_in(workflow, "apply"), docs_public="true", docs_pipeline="on")
+recovery_steps = ("Verify Docs origin before Hosting", "Deploy public Docs Hosting", "Check public docs routes", "Prove public Docs")
+require(all(name in ran for name in recovery_steps) and
+        [ran.index(name) for name in recovery_steps] == sorted(ran.index(name) for name in recovery_steps) and
+        outputs["docs_public_proof"] == "success", "Docs Hosting recovery order failed")
+_, ran, _ = replay_apply(job_in(workflow, "apply"), ("docs_public_origin_check",), docs_public="true", docs_pipeline="on")
+require("Deploy public Docs Hosting" not in ran and "Roll back unproved Docs" in ran,
+        "unhealthy authenticated origin must not restore the rewrite")
 
 state, output = replay(workflow, ("docs_proof_auth",), outputs_on_failure=("docs_proof_auth",))
 require(state == DOCS_FAILED and output["docs_auth"] == "failure" and output["docs_proof"] == "success",

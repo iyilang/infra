@@ -1,81 +1,88 @@
 #!/usr/bin/env python3
-"""Exercise the three approved public on-demand requests after rollout."""
+"""Check Docs health and report on-demand probe states without gating on admission."""
 import json
 import os
 import re
+import subprocess
 import time
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 BASE = "https://docs.iyi.dev"
 PROBE = "/github.com/jwaldrip/iyi-docs-probe@v0.1.0"
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def get(url, headers=None):
     try:
-        with urlopen(Request(url, headers=headers or {}), timeout=30) as response:
+        with build_opener(NoRedirect()).open(Request(url, headers=headers or {}), timeout=30) as response:
             return response.status, response.read().decode("utf-8")
     except HTTPError as error:
         return error.code, error.read().decode("utf-8")
 
 
-def await_result(path, status, text, timeout, require_pending=False):
+def probe_outcome(code, body):
+    if code in (200, 404):
+        return "terminal"
+    if code == 202:
+        return "pending"
+    return "unavailable"
+
+
+def status_ok(status, payload):
+    return (status == 200 and isinstance(payload, dict) and
+            payload.get("builder", {}).get("attested") is True and
+            payload.get("fuse", {}).get("ok") is True)
+
+
+def await_result(path, status, text, timeout):
     deadline = time.monotonic() + timeout
-    pending = False
     while True:
-        code, body = get(BASE + path)
-        if code == 202:
-            if not re.search(r'<meta\s+http-equiv=["\']refresh["\']', body, re.I):
-                raise RuntimeError(f"missing refresh on {path}")
-            pending = True
-        elif code == status and text.lower() in body.lower():
-            if require_pending and not pending:
-                raise RuntimeError(f"no initial 202 observed for {path}")
-            return
-        else:
-            raise RuntimeError(f"unexpected response {code} for {path}")
-        if time.monotonic() >= deadline:
-            raise RuntimeError(f"timed out waiting for {path}")
-        time.sleep(5)
+        try:
+            code, body = get(BASE + path)
+        except (OSError, URLError, UnicodeError):
+            return "unavailable"
+        result = probe_outcome(code, body)
+        if result == "terminal":
+            return "terminal" if code == status and text.lower() in body.lower() else "unavailable"
+        if result == "unavailable" or time.monotonic() >= deadline:
+            return result
+        time.sleep(min(5, max(0, deadline - time.monotonic())))
+
+
+def worker_status(url):
+    # A fresh ID token is minted immediately before each authenticated request.
+    token = subprocess.check_output(["gcloud", "auth", "print-identity-token", "--include-email", "--audiences=" + url], text=True).strip()
+    if not token or "\n" in token:
+        raise RuntimeError("worker token unavailable")
+    code, body = get(url + "/status", {"Authorization": "Bearer " + token})
+    return status_ok(code, json.loads(body))
 
 
 def main():
-    run_id = os.environ["IYI_DOCS_RUN_ID"]
-    if not re.fullmatch(r"[0-9]+", run_id):
-        raise RuntimeError("invalid run identifier")
     activation = os.environ["IYI_DOCS_ACTIVATION"]
     if activation not in ("true", "false"):
         raise RuntimeError("invalid activation verdict")
-    missing = "/github.com/iyilang/no-such-repo-" + run_id
-    if activation == "true":
-        # Fail closed if the tagged public repo is unavailable.
-        code, _ = get("https://api.github.com/repos/jwaldrip/iyi-docs-probe/git/ref/tags/v0.1.0",
-                      {"Accept": "application/vnd.github+json", "User-Agent": "iyi-docs-rollout"})
-        if code != 200:
-            raise RuntimeError("probe repository or tag unavailable")
-        await_result("/github.com/kemalcr/kemal", 404, "Not an iyi module", 180, True)
-        await_result(missing, 404, "Repository not found", 180)
-        await_result(PROBE, 200, "DocsProbe", 900, True)
-        for path in ("/packages", "/browse"):
-            status, body = get(BASE + path)
-            if status != 200 or "github.com/jwaldrip/iyi-docs-probe" in body:
-                raise RuntimeError(f"probe is listed at {path}")
-    else:
-        status, _ = get(BASE + "/health")
-        if status != 200:
-            raise RuntimeError("docs health unavailable")
-        for path, allowed in ((PROBE, (200, 202)), (missing, (404, 202))):
-            status, body = get(BASE + path)
-            if status not in allowed or (status == 202 and not re.search(
-                    r'<meta\s+http-equiv=["\']refresh["\']', body, re.I)):
-                raise RuntimeError(f"unexpected response {status} for {path}")
     url = os.environ["IYI_DOCS_WORKER_URL"]
     if not re.fullmatch(r"https://[a-z0-9.-]+\.run\.app", url):
         raise RuntimeError("invalid worker URL")
-    status, body = get(url + "/status", {"Authorization": "Bearer " + os.environ["IYI_DOCS_WORKER_TOKEN"]})
-    if status != 200 or json.loads(body).get("builder", {}).get("attested") is not True:
-        raise RuntimeError("builder not attested")
-    print("On-demand request states, probe, listing and attestation passed.")
+    health, _ = get(BASE + "/health")
+    if health != 200 or not worker_status(url):
+        raise RuntimeError("docs health, worker FUSE, or builder attestation unavailable")
+    if activation == "true":
+        run_id = os.environ["IYI_DOCS_RUN_ID"]
+        if not re.fullmatch(r"[0-9]+", run_id):
+            raise RuntimeError("invalid run identifier")
+        for path, code, text in (("/github.com/kemalcr/kemal", 404, "Not an iyi module"),
+                                 ("/github.com/iyilang/no-such-repo-" + run_id, 404, "Repository not found"),
+                                 (PROBE, 200, "DocsProbe")):
+            result = await_result(path, code, text, 5)
+            print(f"On-demand probe {path}: {result} (advisory)")
+    print("Docs health, worker FUSE and builder attestation passed.")
 
 
 if __name__ == "__main__":

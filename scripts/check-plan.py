@@ -1023,11 +1023,15 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
             for key, value in expected.items():
                 if env[key].get("value", "") != value or env[key].get("value_source") not in (None, []):
                     raise ValueError("worker environment value")
-            for key in budget_names:
-                value = env[key].get("value")
-                if (not isinstance(value, str) or not re.fullmatch(r"[0-9]+", value) or
-                        not 1 <= int(value) <= 86400 or env[key].get("value_source") not in (None, [])):
+            budgets = {"DOCS_BUDGET_TOTAL_SECONDS": "28800",
+                       "DOCS_BUDGET_REQUEST_SECONDS": "14400",
+                       "DOCS_BUDGET_OWNER_SECONDS": "7200"}
+            for key, value in budgets.items():
+                if env[key].get("value") != value or env[key].get("value_source") not in (None, []):
                     raise ValueError("worker budget")
+            if not (int(budgets["DOCS_BUDGET_OWNER_SECONDS"]) <= int(budgets["DOCS_BUDGET_REQUEST_SECONDS"])
+                    <= int(budgets["DOCS_BUDGET_TOTAL_SECONDS"])):
+                raise ValueError("worker budget ordering")
             ref = single_block(single_block(env["DATABASE_URL"].get("value_source")).get("secret_key_ref"))
             if (ref.get("secret") != "iyi-docs-worker-database-url" or ref.get("version") != "latest" or
                     env["DATABASE_URL"].get("value") not in (None, "")):

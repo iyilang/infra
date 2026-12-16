@@ -38,7 +38,9 @@ assert not gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_se
                                              {"after_unknown": {}}, enabled, image, True)
 assert gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker[0]"},
                                          {"after_unknown": {}}, valid, image, True)
-for name, value in (("DOCS_BUDGET_TOTAL_SECONDS", "0"), ("DOCS_BUDGET_REQUEST_SECONDS", "86401"),
+for name, value in (("DOCS_BUDGET_TOTAL_SECONDS", "28801"), ("DOCS_BUDGET_REQUEST_SECONDS", "14401"),
+                    ("DOCS_BUDGET_OWNER_SECONDS", "7201"), ("DOCS_BUDGET_TOTAL_SECONDS", "28799"),
+                    ("DOCS_BUDGET_TOTAL_SECONDS", "0"), ("DOCS_BUDGET_REQUEST_SECONDS", "86401"),
                     ("DOCS_BUDGET_OWNER_SECONDS", "nan"), ("DOCS_REQUESTS", "1"),
                     ("DOCS_PIN_GENERATION", "../escape"), ("DOCS_PIN_GENERATION", "..")):
     candidate = copy.deepcopy(valid)

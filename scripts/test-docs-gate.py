@@ -56,6 +56,7 @@ def proof_contract(body):
     gate_step = step(body, "Read the Docs public gate")
     checked_apply = step(body, "Apply checked plan")
     origin = step(body, "Read public Docs origin")
+    origin_check = step(body, "Verify Docs origin before Hosting")
     deploy = step(body, "Deploy public Docs Hosting")
     public_proof = step(body, "Prove public Docs")
     rollback = step(body, "Roll back unproved Docs")
@@ -66,7 +67,7 @@ def proof_contract(body):
         "Read the Docs public gate", "Create and check plan", "Apply checked plan",
         "Prove private Try previews", "Read Docs proof audience", "Prove private Docs",
         "Deploy Hosting", "Smoke published Try and Guides routes", "Read public Docs origin",
-        "Deploy public Docs Hosting", "Prove public Docs", "Roll back unproved Docs",
+        "Verify Docs origin before Hosting", "Deploy public Docs Hosting", "Prove public Docs", "Roll back unproved Docs",
         "Restore private Docs Hosting")]
     return (all(n >= 0 for n in order) and order == sorted(order) and
             "if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}" in audience and
@@ -83,6 +84,9 @@ def proof_contract(body):
             "continue-on-error: true" in proof and "continue-on-error: true" in origin and
             "continue-on-error: true" in deploy and "continue-on-error: true" in public_proof and
             "continue-on-error: true" in rollback and
+            "steps.docs_public_origin.outcome == 'success'" in origin_check and
+            "run: python3 scripts/docs-origin-check.py" in origin_check and
+            "steps.docs_public_origin_check.outcome == 'success'" in deploy and
             "steps.docs_public_origin.outcome == 'success'" in deploy and
             "steps.docs_public_deploy.outcome == 'success'" in public_proof and
             "IYI_DOCS_PROOF_MODE: public" in public_proof and
@@ -119,6 +123,8 @@ for old, new in (
     ("docs_auth: ${{ steps.docs_proof_auth.outcome }}", "docs_auth: ${{ steps.docs_audience.outcome }}"),
     ("docs_proof: ${{ steps.docs_proof.outcome }}", "docs_proof: ${{ steps.docs_audience.outcome }}"),
     ("steps.docs_public_origin.outcome == 'success'", "steps.docs_public_origin.outcome != 'success'"),
+    ("steps.docs_public_origin_check.outcome == 'success'", "steps.docs_public_origin_check.outcome != 'success'"),
+    ("run: python3 scripts/docs-origin-check.py", "run: true"),
     ("steps.docs_public_deploy.outcome == 'success'", "steps.docs_public_deploy.outcome != 'success'"),
     ("always() && steps.docs_gate.outputs.public == 'true'", "success() && steps.docs_gate.outputs.public == 'true'"),
     ("steps.checked_apply.outputs.started == 'true'", "steps.checked_apply.outputs.started == 'false'"),

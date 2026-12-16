@@ -49,6 +49,18 @@ The deployer can create project log exclusions and enable project APIs. Those pe
 
 The existing Firebase admin service account holds project-wide token-creator permission. The deployer must not be able to impersonate it. Effective permission checks and the first CI plan remain unproven until the one-time bootstrap has run.
 
+## Documentation pipeline
+
+The proposed builder runs at most two instances, each with 2 vCPU and 4 GiB.
+The worker runs at most one instance with 1 vCPU and 2 GiB. Both scale to zero
+and use request-based billing. The worker's daily builder budgets are 28,800
+seconds total, 14,400 seconds for requests, and 7,200 seconds per owner. Those
+limits apply to builder time, not to a monetary charge or every component.
+
+The design's unverified list-price estimate is about $63 per month if the total
+builder budget is exhausted daily, plus storage and other charges. This is not
+observed billing. The existing budget alert remains in place.
+
 ## Packs catalog
 
 The planned packs database shares the newsletter Cloud SQL instance. A scheduled

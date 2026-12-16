@@ -343,11 +343,16 @@ def validation_stoop_contract(body):
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py", "test-packs-credential.py",
+            "test-docs-credential.py", "test-docs-builder-probes.py", "test-docs-builder-proof.py",
+            "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py",
+            "test-docs-store-mirror.py", "test-docs-preapply.py", "test-docs-recovery-order.py", "test-docs-origin-check.py",
+            "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py",
+            "test-docs-pipeline-worker.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
             "test-try-compat-proof.py", "test-try-live-smoke.py",
             "test-try-recover.py",
         )],
-        "shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
+        "shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh",
     ]
 
 
@@ -978,14 +983,20 @@ def step_condition(expression, values):
 
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true", docs_public="false",
-                 try_ready="true", outputs_on_failure=(), mode="closed"):
+                 try_ready="true", outputs_on_failure=(), mode="closed", docs_pipeline="off"):
     """Replay the parsed apply job with injected step results: guards, masking and outputs."""
     job = job_model(body, "apply")
     failed, outcomes, outputs, ran = False, {}, {}, []
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
         "public_gate": {"public": public},
-        "docs_gate": {"public": docs_public, "has_image": enabled},
+        "docs_gate": {"public": docs_public, "has_image": enabled, "pipeline": docs_pipeline, "on_demand": "false"},
+        "docs_pipeline_audiences": {"builder": "https://builder.run.app", "worker": "https://worker.run.app"},
+        "docs_builder_auth": {"id_token": "fake-builder-token"},
+        "docs_worker_auth": {"id_token": "fake-worker-token"},
+        "docs_preapply_audience": {"worker": "https://worker.run.app"},
+        "docs_preapply_auth": {"id_token": "fake-worker-token"},
+        "docs_activation": {"activation": "false"},
         "checked_apply": {"started": "true"},
         "try_release": {"mode": mode, "quarantine": "false" if mode == "zero-downtime" else "true"},
         "try_audiences": {"front": "https://iyi-try.example.run.app",
@@ -997,6 +1008,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
         "docs_proof_auth": {"id_token": "fake-token"},
         "docs_public_origin": {"url": "https://iyi-docs-example-uc.a.run.app"},
+        "docs_public_origin_check": {},
         "docs_public_deploy": {},
         "docs_public_proof": {},
         "docs_containment_auth": {},
@@ -1070,8 +1082,12 @@ DOCS_FAILED = dict(opened=True, closed=False, apply="success", recovery=False, d
 TRY_FAILED = dict(opened=False, closed=True, apply="failure", recovery=True, docs=None)
 SCENARIOS = (
     ((), {}, OK),
+    ((), {"docs_pipeline": "dark"}, OK),
+    (("Attest docs builder revision",), {"docs_pipeline": "dark"}, TRY_FAILED),
+    (("Check docs worker publication",), {"docs_pipeline": "dark"}, TRY_FAILED),
     ((), {"docs_public": "true"}, OK),
     (("docs_public_origin",), {"docs_public": "true"}, DOCS_FAILED),
+    (("docs_public_origin_check",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_deploy",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_proof",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_proof", "docs_rollback"), {"docs_public": "true"}, DOCS_FAILED),
@@ -1125,6 +1141,17 @@ def scenarios_hold(text):
     return True
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
+
+# After rollback Hosting has no rewrite. A normal deploy must verify the origin,
+# restore Hosting, and only then call the public host.
+_, ran, outputs = replay_apply(job_in(workflow, "apply"), docs_public="true", docs_pipeline="on")
+recovery_steps = ("Verify Docs origin before Hosting", "Deploy public Docs Hosting", "Check public docs routes", "Prove public Docs")
+require(all(name in ran for name in recovery_steps) and
+        [ran.index(name) for name in recovery_steps] == sorted(ran.index(name) for name in recovery_steps) and
+        outputs["docs_public_proof"] == "success", "Docs Hosting recovery order failed")
+_, ran, _ = replay_apply(job_in(workflow, "apply"), ("docs_public_origin_check",), docs_public="true", docs_pipeline="on")
+require("Deploy public Docs Hosting" not in ran and "Roll back unproved Docs" in ran,
+        "unhealthy authenticated origin must not restore the rewrite")
 
 state, output = replay(workflow, ("docs_proof_auth",), outputs_on_failure=("docs_proof_auth",))
 require(state == DOCS_FAILED and output["docs_auth"] == "failure" and output["docs_proof"] == "success",

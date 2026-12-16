@@ -7,6 +7,7 @@ mock_provider "google-beta" {}
 
 variables {
   docs_accounts_ready = true
+  docs_pipeline_ready = true
   service_images      = { iyi-docs = "us-central1-docker.pkg.dev/iyi-lang/iyi/docs:000000000000-000000000000" }
 }
 

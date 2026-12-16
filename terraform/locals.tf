@@ -1,6 +1,8 @@
 locals {
-  docs_public = jsondecode(file("${path.module}/../deploy/docs.json")).public
-  sites       = toset(concat(["iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"], var.try_accounts_ready ? ["iyi-try", "iyi-guides"] : [], var.docs_accounts_ready ? ["iyi-docs"] : []))
+  docs_config           = merge({ pipeline = "off", on_demand = false }, jsondecode(file("${path.module}/../deploy/docs.json")))
+  docs_public           = local.docs_config.public
+  docs_pipeline_enabled = var.docs_pipeline_ready && try(length(trimspace(var.service_images["iyi-docs-builder"])) > 0 && length(trimspace(var.service_images["iyi-docs-worker"])) > 0, false)
+  sites                 = toset(concat(["iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"], var.try_accounts_ready ? ["iyi-try", "iyi-guides"] : [], var.docs_accounts_ready ? ["iyi-docs"] : []))
 
   # Only explicitly supplied, nonempty images are deployed.
   service_definitions = {
@@ -8,7 +10,7 @@ locals {
     iyi-sum        = { site = "iyi-sum", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-sum-reader", args = ["sum"], env = {} }
     iyi-packs      = { site = "iyi-packs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-packs", args = [], env = { PACKS_URL = lookup(var.public_base_urls, "iyi-packs", google_firebase_hosting_site.sites["iyi-packs"].default_url), IYI_WEB_ENV = "production", DOCS_URL = "https://docs.iyi.dev", PACKS_CATALOG_MAX_AGE = "46800" } }
     iyi-newsletter = { site = "iyi-newsletter", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-newsletter", args = [], env = { BASE_URL = lookup(var.public_base_urls, "iyi-newsletter", google_firebase_hosting_site.sites["iyi-newsletter"].default_url), IYI_WEB_ENV = "production" } }
-    iyi-docs       = { site = "iyi-docs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-docs", args = [], env = { IYI_WEB_ENV = "production", DOCS_DIR = "/app/docs-store", DOCS_CANONICAL_ORIGIN = "https://docs.iyi.dev" } }
+    iyi-docs       = { site = "iyi-docs", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 2, account = "iyi-docs", args = [], env = { IYI_WEB_ENV = "production", DOCS_DIR = local.docs_config.pipeline == "on" ? "/docs-store" : "/app/docs-store", DOCS_CANONICAL_ORIGIN = "https://docs.iyi.dev" } }
     iyi-try = { site = "iyi-try", ingress = "INGRESS_TRAFFIC_ALL", max_instances = 1, account = "iyi-try", args = [], env = {
       RUNNER_URL           = var.try_accounts_ready ? try(google_cloud_run_v2_service.try_runner["iyi-try-runner"].uri, "") : ""
       RUNNER_AUTH          = "metadata"
@@ -72,6 +74,11 @@ locals {
     iyi-packs = {
       connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
       secret_env      = { DATABASE_URL = "iyi-packs-reader-database-url" }
+    }
+    } : {}, local.docs_config.on_demand ? {
+    iyi-docs = {
+      connection_name = "${var.project_id}:${var.region}:iyi-newsletter"
+      secret_env      = { DATABASE_URL = "iyi-docs-database-url" }
     }
   } : {})
 

@@ -5,6 +5,7 @@ run "packs_disabled" {
   command = plan
   variables {
     docs_accounts_ready = true
+    docs_pipeline_ready = true
     service_images = {
       iyi-ingest        = "example.test/ingest:old"
       iyi-sum-sequencer = "example.test/sequencer:old"

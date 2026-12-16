@@ -41,6 +41,7 @@ mock_provider "google" {}
 mock_provider "google-beta" {}
 variables {
   docs_accounts_ready = true
+  docs_pipeline_ready = true
   service_images = { iyi-packs-catalog = "example.test/packs-catalog:approved" }
 }
 run "enabled_catalog" {
@@ -114,6 +115,7 @@ mock_provider "google" {}
 mock_provider "google-beta" {}
 variables {
   docs_accounts_ready = true
+  docs_pipeline_ready = true
   service_images = {
     iyi-packs-catalog = "example.test/packs-catalog:approved"
     iyi-packs = "example.test/packs:approved"

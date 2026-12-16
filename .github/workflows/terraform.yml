@@ -80,6 +80,8 @@ jobs:
           stoop run -- python3 scripts/test-docs-worker-smoke.py
           stoop run -- python3 scripts/test-docs-store-proof.py
           stoop run -- python3 scripts/test-docs-catalog-coverage.py
+          stoop run -- python3 scripts/test-docs-activation.py
+          stoop run -- python3 scripts/test-docs-on-demand-smoke.py
           stoop run -- python3 scripts/test-docs-mounted-plan.py
           stoop run -- python3 scripts/test-docs-pipeline-plan.py
           stoop run -- python3 scripts/test-docs-pipeline-worker.py
@@ -705,6 +707,11 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - name: Classify on-demand activation
+        id: docs_activation
+        if: ${{ steps.docs_gate.outputs.on_demand == 'true' }}
+        run: |
+          python3 scripts/docs-activation.py "$RUNNER_TEMP/iyi-plan.json" >> "$GITHUB_OUTPUT"
       # Recovery verification checks current cloud IAM state.
       - name: Provision packs database credentials
         run: python3 scripts/provision-packs-db.py
@@ -824,6 +831,7 @@ jobs:
           IYI_DOCS_WORKER_URL: ${{ steps.docs_pipeline_audiences.outputs.worker }}
           IYI_DOCS_WORKER_TOKEN: ${{ steps.docs_worker_auth.outputs.id_token }}
           IYI_DOCS_RUN_ID: ${{ github.run_id }}
+          IYI_DOCS_ACTIVATION: ${{ steps.docs_activation.outputs.activation }}
         run: python3 scripts/docs-on-demand-smoke.py
       - name: Stage Try release candidates
         if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}

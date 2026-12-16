@@ -7,8 +7,8 @@ import re
 import sys
 from urllib.request import urlopen
 
-VERSION = re.compile(r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
-MODULE = re.compile(r"^github\.com/[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*(?:/v[2-9][0-9]*)?$")
+VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?\Z")
+MODULE = re.compile(r"github\.com/([a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?)/([a-z0-9][a-z0-9._-]{0,99})(?:/(v(?:[2-9]|[1-9][0-9]+)))?\Z")
 
 
 def catalog_entries(catalog):
@@ -22,12 +22,18 @@ def catalog_entries(catalog):
         if entry.get("kind") == "application" or entry.get("hidden") is True:
             continue
         module = entry.get("module")
-        if not isinstance(module, str) or not MODULE.fullmatch(module) or module in result:
+        match = MODULE.fullmatch(module) if isinstance(module, str) else None
+        if (not match or ".." in match.group(2) or
+                (match.group(3) and int(match.group(3)[1:]) > 2147483647) or module in result):
             raise ValueError("invalid or duplicate catalog module")
         version = entry.get("version", "")
         if not isinstance(version, str):
             raise ValueError("invalid catalog version")
-        result[module] = bool(VERSION.fullmatch(version))
+        parsed = VERSION.fullmatch(version)
+        valid = bool(parsed and all(int(parsed.group(i)) <= 2147483647 for i in (1, 2, 3)) and
+                     not any(len(part) > 1 and part.startswith("0") for part in
+                             (parsed.group(4) or "").split(".") if part.isdigit()))
+        result[module] = valid
     if not result:
         raise ValueError("catalog has no eligible modules")
     return result

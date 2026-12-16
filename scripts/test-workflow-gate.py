@@ -207,7 +207,8 @@ def public_release_contract(body):
         "Read the Docs public gate",
         "Reconcile and classify Try release", "Close Try and Guides to anonymous callers before deploy",
         "Release Try traffic pins", "Pin Try traffic", "Create and check plan",
-        "Provision packs database credentials", "Verify live runner recovery", "Apply checked plan", "Stage Try release candidates",
+        "Provision packs database credentials", "Verify live runner recovery", "Apply checked plan", "Run updated Packs catalog job",
+        "Stage Try release candidates",
         "Read Try proof audiences", "Prove private Try previews", "Release Try runner",
         "Release Try front", "Release Guides", "Commit Try release",
         "Read Docs proof audience", "Prove private Docs", "Deploy Hosting",
@@ -271,6 +272,44 @@ build = job("build")
 apply = job("apply")
 require(yaml_valid(workflow), "the workflow must parse as YAML with unique keys, no aliases and no explicit tags")
 apply_model = job_model(apply, "apply")
+
+
+def exercise_catalog_step(tags, exit_code=0):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        images = root / "iyi-images"
+        images.mkdir()
+        (images / "tags.json").write_text(tags, encoding="utf-8")
+        command = root / "gcloud"
+        command.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" > "$RUNNER_TEMP/catalog-call"\nexit "$GCLOUD_EXIT"\n',
+            encoding="utf-8",
+        )
+        command.chmod(0o755)
+        env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=str(root),
+                   IYI_PROJECT_ID="iyi-lang", GCLOUD_EXIT=str(exit_code))
+        item = step_model(apply_model, "Run updated Packs catalog job")
+        result = run_actions_script(item["run"], env=env, cwd=root, shell=item.get("shell"))
+        call = (root / "catalog-call").read_text(encoding="utf-8") if (root / "catalog-call").exists() else ""
+        return result.returncode, call
+
+
+catalog_step = step_model(apply_model, "Run updated Packs catalog job")
+require("if" not in catalog_step and not masks_failure(catalog_step),
+        "catalog execution must follow a successful apply and must not mask failures")
+catalog_image = "us-central1-docker.pkg.dev/iyi-lang/iyi/packs-catalog:abc"
+other_image = "us-central1-docker.pkg.dev/iyi-lang/iyi/packs:abc"
+status, call = exercise_catalog_step(json.dumps([other_image, catalog_image]))
+require(status == 0 and call.strip() == "run jobs execute iyi-packs-catalog --project=iyi-lang --region=us-central1 --wait",
+        "a changed catalog image must execute the catalog job and wait")
+status, call = exercise_catalog_step(json.dumps([other_image]))
+require(status == 0 and not call, "an unchanged catalog image must not execute the job")
+status, call = exercise_catalog_step(json.dumps([catalog_image]), exit_code=7)
+require(status != 0 and call, "catalog job failure must fail the apply job")
+for invalid in ("{", "{}", '[12]'):
+    status, call = exercise_catalog_step(invalid)
+    require(status != 0 and not call, "invalid image artifacts must fail closed")
+
 
 def validation_stoop_contract(body):
     action = ("      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1\n"

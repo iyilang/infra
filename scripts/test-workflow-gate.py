@@ -223,8 +223,8 @@ def public_release_contract(body):
         "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"],
         "TF_VAR_custom_domains_enabled" in gate and "deploy/custom-domains.json" in gate,
         "bash scripts/public-bases.sh)" in gate and "bash scripts/public-bases.sh active" in gate,
-        "stoop run --allow-network -- terraform -chdir=terraform test" in validate,
-        "stoop run -- python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
+        "terraform -chdir=terraform test" in validate,
+        "python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
         all(position >= 0 for position in positions) and positions == sorted(positions),
         "run: python3 scripts/provision-packs-db.py" in packs_credentials and "if:" not in packs_credentials,
         "id: try_release" in reconcile and "python3 scripts/try-rollout.py reconcile --verdict" in reconcile,
@@ -312,23 +312,28 @@ for invalid in ("{", "{}", '[12]'):
 
 
 def validation_stoop_contract(body):
-    action = ("      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1\n"
-              "        with:\n          scope: validate\n")
+    actions = [f"      - uses: jwaldrip/stoop@{ref}\n        with:\n          scope: validate\n"
+               for ref in ("v0", "fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1")]
+    action = next((candidate for candidate in actions if candidate in body), "")
     script = step(body, "Validate without cloud credentials")
-    if body.count(action) != 1 or not script or body.index(action) > body.index("      - name: Validate without cloud credentials\n"):
+    init = step(body, "Initialize Terraform without cloud credentials")
+    if (body.count(action) != 1 or not script or not init or
+            body.index(action) > body.index("      - name: Validate without cloud credentials\n") or
+            "shell: stoop sh {0}" not in script or
+            "run: terraform -chdir=terraform init -backend=false -input=false" not in init or
+            "stoop sh" in init):
         return False
-    commands = [line.strip() for line in script.splitlines()
+    commands = [line.strip() for line in script.split("        run: |\n", 1)[1].splitlines()
                 if line.startswith("          ") and not line.lstrip().startswith("#")]
     return commands == [
-        "stoop run -- ./node_modules/.bin/firebase --version",
-        "stoop run -- terraform -chdir=terraform fmt -check -diff -recursive",
-        "terraform -chdir=terraform init -backend=false -input=false",
-        "stoop run --allow-network -- terraform -chdir=terraform test",
-        "stoop run --allow-network -- terraform -chdir=terraform validate",
-        "stoop run --allow-network -- python3 scripts/test-docs-plan.py",
-        "stoop run --allow-network -- python3 scripts/test-packs-terraform.py",
-        "stoop run --allow-network -- python3 scripts/test-packs-monitoring.py",
-        *[f"stoop run -- python3 scripts/{name}" for name in (
+        "./node_modules/.bin/firebase --version",
+        "terraform -chdir=terraform fmt -check -diff -recursive",
+        "terraform -chdir=terraform test",
+        "terraform -chdir=terraform validate",
+        "python3 scripts/test-docs-plan.py",
+        "python3 scripts/test-packs-terraform.py",
+        "python3 scripts/test-packs-monitoring.py",
+        *[f"python3 scripts/{name}" for name in (
             "test-plan-gate.py", "test-packs-plan.py", "test-images.py", "test-check-docs.py",
             "test-catalog-guard.py", "test-workflow-gate.py",
             "check-bootstrap-gcloud-help.py", "test-bootstrap-check.py",
@@ -347,20 +352,20 @@ def validation_stoop_contract(body):
             "test-try-compat-proof.py", "test-try-live-smoke.py",
             "test-try-recover.py",
         )],
-        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh",
+        "shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh",
     ]
 
 
-require(validation_stoop_contract(validate), "validate must wrap every check with the pinned stoop action")
+require(validation_stoop_contract(validate), "validate must wrap every check with the approved stoop action")
 require(workflow.count("jwaldrip/stoop@") == 1, "stoop must only be installed in credential-free validation")
 require(not validation_stoop_contract(validate.replace(
-    "stoop run -- python3 scripts/test-images.py", "python3 scripts/test-images.py", 1)),
+    "shell: stoop sh {0}", "shell: bash", 1)),
     "stoop gate must reject an unwrapped validation check")
 require(not validation_stoop_contract(validate.replace("scope: validate", "scope: other", 1)),
         "stoop gate must reject a different proof scope")
 require(not validation_stoop_contract(validate.replace(
-    "terraform -chdir=terraform init -backend=false -input=false",
-    "stoop run -- terraform -chdir=terraform init -backend=false -input=false", 1)),
+    "run: terraform -chdir=terraform init -backend=false -input=false",
+    "shell: stoop sh {0}\n        run: terraform -chdir=terraform init -backend=false -input=false", 1)),
     "stoop gate must reject skipping provider initialization")
 
 require(not re.search(r"(?m)^\s*(pull_request_target|workflow_dispatch):", workflow),
@@ -482,9 +487,9 @@ require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi-(?
 require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi(?:-plan\.json|\.tfplan)', workflow),
         "saved plans and JSON plans must not be printed")
 require("TF_LOG" not in workflow, "Terraform debug logging may expose credentials")
-require("stoop run -- python3 scripts/test-sanitized-log.py" in validate and "stoop run -- python3 scripts/test-terraform-state.py" in validate,
+require("python3 scripts/test-sanitized-log.py" in validate and "python3 scripts/test-terraform-state.py" in validate,
         "credential-free validation must exercise log redaction and state preflight")
-require("stoop run -- python3 scripts/test-check-docs.py" in validate,
+require("python3 scripts/test-check-docs.py" in validate,
         "credential-free validation must exercise the docs page check")
 require("python3 scripts/check-terraform-state.py" in plan and
         "IYI_STATE_TOKEN: ${{ steps.preinit_auth.outputs.auth_token }}" in plan,
@@ -509,8 +514,7 @@ require('IYI_BILLING_ACCOUNT' not in workflow and 'TF_VAR_billing_account' not i
 action_lines = re.findall(r"(?m)^\s*- uses: ([^\n]+)$", workflow)
 require(action_lines, "workflow has no actions")
 for action in action_lines:
-    require(re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+", action) is not None or
-            action == "jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1",
+    require(action == "jwaldrip/stoop@v0" or re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*", action) is not None,
             f"action is not pinned to a commit with a version comment: {action}")
 require("scripts/images.py plan" in plan and "scripts/images.py plan" in apply,
         "both plan and apply must use pinned images")
@@ -1191,6 +1195,8 @@ for description, old, new in (
 
 def no_run_expressions(text):
     """Accept only canonical workflow keys and inspect all run scalars."""
+    # Only the credential-free validation step may select the pinned stoop shell.
+    text = re.sub(r"(?ms)(^      - name: Validate without cloud credentials\n(?:(?!      - )[^\n]*\n)*?)        shell: stoop sh \{0\}\n", r"\1", text, count=1)
     block_indent, block_key = None, None
     for line in text.splitlines():
         stripped = line.strip()

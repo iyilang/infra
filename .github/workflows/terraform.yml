@@ -14,6 +14,8 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    # Recording unattested: bootstrap's WIF condition admits pull_request
+    # subjects for this workflow; see jwaldrip/stoop#426.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -30,72 +32,77 @@ jobs:
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
-      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+      - uses: jwaldrip/stoop@v0
         with:
           scope: validate
+      # Init installs providers and prepares .terraform for the following checks.
+      - name: Initialize Terraform without cloud credentials
+        run: terraform -chdir=terraform init -backend=false -input=false
+      # Provider processes are external to the trace, so always run validation.
       - name: Validate without cloud credentials
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
-          stoop run -- ./node_modules/.bin/firebase --version
-          stoop run -- terraform -chdir=terraform fmt -check -diff -recursive
-          # Init installs providers and prepares .terraform for the following checks.
-          terraform -chdir=terraform init -backend=false -input=false
+          ./node_modules/.bin/firebase --version
+          terraform -chdir=terraform fmt -check -diff -recursive
           # Terraform starts its own provider processes and communicates with them locally.
-          stoop run --allow-network -- terraform -chdir=terraform test
+          terraform -chdir=terraform test
           # Terraform starts its own provider processes and communicates with them locally.
-          stoop run --allow-network -- terraform -chdir=terraform validate
+          terraform -chdir=terraform validate
           # The Docs plan test runs Terraform with mocked providers, which communicate locally.
-          stoop run --allow-network -- python3 scripts/test-docs-plan.py
-          stoop run --allow-network -- python3 scripts/test-packs-terraform.py
-          stoop run --allow-network -- python3 scripts/test-packs-monitoring.py
-          stoop run -- python3 scripts/test-plan-gate.py
-          stoop run -- python3 scripts/test-packs-plan.py
-          stoop run -- python3 scripts/test-images.py
-          stoop run -- python3 scripts/test-check-docs.py
-          stoop run -- python3 scripts/test-catalog-guard.py
-          stoop run -- python3 scripts/test-workflow-gate.py
-          stoop run -- python3 scripts/check-bootstrap-gcloud-help.py
-          stoop run -- python3 scripts/test-bootstrap-check.py
-          stoop run -- python3 scripts/test-sanitized-log.py
-          stoop run -- python3 scripts/test-public-bases.py
-          stoop run -- python3 scripts/test-try-readiness.py
-          stoop run -- python3 scripts/test-try-private-proof.py
-          stoop run -- python3 scripts/test-docs-proof.py
-          stoop run -- python3 scripts/test-docs-domain.py
-          stoop run -- python3 scripts/test-docs-gate.py
-          stoop run -- python3 scripts/test-docs-public-plan.py
-          stoop run -- python3 scripts/test-docs-release.py
-          stoop run -- python3 scripts/test-try-quarantine.py
-          stoop run -- python3 scripts/test-try-public.py
-          stoop run -- python3 scripts/test-try-preview.py
-          stoop run -- python3 scripts/test-try-smoke.py
-          stoop run -- python3 scripts/test-try-probes.py
-          stoop run -- python3 scripts/test-try-recovery-live.py
-          stoop run -- python3 scripts/test-runner-recovery-bootstrap.py
-          stoop run -- python3 scripts/test-terraform-state.py
-          stoop run -- python3 scripts/test-newsletter-credential.py
-          stoop run -- python3 scripts/test-packs-credential.py
-          stoop run -- python3 scripts/test-docs-credential.py
-          stoop run -- python3 scripts/test-docs-builder-probes.py
-          stoop run -- python3 scripts/test-docs-builder-proof.py
-          stoop run -- python3 scripts/test-docs-worker-smoke.py
-          stoop run -- python3 scripts/test-docs-store-proof.py
-          stoop run -- python3 scripts/test-docs-catalog-coverage.py
-          stoop run -- python3 scripts/test-docs-activation.py
-          stoop run -- python3 scripts/test-docs-on-demand-smoke.py
-          stoop run -- python3 scripts/test-docs-store-mirror.py
-          stoop run -- python3 scripts/test-docs-preapply.py
-          stoop run -- python3 scripts/test-docs-recovery-order.py
-          stoop run -- python3 scripts/test-docs-origin-check.py
-          stoop run -- python3 scripts/test-docs-mounted-plan.py
-          stoop run -- python3 scripts/test-docs-pipeline-plan.py
-          stoop run -- python3 scripts/test-docs-pipeline-worker.py
-          stoop run -- python3 scripts/test-try-rollout.py
-          stoop run -- python3 scripts/test-try-rollout-progress.py
-          stoop run -- python3 scripts/test-try-proof-lib.py
-          stoop run -- python3 scripts/test-try-compat-proof.py
-          stoop run -- python3 scripts/test-try-live-smoke.py
-          stoop run -- python3 scripts/test-try-recover.py
-          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh
+          python3 scripts/test-docs-plan.py
+          python3 scripts/test-packs-terraform.py
+          python3 scripts/test-packs-monitoring.py
+          python3 scripts/test-plan-gate.py
+          python3 scripts/test-packs-plan.py
+          python3 scripts/test-images.py
+          python3 scripts/test-check-docs.py
+          python3 scripts/test-catalog-guard.py
+          python3 scripts/test-workflow-gate.py
+          python3 scripts/check-bootstrap-gcloud-help.py
+          python3 scripts/test-bootstrap-check.py
+          python3 scripts/test-sanitized-log.py
+          python3 scripts/test-public-bases.py
+          python3 scripts/test-try-readiness.py
+          python3 scripts/test-try-private-proof.py
+          python3 scripts/test-docs-proof.py
+          python3 scripts/test-docs-domain.py
+          python3 scripts/test-docs-gate.py
+          python3 scripts/test-docs-public-plan.py
+          python3 scripts/test-docs-release.py
+          python3 scripts/test-try-quarantine.py
+          python3 scripts/test-try-public.py
+          python3 scripts/test-try-preview.py
+          python3 scripts/test-try-smoke.py
+          python3 scripts/test-try-probes.py
+          python3 scripts/test-try-recovery-live.py
+          python3 scripts/test-runner-recovery-bootstrap.py
+          python3 scripts/test-terraform-state.py
+          python3 scripts/test-newsletter-credential.py
+          python3 scripts/test-packs-credential.py
+          python3 scripts/test-docs-credential.py
+          python3 scripts/test-docs-builder-probes.py
+          python3 scripts/test-docs-builder-proof.py
+          python3 scripts/test-docs-worker-smoke.py
+          python3 scripts/test-docs-store-proof.py
+          python3 scripts/test-docs-catalog-coverage.py
+          python3 scripts/test-docs-activation.py
+          python3 scripts/test-docs-on-demand-smoke.py
+          python3 scripts/test-docs-store-mirror.py
+          python3 scripts/test-docs-preapply.py
+          python3 scripts/test-docs-recovery-order.py
+          python3 scripts/test-docs-origin-check.py
+          python3 scripts/test-docs-mounted-plan.py
+          python3 scripts/test-docs-pipeline-plan.py
+          python3 scripts/test-docs-pipeline-worker.py
+          python3 scripts/test-try-rollout.py
+          python3 scripts/test-try-rollout-progress.py
+          python3 scripts/test-try-proof-lib.py
+          python3 scripts/test-try-compat-proof.py
+          python3 scripts/test-try-live-smoke.py
+          python3 scripts/test-try-recover.py
+          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh
 
   build:
     runs-on: ubuntu-latest

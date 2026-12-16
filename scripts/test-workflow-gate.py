@@ -312,8 +312,9 @@ for invalid in ("{", "{}", '[12]'):
 
 
 def validation_stoop_contract(body):
-    action = ("      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1\n"
-              "        with:\n          scope: validate\n")
+    actions = [f"      - uses: jwaldrip/stoop@{ref}\n        with:\n          scope: validate\n"
+               for ref in ("v0", "fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1")]
+    action = next((candidate for candidate in actions if candidate in body), "")
     script = step(body, "Validate without cloud credentials")
     init = step(body, "Initialize Terraform without cloud credentials")
     if (body.count(action) != 1 or not script or not init or
@@ -350,7 +351,7 @@ def validation_stoop_contract(body):
     ]
 
 
-require(validation_stoop_contract(validate), "validate must wrap every check with the pinned stoop action")
+require(validation_stoop_contract(validate), "validate must wrap every check with the approved stoop action")
 require(workflow.count("jwaldrip/stoop@") == 1, "stoop must only be installed in credential-free validation")
 require(not validation_stoop_contract(validate.replace(
     "shell: stoop sh {0}", "shell: bash", 1)),

@@ -1129,7 +1129,7 @@ for description, old, new in (
 def no_run_expressions(text):
     """Accept only canonical workflow keys and inspect all run scalars."""
     # Only the credential-free validation step may select the pinned stoop shell.
-    text = re.sub(r"(?ms)(^      - name: Validate without cloud credentials\n(?:(?!      - ).*\n)*?)        shell: stoop sh \{0\}\n", r"\1", text, count=1)
+    text = re.sub(r"(?ms)(^      - name: Validate without cloud credentials\n(?:(?!      - )[^\n]*\n)*?)        shell: stoop sh \{0\}\n", r"\1", text, count=1)
     block_indent, block_key = None, None
     for line in text.splitlines():
         stripped = line.strip()

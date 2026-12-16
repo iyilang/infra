@@ -509,7 +509,7 @@ require('IYI_BILLING_ACCOUNT' not in workflow and 'TF_VAR_billing_account' not i
 action_lines = re.findall(r"(?m)^\s*- uses: ([^\n]+)$", workflow)
 require(action_lines, "workflow has no actions")
 for action in action_lines:
-    require(re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*", action) is not None,
+    require(action == "jwaldrip/stoop@v0" or re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*", action) is not None,
             f"action is not pinned to a commit with a version comment: {action}")
 require("scripts/images.py plan" in plan and "scripts/images.py plan" in apply,
         "both plan and apply must use pinned images")

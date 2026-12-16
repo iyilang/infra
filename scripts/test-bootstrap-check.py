@@ -15,9 +15,11 @@ SCRIPT = ROOT / "bootstrap" / "bootstrap.sh"
 MARKER = "managed-by: iyilang/infra bootstrap"
 PROVIDER = "projects/477913052471/locations/global/workloadIdentityPools/iyi-github/providers/github"
 LABELS = {"stack": "iyi", "managed_by": "iyi_infra"}
-NEW_ACCOUNTS = ("iyi-try", "iyi-try-runner", "iyi-guides", "iyi-docs")
+NEW_ACCOUNTS = ("iyi-try", "iyi-try-runner", "iyi-guides", "iyi-docs", "iyi-docs-worker", "iyi-docs-builder")
 RUNTIME_EMAIL = "iyi-try-runner@iyi-lang.iam.gserviceaccount.com"
 DOCS_EMAIL = "iyi-docs@iyi-lang.iam.gserviceaccount.com"
+BUILDER = "serviceAccount:iyi-docs-builder@iyi-lang.iam.gserviceaccount.com"
+WORKER = "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"
 
 
 def arguments(words):
@@ -74,7 +76,7 @@ def build_fixture():
     sql_expression = "resource.name == 'projects/iyi-lang/instances/iyi-newsletter' && resource.service == 'sqladmin.googleapis.com'"
     assert sorted((m, b["condition"]["expression"]) for b in cloudsql for m in b["members"]) == sorted(
         (f"serviceAccount:{name}@iyi-lang.iam.gserviceaccount.com", sql_expression)
-        for name in ("iyi-newsletter", "iyi-packs", "iyi-packs-catalog")
+        for name in ("iyi-newsletter", "iyi-packs", "iyi-packs-catalog", "iyi-docs", "iyi-docs-worker")
     ), cloudsql
     invoker = [b for b in fixture["policies"]["projects iyi-lang"] if b["role"] == "roles/run.invoker"]
     assert invoker == [{"role": "roles/run.invoker",
@@ -106,10 +108,39 @@ def build_fixture():
     for name in NEW_ACCOUNTS:
         email = f"{name}@iyi-lang.iam.gserviceaccount.com"
         key = f"iam service-accounts {email}"
-        assert fixture["policies"][key] == [{"role": "roles/iam.serviceAccountUser",
-            "members": ["serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"]}]
-        assert not any(f"serviceAccount:{email}" in binding["members"]
-                       for bindings in fixture["policies"].values() for binding in bindings)
+        expected = [{"role": "roles/iam.serviceAccountUser", "members": [deployer]}]
+        if name == "iyi-docs-worker":
+            expected.append({"role": "roles/iam.serviceAccountTokenCreator",
+                             "members": ["serviceAccount:service-477913052471@gcp-sa-cloudscheduler.iam.gserviceaccount.com"]})
+        assert fixture["policies"][key] == expected, fixture["policies"][key]
+    assert not any(BUILDER in binding["members"]
+                   for bindings in fixture["policies"].values() for binding in bindings)
+    docs_bucket = fixture["policies"]["storage buckets gs://iyi-iyi-lang-docs-objects"]
+    def grant(role, member, condition=None):
+        binding = {"role": role, "members": [member]}
+        if condition is not None:
+            binding["condition"] = {"expression": condition}
+        return binding
+    pr = ("principalSet://iam.googleapis.com/projects/477913052471/locations/global/"
+          "workloadIdentityPools/iyi-github/attribute.repo_event/iyilang/infra:pull_request")
+    assert docs_bucket == [
+        grant("projects/iyi-lang/roles/iyiTerraformBucketRead", deployer),
+        grant("projects/iyi-lang/roles/iyiTerraformBucketRead", pr),
+        grant("roles/storage.objectViewer", deployer),
+        grant("roles/storage.objectCreator", deployer, 'resource.name.startsWith("projects/_/buckets/iyi-iyi-lang-docs-objects/objects/attest/")'),
+        grant("roles/storage.objectViewer", "serviceAccount:iyi-docs@iyi-lang.iam.gserviceaccount.com"),
+        grant("roles/storage.objectViewer", WORKER),
+        grant("roles/storage.objectCreator", WORKER),
+        grant("roles/storage.objectUser", WORKER, 'resource.name == "projects/_/buckets/iyi-iyi-lang-docs-objects/objects/current"'),
+    ], docs_bucket
+    for secret, runtime in (("iyi-docs-worker-database-url", WORKER),
+                            ("iyi-docs-database-url", "serviceAccount:iyi-docs@iyi-lang.iam.gserviceaccount.com")):
+        assert fixture["policies"][f"secrets {secret}"] == [
+            grant("roles/secretmanager.viewer", deployer),
+            grant("roles/secretmanager.secretVersionAdder", deployer),
+            grant("projects/iyi-lang/roles/iyiTerraformSecretRead", pr),
+            grant("roles/secretmanager.secretAccessor", runtime),
+        ]
     return fixture
 
 
@@ -127,6 +158,13 @@ def fake_gcloud(words):
     elif words[:2] == ["projects", "describe"]:
         print("477913052471")
         return
+    elif words[:2] == ["projects", "get-ancestors"]:
+        if scenario == "ancestors-unreadable":
+            print("PERMISSION_DENIED", file=sys.stderr)
+            raise SystemExit(1)
+        result = [{"resourceId": {"type": "project", "id": "iyi-lang"}},
+                  {"resourceId": {"type": "folder", "id": "123"}},
+                  {"resourceId": {"type": "organization", "id": "456"}}]
     elif words[:2] == ["services", "list"]:
         print("\n".join(["iam.googleapis.com", "iamcredentials.googleapis.com", "sts.googleapis.com",
                          "cloudresourcemanager.googleapis.com", "artifactregistry.googleapis.com",
@@ -139,7 +177,9 @@ def fake_gcloud(words):
     elif words[:4] == ["iam", "service-accounts", "keys", "list"]:
         keyed = ((scenario == "user-managed-key" and
                   "--iam-account=iyi-try-runner@iyi-lang.iam.gserviceaccount.com" in words) or
-                 (scenario == "docs-user-managed-key" and f"--iam-account={DOCS_EMAIL}" in words))
+                 (scenario == "docs-user-managed-key" and f"--iam-account={DOCS_EMAIL}" in words) or
+                 (scenario == "builder-user-managed-key" and
+                  "--iam-account=iyi-docs-builder@iyi-lang.iam.gserviceaccount.com" in words))
         result = [{"name": "projects/iyi-lang/serviceAccounts/x/keys/y"}] if keyed else []
     elif words[:3] == ["billing", "budgets", "list"]:
         result = [{"displayName": "iyi-lang monthly alert", "budgetFilter": {"projects": ["projects/477913052471"]},
@@ -200,6 +240,16 @@ def fake_gcloud(words):
                     else:
                         binding["condition"]["expression"] += " && false"
         bindings = state["policies"].get(key, [])
+        if scenario == "builder-project-grant" and key == "projects iyi-lang":
+            bindings = bindings + [{"role": "roles/viewer", "members": [BUILDER]}]
+        if scenario == "builder-bucket-grant" and key == "storage buckets gs://iyi-iyi-lang-docs-objects":
+            bindings = bindings + [{"role": "roles/storage.objectViewer", "members": [BUILDER]}]
+        if scenario == "builder-ancestor-grant" and key == "resource-manager folders 123":
+            bindings = bindings + [{"role": "roles/viewer", "members": [BUILDER]}]
+        if scenario == "builder-secret-grant" and key == "secrets iyi-docs-database-url":
+            bindings = bindings + [{"role": "roles/secretmanager.secretAccessor", "members": [BUILDER]}]
+        if scenario == "worker-extra-token-creator" and key == "iam service-accounts iyi-docs-worker@iyi-lang.iam.gserviceaccount.com":
+            bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]
         if scenario == "account-extra-grant" and key == "iam service-accounts iyi-try-runner@iyi-lang.iam.gserviceaccount.com":
             bindings = bindings + [{"role": "roles/iam.serviceAccountTokenCreator", "members": ["user:attacker@example.test"]}]
         if scenario == "project-runtime-role" and key == "projects iyi-lang":
@@ -271,6 +321,9 @@ def main():
                 raise AssertionError(f"{scenario}: expected a clean check, got exit {result.returncode}\n{result.stderr}\n{result.stdout}")
             if "Bootstrap check: all required resources are present and compatible." not in result.stdout:
                 raise AssertionError(f"{scenario}: missing clean summary")
+        result = run_check(directory, "ancestors-unreadable")
+        if result.returncode != 0 or "inherited grants: unproven (could not read)" not in result.stdout:
+            raise AssertionError(f"unreadable ancestors not reported honestly: {result.stdout}\n{result.stderr}")
         result = run_check(directory, "missing-new-accounts")
         if result.returncode == 0:
             raise AssertionError("missing new runtime accounts were accepted")
@@ -285,6 +338,12 @@ def main():
             ("project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
             ("docs-extra-grant", f"DRIFT: service account {DOCS_EMAIL} grants access beyond"),
             ("docs-project-runtime-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
+            ("builder-project-grant", "builder service account has a binding on project IAM policy on iyi-lang"),
+            ("builder-bucket-grant", "builder service account has a binding on IAM policy on bucket gs://iyi-iyi-lang-docs-objects"),
+            ("builder-ancestor-grant", "builder service account has a binding on ancestor folder 123"),
+            ("builder-secret-grant", "builder service account has a binding on IAM policy on secret iyi-docs-database-url"),
+            ("builder-user-managed-key", "service account iyi-docs-builder@iyi-lang.iam.gserviceaccount.com has a user-managed key"),
+            ("worker-extra-token-creator", "service account iyi-docs-worker@iyi-lang.iam.gserviceaccount.com grants access beyond"),
             ("docs-user-managed-key", f"DRIFT: service account {DOCS_EMAIL} has a user-managed key"),
             ("newsletter-unscoped-role", "DRIFT: project iyi-lang grants a project role to a runtime account"),
             ("packs-unscoped-sql", "DRIFT: project iyi-lang grants a project role to a runtime account"),
@@ -298,15 +357,16 @@ def main():
                 raise AssertionError(f"{scenario}: accepted drift or omitted its message\n{output}")
             if "ABC123-DEF456-ABC123" in output or "XYZ999-XYZ999-XYZ999" in output:
                 raise AssertionError(f"{scenario}: printed a billing account ID\n{output}")
-        code, output = run_apply(directory, "registry-warning")
-        if code != 0 or "Repository variables" not in output or "fake gcloud rejected" in output:
-            raise AssertionError(f"converged apply made a write or failed (exit {code})\n{output}")
-        code, output = run_apply(directory, "registry-cleanup-absent")
-        if code == 0 or "--activate-registry-cleanup" not in output or "fake gcloud rejected" in output:
-            raise AssertionError(f"apply activated registry cleanup without the flag (exit {code})\n{output}")
-        code, output = run_apply(directory, "registry-cleanup-absent", "--activate-registry-cleanup")
-        if code == 0 or "fake gcloud rejected" not in output or "set-cleanup-policies" not in output:
-            raise AssertionError(f"flagged apply did not reach the reviewed activation (exit {code})\n{output}")
+        if "--check-only" not in sys.argv[1:]:
+            code, output = run_apply(directory, "registry-warning")
+            if code != 0 or "Repository variables" not in output or "fake gcloud rejected" in output:
+                raise AssertionError(f"converged apply made a write or failed (exit {code})\n{output}")
+            code, output = run_apply(directory, "registry-cleanup-absent")
+            if code == 0 or "--activate-registry-cleanup" not in output or "fake gcloud rejected" in output:
+                raise AssertionError(f"apply activated registry cleanup without the flag (exit {code})\n{output}")
+            code, output = run_apply(directory, "registry-cleanup-absent", "--activate-registry-cleanup")
+            if code == 0 or "fake gcloud rejected" not in output or "set-cleanup-policies" not in output:
+                raise AssertionError(f"flagged apply did not reach the reviewed activation (exit {code})\n{output}")
         for scenario in ("wrong-format", "wrong-label"):
             result = run_check(directory, scenario)
             if result.returncode == 0 or "wrong format or ownership labels" not in result.stderr:

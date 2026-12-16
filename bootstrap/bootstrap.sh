@@ -13,12 +13,15 @@ PROVIDER=github
 STATE_BUCKET=iyi-lang-tfstate
 PROXY_BUCKET=iyi-iyi-lang-proxy-objects
 SUM_BUCKET=iyi-iyi-lang-sum-staging-objects
+DOCS_BUCKET=iyi-iyi-lang-docs-objects
 SECRET=iyi-sum-staging-signing-key
 NEWSLETTER_SECRET=iyi-newsletter-resend-api-key
 NEWSLETTER_DATABASE_SECRET=iyi-newsletter-database-url
 PACKS_WRITER_SECRET=iyi-packs-writer-database-url
 PACKS_READER_SECRET=iyi-packs-reader-database-url
 PACKS_TOKEN_SECRET=iyi-packs-github-token
+DOCS_WORKER_SECRET=iyi-docs-worker-database-url
+DOCS_WEB_SECRET=iyi-docs-database-url
 NEWSLETTER_INSTANCE=iyi-newsletter
 REGISTRY=iyi
 BUDGET_NAME='iyi-lang monthly alert'
@@ -46,7 +49,7 @@ RECOVERY_ACTION=
 BILLING_SET=0
 APPLY_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.services.enable,serviceusage.operations.get,run.services.create,run.services.get,run.services.list,run.services.update,run.services.getIamPolicy,run.jobs.create,run.jobs.get,run.jobs.list,run.jobs.update,run.jobs.run,run.executions.get,run.executions.list,run.operations.get,logging.exclusions.create,logging.exclusions.get,logging.exclusions.list,logging.exclusions.update,cloudsql.instances.create,cloudsql.instances.get,cloudsql.databases.create,cloudsql.databases.get,cloudsql.databases.list,cloudsql.databases.update,cloudsql.users.create,cloudsql.users.list,cloudscheduler.jobs.create,cloudscheduler.jobs.get,cloudscheduler.jobs.list,cloudscheduler.jobs.update,cloudscheduler.jobs.pause,cloudscheduler.jobs.enable,monitoring.alertPolicies.create,monitoring.alertPolicies.get,monitoring.alertPolicies.list,monitoring.alertPolicies.update,monitoring.uptimeCheckConfigs.create,monitoring.uptimeCheckConfigs.get,monitoring.uptimeCheckConfigs.list,monitoring.uptimeCheckConfigs.update,monitoring.notificationChannels.create,monitoring.notificationChannels.get,monitoring.notificationChannels.list,monitoring.notificationChannels.update'
 PLAN_PERMISSIONS='resourcemanager.projects.get,iam.serviceAccounts.get,serviceusage.services.use,serviceusage.services.get,serviceusage.services.list,serviceusage.operations.get,run.services.get,run.services.list,run.services.getIamPolicy,run.jobs.get,run.jobs.list,run.operations.get,logging.exclusions.get,logging.exclusions.list'
-RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-packs-catalog iyi-newsletter iyi-try iyi-try-runner iyi-guides iyi-docs)
+RUNTIME_ACCOUNTS=(iyi-proxy iyi-sum-reader iyi-sum-sequencer iyi-ingest iyi-probe iyi-packs iyi-packs-catalog iyi-newsletter iyi-try iyi-try-runner iyi-guides iyi-docs iyi-docs-worker iyi-docs-builder)
 APIS=(iam.googleapis.com iamcredentials.googleapis.com sts.googleapis.com cloudresourcemanager.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com storage.googleapis.com billingbudgets.googleapis.com cloudbilling.googleapis.com sqladmin.googleapis.com cloudscheduler.googleapis.com)
 MODE=check
 MODE_SET=0
@@ -303,6 +306,10 @@ require_iam_policy() {
     printf '%s: UNREADABLE (invalid IAM policy bindings)\n' "$label" >&2
     return 1
   fi
+  if jq -e --arg builder "serviceAccount:iyi-docs-builder@${PROJECT}.iam.gserviceaccount.com" \
+    'any(.bindings[]?.members[]?; . == $builder)' <<<"$policy" >/dev/null; then
+    drift "builder service account has a binding on ${label}; refusing adoption"
+  fi
 }
 
 # Only explicit not-found errors are absence. A 403 or ambiguous error is not.
@@ -548,6 +555,51 @@ secret_binding() {
     gcloud secrets add-iam-policy-binding "$secret" --project="$PROJECT"
 }
 
+# Ancestor policies are an additional read-only check. Lack of access cannot
+# establish that inherited grants are absent.
+builder_ancestor_preflight() {
+  local ancestors ancestor type id policy unproven=0
+  if [[ "$MODE" == dry-run ]]; then
+    print_read_command gcloud projects get-ancestors "$PROJECT" --format=json
+    print_read_command gcloud resource-manager folders get-iam-policy '<folder-id>' --format=json
+    print_read_command gcloud organizations get-iam-policy '<organization-id>' --format=json
+    echo 'If readable, inspect every folder and organization ancestor IAM policy for builder grants.'
+    return 0
+  fi
+  if ! capture_output gcloud projects get-ancestors "$PROJECT" --format=json --quiet; then
+    echo 'inherited grants: unproven (could not read)'
+    return 0
+  fi
+  ancestors=$CAPTURED
+  if ! jq -e --arg project "$PROJECT" 'type == "array" and length > 0 and all(.[];
+    ((.resourceId // .) | (.type == "project" or .type == "folder" or .type == "organization") and
+      (.id | type == "string" and length > 0))) and
+    any(.[]; (.resourceId // .) | .type == "project" and .id == $project)' <<<"$ancestors" >/dev/null 2>&1; then
+    echo 'inherited grants: unproven (could not read)'
+    return 0
+  fi
+  while IFS=$'\t' read -r type id; do
+    case "$type" in
+      folder) ancestor=(gcloud resource-manager folders get-iam-policy "$id") ;;
+      organization) ancestor=(gcloud organizations get-iam-policy "$id") ;;
+      *) continue ;;
+    esac
+    if ! capture_output "${ancestor[@]}" --format=json --quiet; then
+      unproven=1
+      continue
+    fi
+    policy=$CAPTURED
+    if ! require_iam_policy "ancestor ${type} ${id}" "$policy"; then
+      unproven=1
+    fi
+  done < <(jq -r '.[] | (.resourceId // .) | [.type, .id] | @tsv' <<<"$ancestors")
+  if ((unproven)); then
+    echo 'inherited grants: unproven (could not read)'
+  else
+    echo 'inherited grants: inspected readable ancestor policies'
+  fi
+}
+ 
 # A runtime account is reused only when no grant reaches it beyond the deployer's
 # serviceAccountUser binding and it has no user-managed key. Drift is reported for
 # review; this script never removes a grant or key.
@@ -556,7 +608,7 @@ runtime_project_preflight() {
   local -a runtime_members=()
   if [[ "$MODE" == dry-run ]]; then
     print_read_command gcloud projects get-iam-policy "$PROJECT" --format=json
-    echo 'Effective preflight: runtime project grants are limited to the instance-scoped Cloud SQL clients and the catalog job invoker.'
+    echo 'Effective preflight: runtime project grants are limited to the instance-scoped Cloud SQL clients and the catalog job invoker; builder grants are refused.'
     return 0
   fi
   for name in "${RUNTIME_ACCOUNTS[@]}"; do runtime_members+=("serviceAccount:${name}@${PROJECT}.iam.gserviceaccount.com"); done
@@ -571,11 +623,13 @@ runtime_project_preflight() {
     --arg newsletter "serviceAccount:iyi-newsletter@${PROJECT}.iam.gserviceaccount.com" \
     --arg packs "serviceAccount:iyi-packs@${PROJECT}.iam.gserviceaccount.com" \
     --arg catalog "serviceAccount:iyi-packs-catalog@${PROJECT}.iam.gserviceaccount.com" \
+    --arg docs "serviceAccount:iyi-docs@${PROJECT}.iam.gserviceaccount.com" \
+    --arg worker "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" \
     --arg expression "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
     --arg job_expression "resource.service == 'run.googleapis.com' && resource.name == 'projects/${PROJECT}/locations/${REGION}/jobs/iyi-packs-catalog'" \
     'all(.bindings[]?; . as $binding | all(.members[]?; . as $member |
        (($members | index($member)) == null) or
-       (($member == $newsletter or $member == $packs or $member == $catalog) and $binding.role == "roles/cloudsql.client" and $binding.condition.expression == $expression) or
+       (($member == $newsletter or $member == $packs or $member == $catalog or $member == $docs or $member == $worker) and $binding.role == "roles/cloudsql.client" and $binding.condition.expression == $expression) or
        ($member == $catalog and $binding.role == "roles/run.invoker" and $binding.condition.expression == $job_expression)))' \
     <<<"$policy" >/dev/null; then
     drift "project ${PROJECT} grants a project role to a runtime account; refusing adoption. Review and remove the grant by hand."
@@ -587,7 +641,7 @@ runtime_account_preflight() {
   if [[ "$MODE" == dry-run ]]; then
     print_read_command gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --format=json
     print_read_command gcloud iam service-accounts keys list --iam-account="$email" --managed-by=user --project="$PROJECT" --format=json
-    printf 'Effective preflight for %s: its policy may hold only %s serviceAccountUser, unconditionally, and it may have no user-managed key.\n' "$email" "$DEPLOYER"
+    printf 'Effective preflight for %s: its policy may hold only %s serviceAccountUser, unconditionally, and it may have no user-managed key; the docs worker also permits Scheduler tokenCreator.\n' "$email" "$DEPLOYER"
     return 0
   fi
   if ! capture_output gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --format=json --quiet; then
@@ -597,7 +651,11 @@ runtime_account_preflight() {
   policy=$CAPTURED
   require_iam_policy "IAM policy on service account ${email}" "$policy" || exit 1
   if ! jq -e --arg member "$DEPLOYER_MEMBER" \
-    'all(.bindings[]?; .role == "roles/iam.serviceAccountUser" and .condition == null and all(.members[]?; . == $member))' \
+    --arg email "$email" --arg worker "iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" \
+    --arg scheduler "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-cloudscheduler.iam.gserviceaccount.com" \
+    'all(.bindings[]?; .condition == null and
+      ((.role == "roles/iam.serviceAccountUser" and all(.members[]?; . == $member)) or
+       ($email == $worker and .role == "roles/iam.serviceAccountTokenCreator" and all(.members[]?; . == $scheduler))))' \
     <<<"$policy" >/dev/null; then
     drift "service account ${email} grants access beyond the deployer's serviceAccountUser; refusing adoption. Review and remove the grant by hand."
     return 0
@@ -900,6 +958,7 @@ if ((deployer_present)); then
   account_binding "$DEPLOYER" "$PUSH_MEMBER" roles/iam.workloadIdentityUser
 fi
 runtime_project_preflight
+builder_ancestor_preflight
 for name in "${RUNTIME_ACCOUNTS[@]}"; do
   email="${name}@${PROJECT}.iam.gserviceaccount.com"
   ensure_resource "service account ${email}" \
@@ -914,11 +973,15 @@ for name in "${RUNTIME_ACCOUNTS[@]}"; do
   if ((PRESENT && deployer_present)); then
     account_binding "$email" "$DEPLOYER_MEMBER" roles/iam.serviceAccountUser
   fi
+  if ((PRESENT)) && [[ "$name" == iyi-docs-worker ]]; then
+    account_binding "$email" "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-cloudscheduler.iam.gserviceaccount.com" roles/iam.serviceAccountTokenCreator
+  fi
 done
 
 ensure_bucket "$STATE_BUCKET"; state_present=$PRESENT
 ensure_bucket "$PROXY_BUCKET"; proxy_present=$PRESENT
 ensure_bucket "$SUM_BUCKET"; sum_present=$PRESENT
+ensure_bucket "$DOCS_BUCKET"; docs_present=$PRESENT
 ensure_resource "Artifact Registry repository ${REGISTRY}" \
   gcloud artifacts repositories describe "$REGISTRY" --project="$PROJECT" --location="$REGION" --format=json -- \
   gcloud artifacts repositories create "$REGISTRY" --project="$PROJECT" --location="$REGION" \
@@ -989,11 +1052,34 @@ for packs_secret in "$PACKS_WRITER_SECRET" "$PACKS_READER_SECRET" "$PACKS_TOKEN_
   fi
 done
 
+ensure_role "$SECRET_READ_ROLE" 'secretmanager.secrets.get'
+
+for docs_secret in "$DOCS_WORKER_SECRET" "$DOCS_WEB_SECRET"; do
+  ensure_resource "docs secret ${docs_secret}" \
+    gcloud secrets describe "$docs_secret" --project="$PROJECT" --format=json -- \
+    gcloud secrets create "$docs_secret" --project="$PROJECT" --replication-policy=automatic --labels="$OWNER_LABELS"
+  if ((PRESENT)) && [[ "$MODE" != dry-run && "$CREATED" == 0 ]]; then
+    if ! jq -e '.labels.stack == "iyi" and .labels.managed_by == "iyi_infra"' <<<"$DESCRIPTION" >/dev/null; then
+      drift "docs secret ${docs_secret} lacks the ownership labels; refusing adoption"
+      PRESENT=0
+    fi
+  fi
+  if ((PRESENT)); then
+    secret_binding "$docs_secret" "$DEPLOYER_MEMBER" roles/secretmanager.viewer
+    secret_binding "$docs_secret" "$DEPLOYER_MEMBER" roles/secretmanager.secretVersionAdder
+    secret_binding "$docs_secret" "$PR_MEMBER" "projects/${PROJECT}/roles/${SECRET_READ_ROLE}"
+    if [[ "$docs_secret" == "$DOCS_WORKER_SECRET" ]]; then
+      secret_binding "$docs_secret" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
+    else
+      secret_binding "$docs_secret" "serviceAccount:iyi-docs@${PROJECT}.iam.gserviceaccount.com" roles/secretmanager.secretAccessor
+    fi
+  fi
+done
+
 ensure_role "$APPLY_ROLE" "$APPLY_PERMISSIONS"
 ensure_role "$PLAN_ROLE" "$PLAN_PERMISSIONS"
 ensure_role "$BUCKET_READ_ROLE" 'storage.buckets.get'
 ensure_role "$REGISTRY_READ_ROLE" 'artifactregistry.repositories.get'
-ensure_role "$SECRET_READ_ROLE" 'secretmanager.secrets.get'
 ensure_role "$RUN_POLICY_ROLE" 'run.services.setIamPolicy'
 ensure_role "$SQL_INSTANCE_ROLE" 'cloudsql.instances.update'
 
@@ -1016,7 +1102,7 @@ ensure_binding "project ${PROJECT}" "serviceAccount:iyi-newsletter@${PROJECT}.ia
     "--condition=title=newsletter-sql,expression=resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'"
 
 
-for name in iyi-packs iyi-packs-catalog; do
+for name in iyi-packs iyi-packs-catalog iyi-docs iyi-docs-worker; do
   ensure_binding "project ${PROJECT}" "serviceAccount:${name}@${PROJECT}.iam.gserviceaccount.com" roles/cloudsql.client \
     "resource.name == 'projects/${PROJECT}/instances/${NEWSLETTER_INSTANCE}' && resource.service == 'sqladmin.googleapis.com'" \
     gcloud projects get-iam-policy "$PROJECT" --format=json -- \
@@ -1049,6 +1135,18 @@ if ((sum_present)); then
   bucket_binding "$SUM_BUCKET" "serviceAccount:iyi-sum-sequencer@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectCreator
   bucket_binding "$SUM_BUCKET" "serviceAccount:iyi-sum-sequencer@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectUser \
     "resource.name == \"projects/_/buckets/${SUM_BUCKET}/objects/latest\""
+fi
+if ((docs_present)); then
+  bucket_binding "$DOCS_BUCKET" "$DEPLOYER_MEMBER" "projects/${PROJECT}/roles/${BUCKET_READ_ROLE}"
+  bucket_binding "$DOCS_BUCKET" "$PR_MEMBER" "projects/${PROJECT}/roles/${BUCKET_READ_ROLE}"
+  bucket_binding "$DOCS_BUCKET" "$DEPLOYER_MEMBER" roles/storage.objectViewer
+  bucket_binding "$DOCS_BUCKET" "$DEPLOYER_MEMBER" roles/storage.objectCreator \
+    "resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/attest/\")"
+  bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
+  bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectViewer
+  bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectCreator
+  bucket_binding "$DOCS_BUCKET" "serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com" roles/storage.objectUser \
+    "resource.name == \"projects/_/buckets/${DOCS_BUCKET}/objects/current\""
 fi
 if ((registry_present)); then
   registry_binding "$DEPLOYER_MEMBER" roles/artifactregistry.writer
@@ -1089,7 +1187,7 @@ Firebase Hosting Admin can modify and delete every Hosting site in the project, 
 run.services.setIamPolicy applies project-wide and can change access on any Cloud Run service.
 API enablement, Cloud Run creation/updates, and log exclusions are project-wide.
 Deploying code as the individually authorized runtime identities can exercise their data and staging-key access.
-PR access to state may expose any sensitive values stored there. Inherited organization and folder grants are not audited here; the README operator preflight covers them. Runtime accounts are checked for their own, project, and key grants only.
+PR access to state may expose any sensitive values stored there. IAM policies outside the project, readable ancestors, and bootstrap's inspected resources are not checked for builder grants.
 EOF
 if [[ "$MODE" == check ]]; then
   if ((STATUS == 0)); then

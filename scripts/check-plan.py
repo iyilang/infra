@@ -402,8 +402,8 @@ def try_relationship_errors(changes):
     return errors
 
 
-def check_docs_service(resource, after, change, public, approved_image):
-    """Reject changes that expose the baked store or weaken its runtime boundary."""
+def check_docs_service(resource, after, change, public, approved_image, pipeline="off"):
+    """Reject unsafe Docs runtime and store settings."""
     errors = []
     unknown = change.get("after_unknown", {})
     address = 'google_cloud_run_v2_service.services["iyi-docs"]'
@@ -436,7 +436,19 @@ def check_docs_service(resource, after, change, public, approved_image):
         template = template[0]
         if template.get("service_account") != "iyi-docs@iyi-lang.iam.gserviceaccount.com":
             errors.append("docs must use the iyi-docs runtime account")
-        if template.get("volumes") not in (None, []):
+        mounted = pipeline == "on"
+        volumes = template.get("volumes")
+        if mounted:
+            volume = single_block(volumes)
+            gcs = single_block(volume.get("gcs"))
+            if (template.get("execution_environment") != "EXECUTION_ENVIRONMENT_GEN2" or
+                    volume.get("name") != "docs-store" or
+                    gcs.get("bucket") != "iyi-iyi-lang-docs-objects" or
+                    gcs.get("read_only") is not True or
+                    gcs.get("mount_options") != ["metadata-cache-ttl-secs=10"] or
+                    any(volume.get(kind) not in (None, []) for kind in ("cloud_sql_instance", "empty_dir", "secret", "nfs"))):
+                errors.append("docs store volume must be the read-only bucket on gen2")
+        elif volumes not in (None, []):
             errors.append("docs must not mount volumes")
         if template.get("max_instance_request_concurrency") != 20:
             errors.append("docs concurrency must be 20")
@@ -446,7 +458,14 @@ def check_docs_service(resource, after, change, public, approved_image):
         if not isinstance(containers, list) or len(containers) != 1:
             raise ValueError("invalid containers")
         container = containers[0]
-        if container.get("volume_mounts") not in (None, []):
+        if mounted:
+            mount = single_block(container.get("volume_mounts"))
+            probe = single_block(container.get("startup_probe"))
+            http = single_block(probe.get("http_get"))
+            if (mount.get("name") != "docs-store" or mount.get("mount_path") != "/docs-store" or
+                    http.get("path") != "/health" or http.get("port") != 8080):
+                errors.append("docs store mount and startup health probe are required")
+        elif container.get("volume_mounts") not in (None, []):
             errors.append("docs must not mount volumes")
         if (container.get("command") not in (None, []) or container.get("args") not in (None, []) or
                 container.get("working_dir") not in (None, "")):
@@ -456,11 +475,11 @@ def check_docs_service(resource, after, change, public, approved_image):
             errors.append("docs image must match the approved resolved image")
         resources = container["resources"]
         if (not isinstance(resources, list) or len(resources) != 1 or
-                resources[0].get("limits") != {"cpu": "1", "memory": "512Mi"} or
+                resources[0].get("limits") != {"cpu": "1", "memory": "1Gi" if mounted else "512Mi"} or
                 resources[0].get("cpu_idle") is not True):
             errors.append("docs runtime must use one CPU and 512Mi")
         env = container.get("env", [])
-        expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/app/docs-store"),
+        expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/docs-store" if mounted else "/app/docs-store"),
                         ("DOCS_CANONICAL_ORIGIN", "https://docs.iyi.dev")}
         if (not isinstance(env, list) or len(env) != len(expected_env) or
                 any(not isinstance(entry, dict) or entry.get("value_source") not in (None, [])
@@ -473,7 +492,7 @@ def check_docs_service(resource, after, change, public, approved_image):
                 raise ValueError("unknown template")
             unknown_template = unknown_template[0]
             if (any(unknown_template.get(field, False) is not False
-                    for field in ("service_account", "max_instance_request_concurrency", "timeout")) or
+                    for field in ("service_account", "max_instance_request_concurrency", "timeout", "execution_environment")) or
                     unknown_template.get("volumes") not in (None, False, [])):
                 raise ValueError("unknown template safety field")
             unknown_containers = unknown_template.get("containers", [])
@@ -483,7 +502,7 @@ def check_docs_service(resource, after, change, public, approved_image):
                 unknown_container = unknown_containers[0]
                 if (unknown_container.get("image", False) is not False or
                         any(unknown_container.get(field) not in (None, False, [])
-                            for field in ("volume_mounts", "command", "args")) or
+                            for field in ("volume_mounts", "command", "args", "startup_probe")) or
                         unknown_container.get("working_dir", False) is not False):
                     raise ValueError("unknown container safety field")
                 unknown_resources = unknown_container.get("resources", [])
@@ -1341,7 +1360,8 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 errors.extend(public_probe_epoch_errors(resource, change, after, public_probe_allow_image_reference))
                 if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
                         after.get("name") == "iyi-docs"):
-                    errors.extend(check_docs_service(resource, after, change, docs_public, docs_image))
+                    errors.extend(check_docs_service(resource, after, change, docs_public, docs_image,
+                                                     docs_rollout["pipeline"] if docs_rollout else "off"))
         if kind in {"google_monitoring_notification_channel", "google_monitoring_uptime_check_config", "google_monitoring_alert_policy"}:
             errors.extend(packs_monitoring_errors(resource, change, after, plan, changes))
         if kind not in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"} and contains_packs_secret(after):

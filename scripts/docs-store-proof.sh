@@ -39,3 +39,6 @@ docker run --rm --network=none --user 10001:10001 --volume "$tmp/store:/docs-sto
   --env DOCS_DIR=/docs-store --entrypoint /opt/docs/bin/docs_read_current "$image" >"$tmp/result"
 [[ $(wc -l <"$tmp/result") -eq 2 ]] || { echo 'Unexpected docs reader response.' >&2; exit 1; }
 head -n 1 "$tmp/result" | jq -e '{generation, modules: (.modules | length), versions: ([.modules[].versions | length] | add // 0)} | select(.generation | type == "string" and length > 0)'
+if [[ "${IYI_DOCS_REQUIRE_CATALOG:-false}" == true ]]; then
+  python3 scripts/docs-catalog-coverage.py --index "$tmp/result"
+fi

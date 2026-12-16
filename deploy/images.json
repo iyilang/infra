@@ -19,13 +19,13 @@
   },
   "packs": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "489b30839adfb4dfa38165e85a71a16e64b893cc",
+    "commit": "1694725d4ac10292e4344044c194237e88c9814b",
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
   },
   "docs": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "489b30839adfb4dfa38165e85a71a16e64b893cc",
+    "commit": "1694725d4ac10292e4344044c194237e88c9814b",
     "context": ".",
     "dockerfile": "infra:images/docs/Dockerfile"
   },

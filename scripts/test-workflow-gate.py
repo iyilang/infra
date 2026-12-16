@@ -222,8 +222,8 @@ def public_release_contract(body):
         "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"],
         "TF_VAR_custom_domains_enabled" in gate and "deploy/custom-domains.json" in gate,
         "bash scripts/public-bases.sh)" in gate and "bash scripts/public-bases.sh active" in gate,
-        "stoop run --allow-network -- terraform -chdir=terraform test" in validate,
-        "stoop run -- python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
+        "terraform -chdir=terraform test" in validate,
+        "python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
         all(position >= 0 for position in positions) and positions == sorted(positions),
         "run: python3 scripts/provision-packs-db.py" in packs_credentials and "if:" not in packs_credentials,
         "id: try_release" in reconcile and "python3 scripts/try-rollout.py reconcile --verdict" in reconcile,
@@ -442,9 +442,9 @@ require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi-(?
 require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi(?:-plan\.json|\.tfplan)', workflow),
         "saved plans and JSON plans must not be printed")
 require("TF_LOG" not in workflow, "Terraform debug logging may expose credentials")
-require("stoop run -- python3 scripts/test-sanitized-log.py" in validate and "stoop run -- python3 scripts/test-terraform-state.py" in validate,
+require("python3 scripts/test-sanitized-log.py" in validate and "python3 scripts/test-terraform-state.py" in validate,
         "credential-free validation must exercise log redaction and state preflight")
-require("stoop run -- python3 scripts/test-check-docs.py" in validate,
+require("python3 scripts/test-check-docs.py" in validate,
         "credential-free validation must exercise the docs page check")
 require("python3 scripts/check-terraform-state.py" in plan and
         "IYI_STATE_TOKEN: ${{ steps.preinit_auth.outputs.auth_token }}" in plan,

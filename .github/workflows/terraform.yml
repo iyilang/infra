@@ -586,15 +586,18 @@ jobs:
       - name: Read the Docs public gate
         id: docs_gate
         run: |
-          jq -e 'type == "object" and keys == ["on_demand", "pipeline", "public"] and
-            (.public | type == "boolean") and (.on_demand | type == "boolean") and
-            (.pipeline == "off" or .pipeline == "dark" or .pipeline == "on") and
-            (.pipeline != "on" or .public) and (.on_demand == false or .pipeline == "on")' deploy/docs.json >/dev/null || {
+          config=$(jq -ce 'if type == "object" and keys == ["public"] then
+              . + {"pipeline":"off", "on_demand":false}
+            else . end |
+            select(type == "object" and keys == ["on_demand", "pipeline", "public"] and
+              (.public | type == "boolean") and (.on_demand | type == "boolean") and
+              (.pipeline == "off" or .pipeline == "dark" or .pipeline == "on") and
+              (.pipeline != "on" or .public) and (.on_demand == false or .pipeline == "on"))' deploy/docs.json) || {
             echo '::error::Invalid Docs rollout flags.'
             exit 1
           }
-          public=$(jq -r '.public' deploy/docs.json)
-          pipeline=$(jq -r '.pipeline' deploy/docs.json)
+          public=$(jq -r '.public' <<<"$config")
+          pipeline=$(jq -r '.pipeline' <<<"$config")
           if [[ "$pipeline" != off && "$TF_VAR_docs_pipeline_ready" != true ]]; then
             echo '::error::The Docs pipeline requires bootstrapped accounts.'
             exit 1
@@ -619,7 +622,7 @@ jobs:
           else
             has_image=false
           fi
-          on_demand=$(jq -r '.on_demand' deploy/docs.json)
+          on_demand=$(jq -r '.on_demand' <<<"$config")
           printf 'public=%s\nhas_image=%s\npipeline=%s\non_demand=%s\n' "$public" "$has_image" "$pipeline" "$on_demand" >> "$GITHUB_OUTPUT"
       # Reconcile any previous transaction before deciding which release path is safe.
       - name: Reconcile and classify Try release

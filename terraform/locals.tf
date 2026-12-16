@@ -1,5 +1,5 @@
 locals {
-  docs_config           = jsondecode(file("${path.module}/../deploy/docs.json"))
+  docs_config           = merge({ pipeline = "off", on_demand = false }, jsondecode(file("${path.module}/../deploy/docs.json")))
   docs_public           = local.docs_config.public
   docs_pipeline_enabled = var.docs_pipeline_ready && try(length(trimspace(var.service_images["iyi-docs-builder"])) > 0 && length(trimspace(var.service_images["iyi-docs-worker"])) > 0, false)
   sites                 = toset(concat(["iyi-proxy", "iyi-sum", "iyi-probe", "iyi-packs", "iyi-newsletter"], var.try_accounts_ready ? ["iyi-try", "iyi-guides"] : [], var.docs_accounts_ready ? ["iyi-docs"] : []))

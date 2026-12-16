@@ -22,10 +22,13 @@ run "requires_bootstrap" {
   variables {
     docs_pipeline_ready = false
   }
-  expect_failures = [var.docs_accounts_ready]
+  assert {
+    condition     = length(google_cloud_run_v2_service.docs_builder) == 0 && length(google_cloud_run_v2_service.docs_worker) == 0 && length(google_cloud_scheduler_job.docs_tick) == 0
+    error_message = "The short rollout form must not require pipeline bootstrap or create pipeline resources."
+  }
 }
 
-run "pipeline_dark" {
+run "pipeline_off_with_bootstrap" {
   command = plan
   override_data {
     target = data.google_service_account.docs_pipeline["iyi-docs-worker"]
@@ -59,9 +62,9 @@ run "pipeline_dark" {
     condition = (
       length(google_cloud_run_v2_service_iam_member.docs_pipeline_invoker) == 4 &&
       google_cloud_scheduler_job.docs_tick[0].schedule == "* * * * *" &&
-      google_cloud_scheduler_job.docs_tick[0].paused == false &&
+      google_cloud_scheduler_job.docs_tick[0].paused == true &&
       google_cloud_scheduler_job.docs_tick[0].retry_config[0].retry_count == 0
     )
-    error_message = "Only the four intended invoker grants and scheduled tick are allowed."
+    error_message = "Only the four intended invoker grants and the paused tick are allowed."
   }
 }

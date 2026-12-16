@@ -139,8 +139,7 @@ for old, new in (
     assert mutant != apply and not proof_contract(mutant), old
 
 rollout = json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8"))
-assert (set(rollout) == {"public", "pipeline", "on_demand"} and type(rollout["public"]) is bool
-        and type(rollout["on_demand"]) is bool and rollout["pipeline"] in ("off", "dark", "on"))
+assert set(rollout) == {"public"} and type(rollout["public"]) is bool
 
 hosting = json.loads((ROOT / "hosting/docs.firebase.json").read_text(encoding="utf-8"))["hosting"]
 assert hosting["site"] == "iyi-docs" and hosting["public"] == "empty"
@@ -205,8 +204,6 @@ sys.exit(2)
         return result, output.read_text(encoding="utf-8").splitlines(), log
 
     def run_gate(value, *, ready="true", code=gate):
-        if set(value) == {"public"}:
-            value = value | {"pipeline": "off", "on_demand": False}
         (tmp / "deploy/docs.json").write_text(json.dumps(value), encoding="utf-8")
         return run(["bash", "-e", "-o", "pipefail", "-c", code], {"TF_VAR_docs_accounts_ready": ready})
 
@@ -227,12 +224,22 @@ sys.exit(2)
         {"public": False, "pipeline": "on", "on_demand": False},
         {"public": True, "pipeline": "dark", "on_demand": True},
         {"public": True, "pipeline": "dark", "on_demand": "false"},
+        {"public": True, "pipeline": "off"},
+        {"public": True, "on_demand": False},
+        {"public": True, "pipeline": "off", "on_demand": False, "extra": 1},
     ):
         result, _, _ = run_gate(value)
         assert result.returncode != 0, value
-    (tmp / "deploy/docs.json").write_text(json.dumps({"public": True, "pipeline": "dark", "on_demand": False}), encoding="utf-8")
-    result, _, _ = run(["bash", "-e", "-o", "pipefail", "-c", gate], {"TF_VAR_docs_pipeline_ready": "false"})
-    assert result.returncode != 0
+    images = '{"iyi-docs":"image","iyi-docs-builder":"pipeline","iyi-docs-worker":"pipeline"}'
+    for pipeline, on_demand in (("dark", False), ("on", False), ("on", True)):
+        (tmp / "deploy/docs.json").write_text(json.dumps({"public": True, "pipeline": pipeline, "on_demand": on_demand}), encoding="utf-8")
+        result, written, _ = run(["bash", "-e", "-o", "pipefail", "-c", gate], {"TF_VAR_service_images": images})
+        assert result.returncode == 0, result.stderr
+        assert written[-2:] == [f"pipeline={pipeline}", f"on_demand={str(on_demand).lower()}"]
+        result, _, _ = run(["bash", "-e", "-o", "pipefail", "-c", gate], {"TF_VAR_docs_pipeline_ready": "false", "TF_VAR_service_images": images})
+        assert result.returncode != 0
+    result, written, _ = run_gate({"public": True}, ready="true")
+    assert result.returncode == 0 and written[-2:] == ["pipeline=off", "on_demand=false"]
 
     bypass = gate.replace('if [[ "$public" == true && "$TF_VAR_docs_accounts_ready" != true ]]; then', 'if false; then', 1)
     assert bypass != gate

@@ -32,6 +32,8 @@ def current_catalog_succeeded(job, executions):
 def provision():
     with open("deploy/docs.json", encoding="utf-8") as source:
         config = json.load(source)
+    if isinstance(config, dict) and set(config) == {"public"}:
+        config = {"pipeline": "off", "on_demand": False, **config}
     if (not isinstance(config, dict) or set(config) != {"public", "pipeline", "on_demand"}
             or type(config["public"]) is not bool or type(config["on_demand"]) is not bool
             or config["pipeline"] not in ("off", "dark", "on")

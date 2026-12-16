@@ -1,5 +1,3 @@
 {
-  "public": true,
-  "pipeline": "on",
-  "on_demand": true
+  "public": true
 }

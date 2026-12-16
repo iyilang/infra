@@ -11,6 +11,11 @@ spec = importlib.util.spec_from_file_location("docs_credentials", Path(__file__)
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
+# The legacy short form leaves the pipeline off and must never call Cloud SQL.
+with patch("builtins.open", return_value=io.StringIO('{"public": true}')), \
+     patch.object(m.packs, "api", side_effect=AssertionError("unexpected cloud call")):
+    m.provision()
+
 image = "us-central1-docker.pkg.dev/iyi-lang/iyi/packs-catalog:current"
 job = {"spec": {"template": {"spec": {"template": {"spec": {"containers": [{"image": image}]}}}}}}
 execution = {"metadata": {"creationTimestamp": "2026-12-16T00:00:00Z"},

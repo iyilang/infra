@@ -146,5 +146,55 @@ def test_private_domain_readiness():
     print("Private Terraform plans defer the Docs domain with and without the legacy flag.")
 
 
+def test_pipeline_rollout_modes():
+    # Keep the deploy selection off while checking the future dark and on flips.
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        tf = root / "terraform"
+        (tf / "tests").mkdir(parents=True)
+        (root / "deploy").mkdir()
+        for source in (ROOT / "terraform").glob("*.tf"):
+            shutil.copyfile(source, tf / source.name)
+        shutil.copyfile(ROOT / "terraform/.terraform.lock.hcl", tf / ".terraform.lock.hcl")
+        for name in ("custom-domains.json", "newsletter.json", "packs.json", "packs-catalog.json"):
+            shutil.copyfile(ROOT / "deploy" / name, root / "deploy" / name)
+        (tf / "tests/modes.tftest.hcl").write_text('''
+mock_provider "google" {}
+mock_provider "google-beta" {}
+variables {
+  docs_accounts_ready = true
+  docs_pipeline_ready = true
+  service_images = {
+    iyi-docs = "example.test/docs:test"
+    iyi-docs-builder = "example.test/pipeline:test"
+    iyi-docs-worker = "example.test/pipeline:test"
+  }
+}
+run "mode" { command = plan }
+''', encoding="utf-8")
+        env = os.environ | {"TF_DATA_DIR": str(ROOT / "terraform/.terraform")}
+        for pipeline, on_demand in (("dark", False), ("on", False), ("on", True)):
+            (root / "deploy/docs.json").write_text(json.dumps({"public": True, "pipeline": pipeline, "on_demand": on_demand}), encoding="utf-8")
+            result = subprocess.run(
+                ["terraform", "-chdir=terraform", "test", "-filter=tests/modes.tftest.hcl", "-json", "-verbose", "-no-color"],
+                cwd=root, env=env, capture_output=True, text=True)
+            events = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
+            assert result.returncode == 0, [e.get("@message") for e in events if e.get("type") == "diagnostic"] or result.stderr
+            plans = [e["test_plan"] for e in events if e.get("type") == "test_plan"]
+            assert len(plans) == 1
+            resources = {r["address"]: r["change"]["after"] for r in plans[0]["resource_changes"]}
+            service = resources['google_cloud_run_v2_service.services["iyi-docs"]']["template"][0]
+            container = service["containers"][0]
+            envs = {entry["name"]: entry for entry in container["env"]}
+            assert envs["DOCS_DIR"]["value"] == ("/docs-store" if pipeline == "on" else "/app/docs-store")
+            assert ("DATABASE_URL" in envs) == on_demand
+            assert container["resources"][0]["limits"]["memory"] == ("1Gi" if pipeline == "on" else "512Mi")
+            worker = resources["google_cloud_run_v2_service.docs_worker[0]"]["template"][0]["containers"][0]
+            assert next(e["value"] for e in worker["env"] if e["name"] == "DOCS_REQUESTS") == ("1" if on_demand else "0")
+            assert resources["google_cloud_scheduler_job.docs_tick[0]"]["paused"] is False
+    print("Dark, pipeline-on and on-demand Terraform fixtures pass.")
+
+
 test_try_release_mock_plan()
 test_private_domain_readiness()
+test_pipeline_rollout_modes()

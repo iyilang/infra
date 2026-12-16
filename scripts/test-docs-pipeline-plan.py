@@ -9,6 +9,20 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 image = "us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline:0123456789ab-0123456789ab"
 
+assert gate.normalize_docs_rollout({"public": True}) == {"public": True, "pipeline": "off", "on_demand": False}
+for pipeline, enabled in (("off", False), ("dark", False), ("on", False), ("on", True)):
+    value = {"public": True, "pipeline": pipeline, "on_demand": enabled}
+    assert gate.normalize_docs_rollout(value) == value
+for invalid in ({}, {"public": "true"}, {"public": True, "pipeline": "dark"},
+                {"public": True, "pipeline": "off", "on_demand": False, "extra": 1},
+                {"public": True, "pipeline": "dark", "on_demand": True}):
+    try:
+        gate.normalize_docs_rollout(invalid)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"invalid docs rollout accepted: {invalid!r}")
+
 
 def block(**values):
     return [values]

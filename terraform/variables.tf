@@ -80,14 +80,15 @@ variable "docs_accounts_ready" {
   default     = false
   validation {
     condition = try(
-      toset(keys(jsondecode(file("${path.module}/../deploy/docs.json")))) == toset(["public", "pipeline", "on_demand"]) &&
+      (toset(keys(jsondecode(file("${path.module}/../deploy/docs.json")))) == toset(["public"]) ||
+      toset(keys(jsondecode(file("${path.module}/../deploy/docs.json")))) == toset(["public", "pipeline", "on_demand"])) &&
       contains(["true", "false"], jsonencode(jsondecode(file("${path.module}/../deploy/docs.json")).public)) &&
-      contains(["true", "false"], jsonencode(jsondecode(file("${path.module}/../deploy/docs.json")).on_demand)) &&
-      contains(["off", "dark", "on"], jsondecode(file("${path.module}/../deploy/docs.json")).pipeline) &&
+      contains(["true", "false"], jsonencode(try(jsondecode(file("${path.module}/../deploy/docs.json")).on_demand, false))) &&
+      contains(["off", "dark", "on"], try(jsondecode(file("${path.module}/../deploy/docs.json")).pipeline, "off")) &&
       (!jsondecode(file("${path.module}/../deploy/docs.json")).public || var.docs_accounts_ready) &&
-      (jsondecode(file("${path.module}/../deploy/docs.json")).pipeline == "off" || var.docs_pipeline_ready) &&
-      (jsondecode(file("${path.module}/../deploy/docs.json")).pipeline != "on" || jsondecode(file("${path.module}/../deploy/docs.json")).public) &&
-      (!jsondecode(file("${path.module}/../deploy/docs.json")).on_demand || jsondecode(file("${path.module}/../deploy/docs.json")).pipeline == "on"),
+      (try(jsondecode(file("${path.module}/../deploy/docs.json")).pipeline, "off") == "off" || var.docs_pipeline_ready) &&
+      (try(jsondecode(file("${path.module}/../deploy/docs.json")).pipeline, "off") != "on" || jsondecode(file("${path.module}/../deploy/docs.json")).public) &&
+      (!try(jsondecode(file("${path.module}/../deploy/docs.json")).on_demand, false) || try(jsondecode(file("${path.module}/../deploy/docs.json")).pipeline, "off") == "on"),
       false
     )
     error_message = "Docs rollout requires valid public, pipeline and on_demand flags, bootstrapped accounts, and a valid rollout sequence."

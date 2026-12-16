@@ -1216,6 +1216,18 @@ def has_docs_unsafe(value):
     return False
 
 
+def normalize_docs_rollout(rollout):
+    if isinstance(rollout, dict) and set(rollout) == {"public"}:
+        rollout = {"pipeline": "off", "on_demand": False, **rollout}
+    if (not isinstance(rollout, dict) or set(rollout) != {"public", "pipeline", "on_demand"} or
+            type(rollout["public"]) is not bool or type(rollout["on_demand"]) is not bool or
+            rollout["pipeline"] not in ("off", "dark", "on") or
+            (rollout["pipeline"] == "on" and not rollout["public"]) or
+            (rollout["on_demand"] and rollout["pipeline"] != "on")):
+        raise ValueError("invalid docs rollout flags")
+    return rollout
+
+
 def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False,
           public_probe_allow_image_reference=False, docs_public=None, docs_image=None, try_traffic="any",
           packs_flags=None, packs_image=None, docs_pipeline_image=None):
@@ -1258,12 +1270,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         try:
             with (Path(__file__).resolve().parent.parent / "deploy/docs.json").open(encoding="utf-8") as source:
                 rollout = json.load(source)
-            if (not isinstance(rollout, dict) or set(rollout) != {"public", "pipeline", "on_demand"} or
-                    type(rollout["public"]) is not bool or type(rollout["on_demand"]) is not bool or
-                    rollout["pipeline"] not in ("off", "dark", "on") or
-                    (rollout["pipeline"] == "on" and not rollout["public"]) or
-                    (rollout["on_demand"] and rollout["pipeline"] != "on")):
-                return ["invalid docs rollout flags"]
+            rollout = normalize_docs_rollout(rollout)
             docs_public = rollout["public"]
             docs_rollout = rollout
             if rollout["pipeline"] != "off":

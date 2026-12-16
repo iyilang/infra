@@ -16,6 +16,7 @@ COPY Makefile iyi.mod iyi.sum docs.iyi ./
 COPY src ./src
 COPY scripts ./scripts
 COPY public/docs-assets ./public/docs-assets
+COPY public/chrome ./public/chrome
 RUN make build-docs IYI="$IYI"
 
 # The publisher writes its store files as 0600. Make the resulting immutable
@@ -29,6 +30,7 @@ WORKDIR /app
 COPY --from=build /app/bin/docs /app/bin/docs
 COPY --from=build /app/docs-store /app/docs-store
 COPY --from=build /app/public/docs-assets /app/public/docs-assets
+COPY --from=build /app/public/chrome /app/public/chrome
 ENV DOCS_DIR=/app/docs-store IYI_WEB_ENV=production
 USER 10001:10001
 
@@ -37,6 +39,7 @@ RUN --network=none bash -euc '\
   test -x /app/bin/docs; \
   test -r /app/docs-store/current; \
   test -r /app/public/docs-assets/docs.css; \
+  test -r /app/public/chrome/chrome.css; \
   unreadable=$(find /app/docs-store \( -type d ! -executable -o -type f ! -readable \) -print); \
   test -z "$unreadable"; \
   writable=$(find /app/docs-store -writable -print); \
@@ -56,6 +59,6 @@ RUN --network=none bash -euc '\
   }; \
   request /health ok; \
   request /std std/json; \
-  request /docs-assets/docs.css font-face'
+  request /chrome/fonts.css font-face'
 EXPOSE 8080
 ENTRYPOINT ["/app/bin/docs"]

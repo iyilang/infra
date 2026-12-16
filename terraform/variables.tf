@@ -80,13 +80,36 @@ variable "docs_accounts_ready" {
   default     = false
   validation {
     condition = try(
-      toset(keys(jsondecode(file("${path.module}/../deploy/docs.json")))) == toset(["public"]) &&
+      toset(keys(jsondecode(file("${path.module}/../deploy/docs.json")))) == toset(["public", "pipeline", "on_demand"]) &&
       contains(["true", "false"], jsonencode(jsondecode(file("${path.module}/../deploy/docs.json")).public)) &&
-      (!jsondecode(file("${path.module}/../deploy/docs.json")).public || var.docs_accounts_ready),
+      contains(["true", "false"], jsonencode(jsondecode(file("${path.module}/../deploy/docs.json")).on_demand)) &&
+      contains(["off", "dark", "on"], jsondecode(file("${path.module}/../deploy/docs.json")).pipeline) &&
+      (!jsondecode(file("${path.module}/../deploy/docs.json")).public || var.docs_accounts_ready) &&
+      (jsondecode(file("${path.module}/../deploy/docs.json")).pipeline == "off" || var.docs_pipeline_ready) &&
+      (jsondecode(file("${path.module}/../deploy/docs.json")).pipeline != "on" || jsondecode(file("${path.module}/../deploy/docs.json")).public) &&
+      (!jsondecode(file("${path.module}/../deploy/docs.json")).on_demand || jsondecode(file("${path.module}/../deploy/docs.json")).pipeline == "on"),
       false
     )
-    error_message = "Docs rollout must contain only a boolean public flag, and public requires bootstrapped accounts."
+    error_message = "Docs rollout requires valid public, pipeline and on_demand flags, bootstrapped accounts, and a valid rollout sequence."
   }
+}
+
+variable "docs_pin_generation" {
+  description = "Optional existing Docs generation to restore."
+  type        = string
+  nullable    = false
+  default     = ""
+  validation {
+    condition     = var.docs_pin_generation == "" || (can(regex("^[A-Za-z0-9_+.-]+$", var.docs_pin_generation)) && !contains([".", ".."], var.docs_pin_generation))
+    error_message = "A Docs generation pin must be empty or a valid generation name."
+  }
+}
+
+variable "docs_pipeline_ready" {
+  description = "Enable the Docs pipeline only after its identities and bucket are bootstrapped."
+  type        = bool
+  nullable    = false
+  default     = false
 }
 
 variable "try_daily_runner_seconds" {

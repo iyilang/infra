@@ -36,7 +36,7 @@ def run_docs_cli(args, *, docs_public=False, **kwargs):
         for name in ("newsletter.json", "custom-domains.json", "packs-catalog.json"):
             (root / "deploy" / name).write_bytes((path.parent.parent / "deploy" / name).read_bytes())
         (root / "deploy" / "packs.json").write_text(json.dumps({"database_provision": False, "database_ready": False, "catalog_paused": False}), encoding="utf-8")
-        (root / "deploy" / "docs.json").write_text(json.dumps({"public": docs_public}) + "\n", encoding="utf-8")
+        (root / "deploy" / "docs.json").write_text(json.dumps({"public": docs_public, "pipeline": "off", "on_demand": False}) + "\n", encoding="utf-8")
         return subprocess.run(["python3", str(cli), *args], **kwargs)
 
 

@@ -128,7 +128,7 @@ def test_private_domain_readiness():
         shutil.copyfile(ROOT / "terraform/tests/custom_domains.tftest.hcl", tf / "tests/custom_domains.tftest.hcl")
         for name in ("custom-domains.json", "newsletter.json", "packs.json", "packs-catalog.json"):
             shutil.copyfile(ROOT / "deploy" / name, root / "deploy" / name)
-        (root / "deploy/docs.json").write_text('{"public": false}\n', encoding="utf-8")
+        (root / "deploy/docs.json").write_text('{"public": false, "pipeline": "off", "on_demand": false}\n', encoding="utf-8")
         (root / "deploy/packs.json").write_text(json.dumps({"database_provision": False, "database_ready": False, "catalog_paused": False}), encoding="utf-8")
         env = os.environ | {"TF_DATA_DIR": str(ROOT / "terraform/.terraform")}
         result = subprocess.run(

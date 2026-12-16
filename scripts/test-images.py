@@ -39,6 +39,8 @@ else:
 # Image builds use only the pinned source and Dockerfile.
 assert images.docker_build_command("t", "f", ".") == ["docker", "build", "--tag", "t", "--file", "f", "."]
 import posixpath
+import re
+import sys
 
 root = Path(__file__).resolve().parent.parent
 docs_dockerfile = (root / "images/docs/Dockerfile").read_text()
@@ -131,6 +133,37 @@ def rejects_docs_image(text):
     except (AssertionError, KeyError, ValueError):
         return
     raise AssertionError("unsafe docs image was accepted")
+
+
+def validate_pipeline_image(text):
+    base = re.search(r"(?m)^FROM\s+(ubuntu:24\.04@sha256:[0-9a-f]{64})", docs_dockerfile)
+    assert base, "Docs image lacks a pinned Ubuntu base"
+    stages = re.findall(r"(?m)^FROM\s+(\S+)", text)
+    assert len(stages) == 2 and all(stage == base.group(1) for stage in stages), "pipeline base differs from Docs"
+    checksum = re.compile(r"echo\s+'([0-9a-f]{64})  /tmp/iyi\.tar\.gz'\s*\|\s*sha256sum\s+-c\s+-")
+    docs_checksum, pipeline_checksum = checksum.search(docs_dockerfile), checksum.search(text)
+    assert docs_checksum and pipeline_checksum and docs_checksum.group(1) == pipeline_checksum.group(1), "pipeline compiler checksum differs from Docs"
+    assert "iyi-0.22.0-linux-x86_64.tar.gz" in text, "pipeline compiler version differs from Docs"
+
+
+pipeline_fixture = (
+    "FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391 AS build\n"
+    "RUN curl iyi-0.22.0-linux-x86_64.tar.gz && echo 'a6e5710e276b2b63b93591e1a6c6012d6df2a091898fc34ff3fdb99bb13d2038  /tmp/iyi.tar.gz' | sha256sum -c -\n"
+    "FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391\n"
+)
+validate_pipeline_image(pipeline_fixture)
+for mutant in (pipeline_fixture.replace("168a88", "268a88", 1),
+               pipeline_fixture.replace("a6e571", "b6e571")):
+    try:
+        validate_pipeline_image(mutant)
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("mismatched pipeline image accepted")
+if len(sys.argv) == 3 and sys.argv[1] == "--pipeline-dockerfile":
+    validate_pipeline_image(Path(sys.argv[2]).read_text())
+elif len(sys.argv) != 1:
+    raise ValueError("expected --pipeline-dockerfile PATH")
 
 
 validate_docs_image(docs_dockerfile)

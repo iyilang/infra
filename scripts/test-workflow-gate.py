@@ -338,11 +338,14 @@ def validation_stoop_contract(body):
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py", "test-packs-credential.py",
+            "test-docs-credential.py", "test-docs-builder-probes.py", "test-docs-builder-proof.py",
+            "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-pipeline-plan.py",
+            "test-docs-pipeline-worker.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
             "test-try-compat-proof.py", "test-try-live-smoke.py",
             "test-try-recover.py",
         )],
-        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
+        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh",
     ]
 
 
@@ -974,14 +977,17 @@ def step_condition(expression, values):
 
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true", docs_public="false",
-                 try_ready="true", outputs_on_failure=(), mode="closed"):
+                 try_ready="true", outputs_on_failure=(), mode="closed", docs_pipeline="off"):
     """Replay the parsed apply job with injected step results: guards, masking and outputs."""
     job = job_model(body, "apply")
     failed, outcomes, outputs, ran = False, {}, {}, []
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
         "public_gate": {"public": public},
-        "docs_gate": {"public": docs_public, "has_image": enabled},
+        "docs_gate": {"public": docs_public, "has_image": enabled, "pipeline": docs_pipeline},
+        "docs_pipeline_audiences": {"builder": "https://builder.run.app", "worker": "https://worker.run.app"},
+        "docs_builder_auth": {"id_token": "fake-builder-token"},
+        "docs_worker_auth": {"id_token": "fake-worker-token"},
         "checked_apply": {"started": "true"},
         "try_release": {"mode": mode, "quarantine": "false" if mode == "zero-downtime" else "true"},
         "try_audiences": {"front": "https://iyi-try.example.run.app",
@@ -1066,6 +1072,9 @@ DOCS_FAILED = dict(opened=True, closed=False, apply="success", recovery=False, d
 TRY_FAILED = dict(opened=False, closed=True, apply="failure", recovery=True, docs=None)
 SCENARIOS = (
     ((), {}, OK),
+    ((), {"docs_pipeline": "dark"}, OK),
+    (("Attest docs builder revision",), {"docs_pipeline": "dark"}, TRY_FAILED),
+    (("Check docs worker publication",), {"docs_pipeline": "dark"}, TRY_FAILED),
     ((), {"docs_public": "true"}, OK),
     (("docs_public_origin",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_deploy",), {"docs_public": "true"}, DOCS_FAILED),

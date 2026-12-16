@@ -32,8 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (temp / "deploy/packs.json").write_text(json.dumps({"database_provision": False, "database_ready": False, "catalog_paused": False}))
     (temp / "deploy/newsletter.json").write_text(json.dumps({"database_provision": True, "database_ready": False}))
     shutil.copyfile(root / "terraform/tests/packs_disabled.tftest.hcl", tests / "packs_disabled.tftest.hcl")
-    env = os.environ | {"TF_DATA_DIR": str(root / "terraform/.terraform"), "TF_VAR_docs_accounts_ready": "true",
-                        "TF_VAR_docs_pipeline_ready": "true"}
+    env = os.environ | {"TF_DATA_DIR": str(root / "terraform/.terraform"), "TF_VAR_docs_accounts_ready": "true"}
     subprocess.run(["terraform", f"-chdir={tf}", "test", "-no-color"], check=True, env=env)
     print("Disabled packs plan passed with provisioning explicitly false.")
     (temp / "deploy/packs.json").write_text(json.dumps({"database_provision": True, "database_ready": False, "catalog_paused": False}))
@@ -42,6 +41,7 @@ mock_provider "google" {}
 mock_provider "google-beta" {}
 variables {
   docs_accounts_ready = true
+  docs_pipeline_ready = true
   service_images = { iyi-packs-catalog = "example.test/packs-catalog:approved" }
 }
 run "enabled_catalog" {
@@ -115,6 +115,7 @@ mock_provider "google" {}
 mock_provider "google-beta" {}
 variables {
   docs_accounts_ready = true
+  docs_pipeline_ready = true
   service_images = {
     iyi-packs-catalog = "example.test/packs-catalog:approved"
     iyi-packs = "example.test/packs:approved"

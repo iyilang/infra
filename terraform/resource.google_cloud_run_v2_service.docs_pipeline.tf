@@ -4,7 +4,9 @@ data "google_service_account" "docs_pipeline" {
   account_id = each.key
 }
 
-resource "google_cloud_run_v2_service" "docs_builder" {
+# Staged under a different address while the never-ready service is forgotten.
+# Re-adopt the existing service and restore the original address before enabling.
+resource "google_cloud_run_v2_service" "docs_builder_staged" {
   count                = local.docs_pipeline_enabled ? 1 : 0
   project              = var.project_id
   name                 = "iyi-docs-builder"
@@ -112,7 +114,7 @@ resource "google_cloud_run_v2_service" "docs_worker" {
       }
       env {
         name  = "DOCS_BUILDER_URL"
-        value = google_cloud_run_v2_service.docs_builder[0].uri
+        value = google_cloud_run_v2_service.docs_builder_staged[0].uri
       }
       env {
         name = "DATABASE_URL"

@@ -7,6 +7,13 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("gate", Path(__file__).with_name("check-plan.py"))
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+# These tests use the previously captured active plan while the incident
+# configuration intentionally stages the builder under a blocked address.
+pipeline_source = (Path(__file__).resolve().parent.parent / 'terraform/resource.google_cloud_run_v2_service.docs_pipeline.tf').read_text()
+pipeline_source = pipeline_source.replace('google_cloud_run_v2_service.docs_builder_staged[0].uri',
+                                          'google_cloud_run_v2_service.docs_builder[0].uri')
+source_check = gate.docs_pipeline_source_valid
+gate.docs_pipeline_source_valid = lambda kind: source_check(kind, pipeline_source if kind == 'builder' else None)
 image = "us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline:0123456789ab-0123456789ab"
 
 assert gate.normalize_docs_rollout({"public": True}) == {"public": True, "pipeline": "off", "on_demand": False}

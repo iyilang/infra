@@ -987,10 +987,10 @@ def packs_monitoring_errors(resource, change, after, plan, changes):
 def docs_pipeline_service_errors(resource, change, after, image, on_demand):
     """Validate the hosted builder and worker's known security-sensitive fields."""
     address = resource.get("address")
-    builder = address == "google_cloud_run_v2_service.docs_builder[0]"
+    builder = address == "google_cloud_run_v2_service.docs_builder_staged[0]"
     worker = address == "google_cloud_run_v2_service.docs_worker[0]"
     if not (builder or worker):
-        if after.get("name") in ("iyi-docs-builder", "iyi-docs-worker"):
+        if after.get("name") in ("iyi-docs-builder", "iyi-docs-builder-b", "iyi-docs-worker"):
             return ["unexpected docs pipeline service address"]
         template = single_block(after.get("template"))
         if resource.get("type") == "google_cloud_run_v2_job":
@@ -1001,7 +1001,8 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
             return ["docs pipeline identities may not run other workloads"]
         return []
     try:
-        name = "iyi-docs-builder" if builder else "iyi-docs-worker"
+        name = "iyi-docs-builder-b" if builder else "iyi-docs-worker"
+        runtime = "iyi-docs-builder" if builder else "iyi-docs-worker"
         limit = 2 if builder else 1
         if (after["name"] != name or after["project"] != "iyi-lang" or
                 after["location"] != "us-central1" or after["ingress"] != "INGRESS_TRAFFIC_ALL" or
@@ -1011,7 +1012,7 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
         if scale.get("min_instance_count") != 0 or scale.get("max_instance_count") != limit:
             raise ValueError("service scaling")
         template = single_block(after["template"])
-        if (template.get("service_account") != name + "@iyi-lang.iam.gserviceaccount.com" or
+        if (template.get("service_account") != runtime + "@iyi-lang.iam.gserviceaccount.com" or
                 template.get("execution_environment") != ("EXECUTION_ENVIRONMENT_GEN1" if builder else "EXECUTION_ENVIRONMENT_GEN2") or
                 template.get("timeout") != ("1000s" if builder else "1800s") or
                 template.get("max_instance_request_concurrency") != (1 if builder else 2) or
@@ -1118,13 +1119,13 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
 
 def docs_pipeline_invoker_errors(resource, after, name):
     grants = {
-        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-worker"]': ("iyi-docs-builder", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
-        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-deployer"]': ("iyi-docs-builder", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-worker"]': ("iyi-docs-builder-b", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-deployer"]': ("iyi-docs-builder-b", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
         'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["worker-worker"]': ("iyi-docs-worker", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
         'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["worker-deployer"]': ("iyi-docs-worker", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
     }
     address = resource.get("address")
-    if name in ("iyi-docs-builder", "iyi-docs-worker") or address in grants:
+    if name in ("iyi-docs-builder", "iyi-docs-builder-b", "iyi-docs-worker") or address in grants:
         if grants.get(address) != (name, after.get("member")):
             return ["unexpected docs pipeline invoker grant"]
     return []
@@ -1179,7 +1180,7 @@ def docs_pipeline_source_valid(kind, source=None):
         return (len(re.findall(r'(?m)^[ \t]*name[ \t]*=[ \t]*"DOCS_BUILDER_URL"[ \t]*$', source)) == 1 and
                 bool(re.search(r'(?m)^[ \t]*env[ \t]*\{[ \t]*\n'
                                r'[ \t]*name[ \t]*=[ \t]*"DOCS_BUILDER_URL"[ \t]*\n'
-                               r'[ \t]*value[ \t]*=[ \t]*google_cloud_run_v2_service\.docs_builder\[0\]\.uri[ \t]*\n'
+                               r'[ \t]*value[ \t]*=[ \t]*google_cloud_run_v2_service\.docs_builder_staged\[0\]\.uri[ \t]*\n'
                                r'[ \t]*\}', source)))
     field = "uri" if kind == "uri" else "audience"
     lines = re.findall(rf'(?m)^[ \t]*{field}[ \t]*=[^\n]*$', source)
@@ -1218,7 +1219,7 @@ def docs_pipeline_relationship_errors(plan, changes):
                    item.get("mode") == "managed" and item.get("type") == kind and item.get("address") == address]
         return matches[0] if len(matches) == 1 and isinstance(matches[0], dict) else None
 
-    builder = change_at("google_cloud_run_v2_service.docs_builder[0]")
+    builder = change_at("google_cloud_run_v2_service.docs_builder_staged[0]")
     worker = change_at("google_cloud_run_v2_service.docs_worker[0]")
     scheduler = change_at("google_cloud_scheduler_job.docs_tick[0]")
     if not any((builder, worker, scheduler)):
@@ -1238,7 +1239,7 @@ def docs_pipeline_relationship_errors(plan, changes):
         unknown = worker.get("after_unknown", {})
         url_unknown = unknown_at(unknown, "template", 0, "containers", 0, "env", index, "value")
         if url_unknown:
-            target = "google_cloud_run_v2_service.docs_builder"
+            target = "google_cloud_run_v2_service.docs_builder_staged"
             resources = plan["configuration"]["root_module"]["resources"]
             config = next(item for item in resources if item.get("address") == "google_cloud_run_v2_service.docs_worker")
             entries = config["expressions"]["template"][0]["containers"][0]["env"]
@@ -1386,7 +1387,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         errors.append("empty resource changes with managed prior state")
     if docs_rollout is not None and docs_rollout["pipeline"] != "off":
         required = {
-            "google_cloud_run_v2_service.docs_builder[0]",
+            "google_cloud_run_v2_service.docs_builder_staged[0]",
             "google_cloud_run_v2_service.docs_worker[0]",
             "google_cloud_scheduler_job.docs_tick[0]",
         }
@@ -1512,7 +1513,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                  after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
                 (name in ("iyi-try", "iyi-guides", "iyi-docs", "iyi-try-proof") and
                  after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com") or
-                (name in ("iyi-docs-builder", "iyi-docs-worker") and after.get("member") in (
+                (name in ("iyi-docs-builder-b", "iyi-docs-worker") and after.get("member") in (
                     "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com",
                     "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"))
             )

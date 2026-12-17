@@ -346,7 +346,7 @@ def validation_stoop_contract(body):
             "test-docs-credential.py", "test-docs-builder-probes.py", "test-docs-builder-proof.py",
             "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py",
             "test-docs-store-mirror.py", "test-docs-preapply.py", "test-docs-recovery-order.py", "test-docs-origin-check.py", "test-docs-wif-auth.py",
-            "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py", "test-docs-real-plan.py", "test-docs-failed-builder-forget.py",
+            "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py", "test-docs-real-plan.py", "test-docs-failed-builder-forget.py", "test-docs-plan-scope.py",
             "test-docs-pipeline-worker.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
             "test-try-compat-proof.py", "test-try-live-smoke.py",
@@ -984,7 +984,7 @@ def step_condition(expression, values):
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true", docs_public="false",
                  try_ready="true", outputs_on_failure=(), mode="closed", docs_pipeline="off", docs_on_demand="false",
-                 docs_pin_generation=""):
+                 docs_pin_generation="", docs_terraform="changed"):
     """Replay the parsed apply job with injected step results: guards, masking and outputs."""
     job = job_model(body, "apply")
     failed, outcomes, outputs, ran = False, {}, {}, []
@@ -1000,6 +1000,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         "docs_preapply_auth": {"id_token": "fake-worker-token"},
         "docs_ondemand_auth": {"id_token": "fake-worker-token"},
         "docs_activation": {"activation": "false"},
+        "docs_scope": {"terraform": docs_terraform},
         "checked_apply": {"started": "true"},
         "try_release": {"mode": mode, "quarantine": "false" if mode == "zero-downtime" else "true"},
         "try_audiences": {"front": "https://iyi-try.example.run.app",
@@ -1139,6 +1140,25 @@ def scenarios_hold(text):
             if (result != "success" or CLOSE in ran or "Roll back unproved Docs" not in ran or
                     outputs["docs_rollback"] != expected_rollback):
                 return False
+        for failure in ("checked_apply", "Run updated Packs catalog job", "Deploy Hosting",
+                        "docs_public_origin", "docs_public_origin_check"):
+            _, ran, outputs = replay_apply(body, (failure,), docs_public="true",
+                                           docs_terraform="unchanged", mode=mode)
+            if "Roll back unproved Docs" in ran or outputs["docs_rollback"] != "skipped":
+                return False
+            for scope in ("changed", ""):
+                _, ran, outputs = replay_apply(body, (failure,), docs_public="true",
+                                               docs_terraform=scope, mode=mode)
+                if "Roll back unproved Docs" not in ran or outputs["docs_rollback"] != "success":
+                    return False
+        for failure in ("docs_public_deploy", "docs_public_proof"):
+            result, ran, outputs = replay_apply(body, (failure,), docs_public="true",
+                                                docs_terraform="unchanged", mode=mode)
+            if result != "success" or "Roll back unproved Docs" not in ran or outputs["docs_rollback"] != "success":
+                return False
+        result, ran, _ = replay_apply(body, ("docs_scope",), docs_public="true", mode=mode)
+        if result != "failure" or "Apply checked plan" in ran or "Roll back unproved Docs" in ran:
+            return False
         result, ran, outputs = replay_apply(body, ("docs_private_withdraw",), mode=mode)
         if (result != "success" or CLOSE in ran or "Restore private Docs Hosting" not in ran or
                 outputs["docs_private_withdraw"] != "failure"):
@@ -1146,6 +1166,13 @@ def scenarios_hold(text):
     return True
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
+for old, new in (
+    (" && (steps.docs_scope.outputs.terraform != 'unchanged' || steps.docs_public_deploy.outcome != 'skipped')", ""),
+    ("steps.docs_scope.outputs.terraform != 'unchanged'", "steps.docs_scope.outputs.terraform == 'changed'"),
+    (" || steps.docs_public_deploy.outcome != 'skipped'", ""),
+):
+    mutant = workflow.replace(old, new, 1)
+    require(mutant != workflow and not scenarios_hold(mutant), "undetected containment mutant: " + old)
 
 # After rollback Hosting has no rewrite. A normal deploy must verify the origin,
 # restore Hosting, and only then call the public host.

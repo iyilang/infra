@@ -1,7 +1,7 @@
 locals {
   docs_pipeline_invokers = local.docs_pipeline_enabled ? {
-    "builder-worker"   = { service = "iyi-docs-builder", member = "serviceAccount:${data.google_service_account.docs_pipeline["iyi-docs-worker"].email}" }
-    "builder-deployer" = { service = "iyi-docs-builder", member = "serviceAccount:iyi-deployer@${var.project_id}.iam.gserviceaccount.com" }
+    "builder-worker"   = { service = "iyi-docs-builder-b", member = "serviceAccount:${data.google_service_account.docs_pipeline["iyi-docs-worker"].email}" }
+    "builder-deployer" = { service = "iyi-docs-builder-b", member = "serviceAccount:iyi-deployer@${var.project_id}.iam.gserviceaccount.com" }
     "worker-worker"    = { service = "iyi-docs-worker", member = "serviceAccount:${data.google_service_account.docs_pipeline["iyi-docs-worker"].email}" }
     "worker-deployer"  = { service = "iyi-docs-worker", member = "serviceAccount:iyi-deployer@${var.project_id}.iam.gserviceaccount.com" }
   } : {}

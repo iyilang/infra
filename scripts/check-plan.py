@@ -71,6 +71,38 @@ def first_plan(plan):
     root = values.get("root_module")
     return root is None or not _has_managed_resources(root)
 
+# Incident recovery only: remove after the failed Docs builder is cleared from
+# Terraform state and a healthy pipeline has been deployed.
+def is_failed_docs_builder_deletion(resource, plan, rollout):
+    if (not isinstance(resource, dict) or resource.get("mode") != "managed" or
+            resource.get("type") != "google_cloud_run_v2_service" or
+            resource.get("address") != "google_cloud_run_v2_service.docs_builder[0]" or
+            resource.get("action_reason") != "delete_because_count_index" or
+            resource.get("deposed") is not None or resource.get("previous_address") is not None or
+            not isinstance(rollout, dict) or rollout != {"public": True, "pipeline": "off", "on_demand": False}):
+        return False
+    pipeline_readiness = plan.get("variables", {}).get("docs_pipeline_ready") if isinstance(plan, dict) and isinstance(plan.get("variables"), dict) else None
+    if (not isinstance(pipeline_readiness, dict) or set(pipeline_readiness) != {"value"} or
+            not (pipeline_readiness["value"] is False or pipeline_readiness["value"] == "false")):
+        return False
+    change = resource.get("change")
+    if (not isinstance(change, dict) or change.get("actions") != ["delete"] or
+            change.get("after", object()) is not None or change.get("importing") is not None):
+        return False
+    before = change.get("before")
+    if not isinstance(before, dict):
+        return False
+    return (
+        before.get("id") == "projects/iyi-lang/locations/us-central1/services/iyi-docs-builder" and
+        before.get("name") == "iyi-docs-builder" and before.get("project") == "iyi-lang" and
+        before.get("location") == "us-central1" and before.get("deletion_protection") is False and
+        before.get("invoker_iam_disabled") is False and
+        "latest_ready_revision" in before and before["latest_ready_revision"] in (None, "") and
+        "uri" in before and before["uri"] in (None, "") and
+        single_block(before.get("template")).get("service_account") == "iyi-docs-builder@iyi-lang.iam.gserviceaccount.com"
+    )
+
+
 def is_tainted_runner_replacement(resource):
     """Allow only the never-ready, IAM-protected runner's tainted replacement."""
     if not isinstance(resource, dict) or resource.get("mode") != "managed":
@@ -1393,6 +1425,12 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                         isinstance(resource.get("address"), str) and resource["address"] in protected)
     if any(count > 1 for count in addresses.values()):
         errors.append("duplicate protected Try service")
+    # Permit exactly one incident cleanup; all other deletion and replacement
+    # rules and the public Docs checks continue to apply.
+    builder_matches = [r for r in changes if isinstance(r, dict) and
+                       r.get("address") == "google_cloud_run_v2_service.docs_builder[0]"]
+    docs_cleanup = (builder_matches[0] if len(builder_matches) == 1 and
+                    is_failed_docs_builder_deletion(builder_matches[0], plan, docs_rollout) else None)
     recoveries = sum(is_tainted_runner_replacement(resource) for resource in changes)
     if recoveries > 1:
         errors.append("multiple runner recoveries are forbidden")
@@ -1401,6 +1439,10 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             errors.append("invalid resource change")
             continue
         if resource["mode"] == "data":
+            if resource.get("address") == "google_cloud_run_v2_service.docs_builder[0]":
+                errors.append("docs builder cannot be a data resource")
+            continue
+        if resource is docs_cleanup:
             continue
         kind = resource.get("type")
         if kind in {"google_sql_database", "google_sql_database_instance"} and not database_provision:
@@ -1575,7 +1617,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                     or after.get("instance") != "iyi-newsletter" or after.get("deletion_policy") != "PREVENT"
                     or not isinstance(unknown, dict) or any(unknown_at(unknown, k) for k in ("project", "instance", "name", "deletion_policy"))):
                 errors.append("unexpected Cloud SQL database")
-    errors.extend(docs_pipeline_relationship_errors(plan, changes))
+    errors.extend(docs_pipeline_relationship_errors(plan, [r for r in changes if r is not docs_cleanup]))
     errors.extend(try_relationship_errors(changes))
     return errors
 

@@ -97,6 +97,7 @@ jobs:
           python3 scripts/test-docs-mounted-plan.py
           python3 scripts/test-docs-pipeline-plan.py
           python3 scripts/test-docs-real-plan.py
+          python3 scripts/test-docs-failed-builder-delete.py
           python3 scripts/test-docs-pipeline-worker.py
           python3 scripts/test-try-rollout.py
           python3 scripts/test-try-rollout-progress.py

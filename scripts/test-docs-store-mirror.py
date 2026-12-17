@@ -8,6 +8,8 @@ import tempfile
 from urllib.parse import parse_qs
 from unittest.mock import patch
 import io
+import os
+import sys
 
 spec = importlib.util.spec_from_file_location('mirror', Path(__file__).with_name('docs-store-mirror.py'))
 m = importlib.util.module_from_spec(spec)
@@ -41,10 +43,35 @@ class FakeOpener:
     def open(self, request, timeout):
         assert request.full_url == "https://sts.googleapis.com/v1/token"
         data = parse_qs(request.data.decode())
+        assert set(data) == {"grant_type", "subject_token_type", "requested_token_type", "subject_token", "options"}
+        assert data["grant_type"] == ["urn:ietf:params:oauth:grant-type:token-exchange"]
+        assert data["subject_token_type"] == ["urn:ietf:params:oauth:token-type:access_token"]
+        assert data["requested_token_type"] == ["urn:ietf:params:oauth:token-type:access_token"]
+        assert data["subject_token"] == ["deployer-token"]
+        assert request.headers["Content-type"] == "application/x-www-form-urlencoded"
         rules = json.loads(data["options"][0])["accessBoundary"]["accessBoundaryRules"]
         assert rules == [{"availableResource": "//storage.googleapis.com/projects/_/buckets/" + m.BUCKET,
                           "availablePermissions": ["inRole:roles/storage.objectViewer"]}]
         return Response(b'{"access_token":"limited","expires_in":3600}')
-with patch.object(m.subprocess, "check_output", return_value="deployer-token"), patch.object(m, "OPENER", FakeOpener()):
-    assert m.Reader().read_token() == "limited"
+# Model the environment exported by google-github-actions/auth. The fake CLI
+# proves the external-account path reaches the child; no cloud call is made.
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d)
+    credentials = p / "external.json"
+    credentials.write_text(json.dumps({"type": "external_account",
+        "service_account_impersonation_url": "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/example:generateAccessToken"}))
+    gcloud = p / "gcloud"
+    gcloud.write_text(f'''#!{sys.executable}
+import json, os, sys
+assert sys.argv[1:] == ["auth", "print-access-token"]
+data = json.load(open(os.environ["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"]))
+assert data["type"] == "external_account" and data["service_account_impersonation_url"].endswith(":generateAccessToken")
+assert os.environ["GOOGLE_APPLICATION_CREDENTIALS"] == os.environ["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"]
+print("deployer-token")
+''')
+    gcloud.chmod(0o755)
+    with patch.dict(os.environ, {"PATH": str(p) + os.pathsep + os.environ["PATH"],
+            "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE": str(credentials),
+            "GOOGLE_APPLICATION_CREDENTIALS": str(credentials)}), patch.object(m, "OPENER", FakeOpener()):
+        assert m.Reader().read_token() == "limited"
 assert m.NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.test") is None

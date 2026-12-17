@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import subprocess
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -55,9 +54,9 @@ def await_result(path, status, text, timeout):
 
 
 def worker_status(url):
-    # A fresh ID token is minted immediately before each authenticated request.
-    token = subprocess.check_output(["gcloud", "auth", "print-identity-token", "--include-email", "--audiences=" + url], text=True).strip()
-    if not token or "\n" in token:
+    # CI mints this audience-bound token immediately before this call group.
+    token = os.environ["IYI_DOCS_WORKER_TOKEN"]
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", token):
         raise RuntimeError("worker token unavailable")
     code, body = get(url + "/status", {"Authorization": "Bearer " + token})
     return status_ok(code, json.loads(body))

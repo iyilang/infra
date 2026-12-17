@@ -345,7 +345,7 @@ def validation_stoop_contract(body):
             "test-terraform-state.py", "test-newsletter-credential.py", "test-packs-credential.py",
             "test-docs-credential.py", "test-docs-builder-probes.py", "test-docs-builder-proof.py",
             "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py",
-            "test-docs-store-mirror.py", "test-docs-preapply.py", "test-docs-recovery-order.py", "test-docs-origin-check.py",
+            "test-docs-store-mirror.py", "test-docs-preapply.py", "test-docs-recovery-order.py", "test-docs-origin-check.py", "test-docs-wif-auth.py",
             "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py",
             "test-docs-pipeline-worker.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
@@ -983,19 +983,22 @@ def step_condition(expression, values):
 
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true", docs_public="false",
-                 try_ready="true", outputs_on_failure=(), mode="closed", docs_pipeline="off"):
+                 try_ready="true", outputs_on_failure=(), mode="closed", docs_pipeline="off", docs_on_demand="false",
+                 docs_pin_generation=""):
     """Replay the parsed apply job with injected step results: guards, masking and outputs."""
     job = job_model(body, "apply")
     failed, outcomes, outputs, ran = False, {}, {}, []
-    env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
+    env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready,
+           "TF_VAR_docs_pin_generation": docs_pin_generation}
     produced = {
         "public_gate": {"public": public},
-        "docs_gate": {"public": docs_public, "has_image": enabled, "pipeline": docs_pipeline, "on_demand": "false"},
+        "docs_gate": {"public": docs_public, "has_image": enabled, "pipeline": docs_pipeline, "on_demand": docs_on_demand},
         "docs_pipeline_audiences": {"builder": "https://builder.run.app", "worker": "https://worker.run.app"},
         "docs_builder_auth": {"id_token": "fake-builder-token"},
         "docs_worker_auth": {"id_token": "fake-worker-token"},
         "docs_preapply_audience": {"worker": "https://worker.run.app"},
         "docs_preapply_auth": {"id_token": "fake-worker-token"},
+        "docs_ondemand_auth": {"id_token": "fake-worker-token"},
         "docs_activation": {"activation": "false"},
         "checked_apply": {"started": "true"},
         "try_release": {"mode": mode, "quarantine": "false" if mode == "zero-downtime" else "true"},
@@ -1085,6 +1088,8 @@ SCENARIOS = (
     ((), {"docs_pipeline": "dark"}, OK),
     (("Attest docs builder revision",), {"docs_pipeline": "dark"}, TRY_FAILED),
     (("Check docs worker publication",), {"docs_pipeline": "dark"}, TRY_FAILED),
+    (("docs_worker_auth",), {"docs_pipeline": "dark"}, TRY_FAILED),
+    (("docs_preapply_auth",), {"docs_pipeline": "on"}, TRY_FAILED),
     ((), {"docs_public": "true"}, OK),
     (("docs_public_origin",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_origin_check",), {"docs_public": "true"}, DOCS_FAILED),
@@ -1152,6 +1157,18 @@ require(all(name in ran for name in recovery_steps) and
 _, ran, _ = replay_apply(job_in(workflow, "apply"), ("docs_public_origin_check",), docs_public="true", docs_pipeline="on")
 require("Deploy public Docs Hosting" not in ran and "Roll back unproved Docs" in ran,
         "unhealthy authenticated origin must not restore the rewrite")
+result, ran, _ = replay_apply(job_in(workflow, "apply"), docs_public="true", docs_pipeline="on", docs_on_demand="true")
+require(result == "success" and "Check on-demand documentation" in ran,
+        "on-demand smoke must receive its WIF action token")
+result, ran, _ = replay_apply(job_in(workflow, "apply"), ("docs_ondemand_auth",),
+                              docs_public="true", docs_pipeline="on", docs_on_demand="true")
+require(result == "failure" and "Check on-demand documentation" not in ran,
+        "on-demand smoke must not run without a minted token")
+result, ran, _ = replay_apply(job_in(workflow, "apply"), docs_public="true", docs_pipeline="on",
+                              docs_pin_generation="previous")
+require(result == "success" and "Check published docs before apply" in ran and
+        "Check pre-apply docs worker" not in ran,
+        "pinned recovery must validate the selected store without requiring the old worker")
 
 state, output = replay(workflow, ("docs_proof_auth",), outputs_on_failure=("docs_proof_auth",))
 require(state == DOCS_FAILED and output["docs_auth"] == "failure" and output["docs_proof"] == "success",

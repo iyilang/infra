@@ -27,7 +27,13 @@ seen = []
 def worker_get(url, headers):
     seen.append(headers["Authorization"])
     return 200, '{"builder":{"attested":true},"fuse":{"ok":true}}'
-with patch.object(m.subprocess, "check_output", side_effect=["first", "second"]), patch.object(m, "get", side_effect=worker_get):
+with patch.dict(m.os.environ, {"IYI_DOCS_WORKER_TOKEN": "fresh.token"}), patch.object(m, "get", side_effect=worker_get):
     assert m.worker_status("https://worker.run.app")
-    assert m.worker_status("https://worker.run.app")
-assert seen == ["Bearer first", "Bearer second"], "worker calls must mint fresh tokens"
+assert seen == ["Bearer fresh.token"], "the WIF action token must reach the worker request"
+with patch.dict(m.os.environ, {"IYI_DOCS_WORKER_TOKEN": 'bad"\\ninjected'}), patch.object(m, "get", side_effect=worker_get):
+    try:
+        m.worker_status("https://worker.run.app")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("invalid token accepted")

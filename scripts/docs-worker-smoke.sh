@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 origin=${IYI_DOCS_WORKER_URL:?missing worker URL}
+token=${IYI_DOCS_WORKER_TOKEN:?missing worker ID token}
 [[ "$origin" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || { echo 'Invalid worker audience.' >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 fetch() {
-  local token
-  token=$(gcloud auth print-identity-token --include-email --audiences="$origin") || return 1
-  [[ -n "$token" && "$token" != *$'\n'* ]] || { echo 'Invalid worker token.' >&2; return 1; }
+  [[ "$token" =~ ^[A-Za-z0-9._-]+$ ]] || { echo 'Invalid worker token.' >&2; return 1; }
   printf 'header = "Authorization: Bearer %s"\n' "$token" |
     curl -q --fail --silent --show-error --connect-timeout 5 --max-time 30 --config - --output "$2" "$origin$1"
 }

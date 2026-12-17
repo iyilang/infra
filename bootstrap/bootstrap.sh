@@ -537,7 +537,7 @@ bucket_binding() {
   else
     ensure_binding "bucket gs://${bucket}" "$member" "$role" "" \
       gcloud storage buckets get-iam-policy "gs://${bucket}" --project="$PROJECT" --format=json -- \
-      gcloud storage buckets add-iam-policy-binding "gs://${bucket}" --project="$PROJECT"
+      gcloud storage buckets add-iam-policy-binding "gs://${bucket}" --project="$PROJECT" --condition=None
   fi
 }
 
@@ -586,6 +586,8 @@ docs_direct_policy_check() {
             "roles/storage.objectCreator:${DEPLOYER_MEMBER}:resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/attest/\")") allowed=1 ;;
             "roles/storage.objectCreator:serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com:resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/index/\") || resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/exports/\") || resource.name.startsWith(\"projects/_/buckets/${DOCS_BUCKET}/objects/builds/\")") allowed=1 ;;
             "roles/storage.objectUser:serviceAccount:iyi-docs-worker@${PROJECT}.iam.gserviceaccount.com:resource.name == \"projects/_/buckets/${DOCS_BUCKET}/objects/current\"") allowed=1 ;;
+            # Default project-level legacy bindings that Cloud Storage puts on every bucket.
+            "roles/storage.legacyBucketOwner:projectOwner:${PROJECT}:"|"roles/storage.legacyBucketOwner:projectEditor:${PROJECT}:"|"roles/storage.legacyObjectOwner:projectOwner:${PROJECT}:"|"roles/storage.legacyObjectOwner:projectEditor:${PROJECT}:"|"roles/storage.legacyBucketReader:projectViewer:${PROJECT}:"|"roles/storage.legacyObjectReader:projectViewer:${PROJECT}:") allowed=1 ;;
           esac ;;
         secret)
           case "$role:$member:$condition" in

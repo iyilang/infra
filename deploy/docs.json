@@ -1,3 +1,5 @@
 {
-  "public": true
+  "public": true,
+  "pipeline": "dark",
+  "on_demand": false
 }

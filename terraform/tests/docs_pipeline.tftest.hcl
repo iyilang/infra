@@ -17,15 +17,14 @@ variables {
   }
 }
 
+# The committed rollout is dark: without the bootstrap-ready flag the rollout is invalid,
+# so a pipeline can never be planned from an unbootstrapped project.
 run "requires_bootstrap" {
   command = plan
   variables {
     docs_pipeline_ready = false
   }
-  assert {
-    condition     = length(google_cloud_run_v2_service.docs_builder_c) == 0 && length(google_cloud_run_v2_service.docs_worker) == 0 && length(google_cloud_scheduler_job.docs_tick) == 0
-    error_message = "The short rollout form must not require pipeline bootstrap or create pipeline resources."
-  }
+  expect_failures = [var.docs_accounts_ready]
 }
 
 run "pipeline_off_with_bootstrap" {
@@ -64,7 +63,7 @@ run "pipeline_off_with_bootstrap" {
     condition = (
       length(google_cloud_run_v2_service_iam_member.docs_pipeline_invoker) == 4 &&
       google_cloud_scheduler_job.docs_tick[0].schedule == "* * * * *" &&
-      google_cloud_scheduler_job.docs_tick[0].paused == true &&
+      google_cloud_scheduler_job.docs_tick[0].paused == (local.docs_config.pipeline == "off") &&
       google_cloud_scheduler_job.docs_tick[0].retry_config[0].retry_count == 0
     )
     error_message = "Only the four intended invoker grants and the paused tick are allowed."

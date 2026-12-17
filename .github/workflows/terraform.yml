@@ -750,7 +750,7 @@ jobs:
         id: docs_preapply_audience
         if: ${{ steps.docs_gate.outputs.pipeline == 'on' }}
         run: |
-          worker=$(gcloud run services describe iyi-docs-worker --project=iyi-lang --region=us-central1 --format='value(status.url)')
+          worker=$(gcloud run services describe iyi-docs-worker-b --project=iyi-lang --region=us-central1 --format='value(status.url)')
           [[ "$worker" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || exit 1
           printf 'worker=%s\n' "$worker" >> "$GITHUB_OUTPUT"
       - name: Check published docs before apply
@@ -812,7 +812,7 @@ jobs:
         if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
         run: |
           builder=$(gcloud run services describe iyi-docs-builder-c --project=iyi-lang --region=us-central1 --format='value(status.url)')
-          worker=$(gcloud run services describe iyi-docs-worker --project=iyi-lang --region=us-central1 --format='value(status.url)')
+          worker=$(gcloud run services describe iyi-docs-worker-b --project=iyi-lang --region=us-central1 --format='value(status.url)')
           [[ "$builder" =~ ^https://[a-z0-9.-]+\.run\.app$ && "$worker" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || exit 1
           printf 'builder=%s\nworker=%s\n' "$builder" "$worker" >> "$GITHUB_OUTPUT"
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2

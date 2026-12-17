@@ -68,10 +68,10 @@ resource "google_cloud_run_v2_service" "docs_builder_c" {
   depends_on = [google_project_service.iyi["run.googleapis.com"]]
 }
 
-resource "google_cloud_run_v2_service" "docs_worker" {
+resource "google_cloud_run_v2_service" "docs_worker_b" {
   count                = local.docs_pipeline_enabled ? 1 : 0
   project              = var.project_id
-  name                 = "iyi-docs-worker"
+  name                 = "iyi-docs-worker-b"
   location             = var.region
   ingress              = "INGRESS_TRAFFIC_ALL"
   invoker_iam_disabled = false

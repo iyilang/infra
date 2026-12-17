@@ -129,4 +129,35 @@ assert not gate.is_failed_docs_builder_forget(b, b_fixture, dark_rollout)
 assert not gate.is_failed_docs_builder_forget(b, dark, allowed_rollout)
 assert not gate.is_failed_docs_builder_forget(b, b_fixture, {'public': True, 'pipeline': 'off', 'on_demand': True})
 assert not gate.is_failed_docs_builder_forget(b, b_fixture, {'public': True, 'pipeline': 'off', 'on_demand': False, 'extra': 1})
+
+# The failed worker has its own SA and exact legacy identity.
+worker_fixture = json.loads((ROOT / 'scripts/fixtures/docs-failed-worker-forget-plan.json').read_text())
+worker = next(r for r in worker_fixture['resource_changes']
+              if r['address'] == 'google_cloud_run_v2_service.docs_worker[0]')
+assert gate.is_failed_docs_builder_forget(worker, worker_fixture, allowed_rollout)
+assert not check(worker_fixture), check(worker_fixture)
+for label, mutate in (
+    ('wrong address', lambda r: r.update(address='google_cloud_run_v2_service.docs_worker_b[0]')),
+    ('wrong name', lambda r: r['change']['before'].update(name='iyi-docs-worker-b')),
+    ('wrong id', lambda r: r['change']['before'].update(id='projects/iyi-lang/locations/us-central1/services/iyi-docs-worker-b')),
+    ('wrong SA', lambda r: r['change']['before']['template'][0].update(service_account='iyi-docs-builder@iyi-lang.iam.gserviceaccount.com')),
+    ('public IAM', lambda r: r['change']['before'].update(invoker_iam_disabled=True)),
+    ('protected', lambda r: r['change']['before'].update(deletion_protection=True)),
+    ('ready', lambda r: r['change']['before'].update(latest_ready_revision='revision')),
+    ('missing ready', lambda r: r['change']['before'].pop('latest_ready_revision')),
+    ('uri', lambda r: r['change']['before'].update(uri='https://worker.run.app')),
+    ('missing uri', lambda r: r['change']['before'].pop('uri')),
+    ('delete', lambda r: r['change'].update(actions=['delete'])),
+    ('replace', lambda r: r['change'].update(actions=['delete','create'])),
+    ('wrong reason', lambda r: r.update(action_reason='replace_because_tainted')),
+):
+    candidate = copy.deepcopy(worker)
+    mutate(candidate)
+    assert not gate.is_failed_docs_builder_forget(candidate, worker_fixture, allowed_rollout), label
+dark_worker = copy.deepcopy(worker_fixture)
+dark_worker['variables']['docs_pipeline_ready']['value'] = True
+assert gate.is_failed_docs_builder_forget(worker, dark_worker, dark_rollout)
+assert not gate.is_failed_docs_builder_forget(worker, worker_fixture, dark_rollout)
+assert not gate.is_failed_docs_builder_forget(worker, dark_worker, allowed_rollout)
+assert not gate.is_failed_docs_builder_forget(worker, dark_worker, {'public': True, 'pipeline': 'on', 'on_demand': False})
 print('Only the never-ready Docs builder forget is allowed during disabled recovery.')

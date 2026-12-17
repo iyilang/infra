@@ -112,7 +112,7 @@ assert check_scheduler(scheduler, {"retry_config": True})
 for target in ("builder", "worker"):
     for principal in ("worker", "deployer"):
         address = f'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["{target}-{principal}"]'
-        name = "iyi-docs-builder-c" if target == "builder" else "iyi-docs-worker"
+        name = "iyi-docs-builder-c" if target == "builder" else "iyi-docs-worker-b"
         member = ("serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com" if principal == "worker"
                   else "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
         assert not gate.docs_pipeline_invoker_errors({"address": address}, {"member": member}, name)
@@ -121,7 +121,7 @@ for target in ("builder", "worker"):
         assert gate.docs_pipeline_invoker_errors({"address": address}, {"member": member}, "iyi-docs-other")
 
 builder_address = "google_cloud_run_v2_service.docs_builder_c"
-worker_address = "google_cloud_run_v2_service.docs_worker"
+worker_address = "google_cloud_run_v2_service.docs_worker_b"
 worker_change = {"after": {"template": block(containers=block(env=[{"name": "DOCS_BUILDER_URL"}]))},
                  "after_unknown": {"template": [{"containers": [{"env": [{"value": True}]}]}]}}
 schedule_change = {"after": {"http_target": block(oidc_token=block())},

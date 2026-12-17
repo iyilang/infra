@@ -18,7 +18,7 @@ container = {"image": image, "args": ["worker"], "ports": b(container_port=8080)
              "resources": b(limits={"cpu": "1", "memory": "2Gi"}, cpu_idle=True),
              "volume_mounts": [{"name": "cloudsql", "mount_path": "/cloudsql"}, {"name": "docs-store", "mount_path": "/docs-store"}],
              "startup_probe": b(http_get=b(path="/health", port=8080))}
-valid = {"name": "iyi-docs-worker", "project": "iyi-lang", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
+valid = {"name": "iyi-docs-worker-b", "project": "iyi-lang", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
          "invoker_iam_disabled": False, "scaling": b(min_instance_count=0, max_instance_count=1),
          "template": b(service_account="iyi-docs-worker@iyi-lang.iam.gserviceaccount.com", execution_environment="EXECUTION_ENVIRONMENT_GEN2",
                        timeout="1800s", max_instance_request_concurrency=2, scaling=b(max_instance_count=1), containers=[container],
@@ -27,16 +27,16 @@ valid = {"name": "iyi-docs-worker", "project": "iyi-lang", "location": "us-centr
 
 
 def check(value, unknown=None):
-    return gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker[0]"},
+    return gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker_b[0]"},
                                              {"after_unknown": unknown or {}}, value, image, False)
 
 
 assert not check(valid)
 enabled = copy.deepcopy(valid)
 next(e for e in enabled["template"][0]["containers"][0]["env"] if e["name"] == "DOCS_REQUESTS")["value"] = "1"
-assert not gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker[0]"},
+assert not gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker_b[0]"},
                                              {"after_unknown": {}}, enabled, image, True)
-assert gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker[0]"},
+assert gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_worker_b[0]"},
                                          {"after_unknown": {}}, valid, image, True)
 for name, value in (("DOCS_BUDGET_TOTAL_SECONDS", "28801"), ("DOCS_BUDGET_REQUEST_SECONDS", "14401"),
                     ("DOCS_BUDGET_OWNER_SECONDS", "7201"), ("DOCS_BUDGET_TOTAL_SECONDS", "28799"),

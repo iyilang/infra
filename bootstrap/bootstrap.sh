@@ -1211,7 +1211,7 @@ fi
 for docs_secret in "$DOCS_WORKER_SECRET" "$DOCS_WEB_SECRET"; do
   docs_direct_policy_check secret "$docs_secret" gcloud secrets get-iam-policy "$docs_secret" --project="$PROJECT"
 done
-for docs_service in iyi-docs-worker iyi-docs-builder-c; do
+for docs_service in iyi-docs-worker-b iyi-docs-builder-c; do
   docs_direct_policy_check service "$docs_service" gcloud run services get-iam-policy "$docs_service" --project="$PROJECT" --region="$REGION"
 done
 echo 'Direct IAM inspection does not cover inherited access, group membership, or custom-role effective permissions.'

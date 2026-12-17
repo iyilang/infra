@@ -93,6 +93,7 @@ jobs:
           python3 scripts/test-docs-preapply.py
           python3 scripts/test-docs-recovery-order.py
           python3 scripts/test-docs-origin-check.py
+          python3 scripts/test-docs-wif-auth.py
           python3 scripts/test-docs-mounted-plan.py
           python3 scripts/test-docs-pipeline-plan.py
           python3 scripts/test-docs-pipeline-worker.py
@@ -745,7 +746,6 @@ jobs:
       - name: Check published docs before apply
         if: ${{ steps.docs_gate.outputs.pipeline == 'on' }}
         env:
-          IYI_DOCS_WORKER_URL: ${{ steps.docs_preapply_audience.outputs.worker }}
           IYI_DOCS_REQUIRE_CATALOG: "true"
         run: |
           set -euo pipefail
@@ -754,13 +754,28 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
           export IYI_DOCS_PIPELINE_IMAGE="us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline@$digest"
           bash scripts/docs-store-proof.sh
-          if [[ -z "${TF_VAR_docs_pin_generation:-}" ]]; then
-            token=$(gcloud auth print-identity-token --include-email --audiences="$IYI_DOCS_WORKER_URL")
-            [[ -n "$token" && "$token" != *$'\n'* ]] || exit 1
-            printf 'header = "Authorization: Bearer %s"\n' "$token" |
-              curl -q --fail --silent --show-error --connect-timeout 5 --max-time 30 --config - "$IYI_DOCS_WORKER_URL/status" |
-              jq -e '.fuse.ok == true and (.last_tick | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120)' >/dev/null
-          fi
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: docs_preapply_auth
+        if: ${{ steps.docs_gate.outputs.pipeline == 'on' && env.TF_VAR_docs_pin_generation == '' }}
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.docs_preapply_audience.outputs.worker }}
+          id_token_include_email: true
+      - name: Check pre-apply docs worker
+        if: ${{ steps.docs_gate.outputs.pipeline == 'on' && env.TF_VAR_docs_pin_generation == '' }}
+        env:
+          IYI_DOCS_WORKER_URL: ${{ steps.docs_preapply_audience.outputs.worker }}
+          IYI_DOCS_WORKER_TOKEN: ${{ steps.docs_preapply_auth.outputs.id_token }}
+        run: |
+          set -euo pipefail
+          [[ "$IYI_DOCS_WORKER_TOKEN" =~ ^[A-Za-z0-9._-]+$ ]] || exit 1
+          printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_WORKER_TOKEN" |
+            curl -q --fail --silent --show-error --connect-timeout 5 --max-time 30 --config - "$IYI_DOCS_WORKER_URL/status" |
+            jq -e '.fuse.ok == true and (.last_tick | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120)' >/dev/null
       - name: Apply checked plan
         id: checked_apply
         env:
@@ -803,15 +818,28 @@ jobs:
           id_token_include_email: true
       - name: Attest docs builder revision
         if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
+        timeout-minutes: 50
         env:
           IYI_DOCS_BUILDER_URL: ${{ steps.docs_pipeline_audiences.outputs.builder }}
           IYI_DOCS_BUILDER_TOKEN: ${{ steps.docs_builder_auth.outputs.id_token }}
         run: bash scripts/docs-builder-proof.sh
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: docs_worker_auth
+        if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.docs_pipeline_audiences.outputs.worker }}
+          id_token_include_email: true
       - name: Check docs worker publication
         if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
         timeout-minutes: 21
         env:
           IYI_DOCS_WORKER_URL: ${{ steps.docs_pipeline_audiences.outputs.worker }}
+          IYI_DOCS_WORKER_TOKEN: ${{ steps.docs_worker_auth.outputs.id_token }}
         run: bash scripts/docs-worker-smoke.sh
       - name: Stage Try release candidates
         if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
@@ -1009,10 +1037,22 @@ jobs:
       - name: Check public docs routes
         if: ${{ steps.docs_gate.outputs.pipeline == 'on' && steps.docs_public_deploy.outcome == 'success' }}
         run: python3 scripts/docs-public-smoke.py
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: docs_ondemand_auth
+        if: ${{ steps.docs_gate.outputs.on_demand == 'true' && steps.docs_public_deploy.outcome == 'success' }}
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.docs_pipeline_audiences.outputs.worker }}
+          id_token_include_email: true
       - name: Check on-demand documentation
         if: ${{ steps.docs_gate.outputs.on_demand == 'true' && steps.docs_public_deploy.outcome == 'success' }}
         env:
           IYI_DOCS_WORKER_URL: ${{ steps.docs_pipeline_audiences.outputs.worker }}
+          IYI_DOCS_WORKER_TOKEN: ${{ steps.docs_ondemand_auth.outputs.id_token }}
           IYI_DOCS_RUN_ID: ${{ github.run_id }}
           IYI_DOCS_ACTIVATION: ${{ steps.docs_activation.outputs.activation }}
         run: python3 scripts/docs-on-demand-smoke.py

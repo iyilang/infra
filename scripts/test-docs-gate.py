@@ -56,6 +56,7 @@ def proof_contract(body):
     gate_step = step(body, "Read the Docs public gate")
     checked_apply = step(body, "Apply checked plan")
     origin = step(body, "Read public Docs origin")
+    origin_check = step(body, "Verify Docs origin before Hosting")
     deploy = step(body, "Deploy public Docs Hosting")
     public_proof = step(body, "Prove public Docs")
     rollback = step(body, "Roll back unproved Docs")
@@ -66,7 +67,7 @@ def proof_contract(body):
         "Read the Docs public gate", "Create and check plan", "Apply checked plan",
         "Prove private Try previews", "Read Docs proof audience", "Prove private Docs",
         "Deploy Hosting", "Smoke published Try and Guides routes", "Read public Docs origin",
-        "Deploy public Docs Hosting", "Prove public Docs", "Roll back unproved Docs",
+        "Verify Docs origin before Hosting", "Deploy public Docs Hosting", "Prove public Docs", "Roll back unproved Docs",
         "Restore private Docs Hosting")]
     return (all(n >= 0 for n in order) and order == sorted(order) and
             "if: ${{ env.TF_VAR_docs_accounts_ready == 'true' && steps.docs_gate.outputs.public == 'false' }}" in audience and
@@ -83,6 +84,9 @@ def proof_contract(body):
             "continue-on-error: true" in proof and "continue-on-error: true" in origin and
             "continue-on-error: true" in deploy and "continue-on-error: true" in public_proof and
             "continue-on-error: true" in rollback and
+            "steps.docs_public_origin.outcome == 'success'" in origin_check and
+            "run: python3 scripts/docs-origin-check.py" in origin_check and
+            "steps.docs_public_origin_check.outcome == 'success'" in deploy and
             "steps.docs_public_origin.outcome == 'success'" in deploy and
             "steps.docs_public_deploy.outcome == 'success'" in public_proof and
             "IYI_DOCS_PROOF_MODE: public" in public_proof and
@@ -119,6 +123,8 @@ for old, new in (
     ("docs_auth: ${{ steps.docs_proof_auth.outcome }}", "docs_auth: ${{ steps.docs_audience.outcome }}"),
     ("docs_proof: ${{ steps.docs_proof.outcome }}", "docs_proof: ${{ steps.docs_audience.outcome }}"),
     ("steps.docs_public_origin.outcome == 'success'", "steps.docs_public_origin.outcome != 'success'"),
+    ("steps.docs_public_origin_check.outcome == 'success'", "steps.docs_public_origin_check.outcome != 'success'"),
+    ("run: python3 scripts/docs-origin-check.py", "run: true"),
     ("steps.docs_public_deploy.outcome == 'success'", "steps.docs_public_deploy.outcome != 'success'"),
     ("always() && steps.docs_gate.outputs.public == 'true'", "success() && steps.docs_gate.outputs.public == 'true'"),
     ("steps.checked_apply.outputs.started == 'true'", "steps.checked_apply.outputs.started == 'false'"),
@@ -184,7 +190,7 @@ sys.exit(2)
         "GITHUB_OUTPUT": str(output), "RUNNER_TEMP": str(tmp), "GITHUB_ACTIONS": "true",
         "GITHUB_REPOSITORY": "iyilang/infra", "GITHUB_EVENT_NAME": "push",
         "GITHUB_REF": "refs/heads/main", "IYI_PROJECT_ID": "iyi-lang",
-        "TF_VAR_docs_accounts_ready": "true", "TF_VAR_service_images": '{"iyi-docs":"image"}',
+        "TF_VAR_docs_accounts_ready": "true", "TF_VAR_docs_pipeline_ready": "true", "TF_VAR_service_images": '{"iyi-docs":"image"}',
         "IYI_DOCS_PUBLIC": "false", "TF_VAR_try_accounts_ready": "false", "IYI_TRY_PUBLIC": "false",
         "GCLOUD_FAIL": "false", "GCLOUD_URL": "https://iyi-docs-example-uc.a.run.app",
         "IYI_TRY_PROOF_MODE": "false",
@@ -211,7 +217,29 @@ sys.exit(2)
         result, written, log = run_gate(value, ready=ready_state)
         assert (result.returncode == 0) == expected and not log, (value, result.stderr, log)
         if expected:
-            assert written == [f"public={str(value['public']).lower()}", "has_image=true"], written
+            assert written == [f"public={str(value['public']).lower()}", "has_image=true", "pipeline=off", "on_demand=false"], written
+
+    for value in (
+        {"public": True, "pipeline": "invalid", "on_demand": False},
+        {"public": False, "pipeline": "on", "on_demand": False},
+        {"public": True, "pipeline": "dark", "on_demand": True},
+        {"public": True, "pipeline": "dark", "on_demand": "false"},
+        {"public": True, "pipeline": "off"},
+        {"public": True, "on_demand": False},
+        {"public": True, "pipeline": "off", "on_demand": False, "extra": 1},
+    ):
+        result, _, _ = run_gate(value)
+        assert result.returncode != 0, value
+    images = '{"iyi-docs":"image","iyi-docs-builder":"pipeline","iyi-docs-worker":"pipeline"}'
+    for pipeline, on_demand in (("dark", False), ("on", False), ("on", True)):
+        (tmp / "deploy/docs.json").write_text(json.dumps({"public": True, "pipeline": pipeline, "on_demand": on_demand}), encoding="utf-8")
+        result, written, _ = run(["bash", "-e", "-o", "pipefail", "-c", gate], {"TF_VAR_service_images": images})
+        assert result.returncode == 0, result.stderr
+        assert written[-2:] == [f"pipeline={pipeline}", f"on_demand={str(on_demand).lower()}"]
+        result, _, _ = run(["bash", "-e", "-o", "pipefail", "-c", gate], {"TF_VAR_docs_pipeline_ready": "false", "TF_VAR_service_images": images})
+        assert result.returncode != 0
+    result, written, _ = run_gate({"public": True}, ready="true")
+    assert result.returncode == 0 and written[-2:] == ["pipeline=off", "on_demand=false"]
 
     bypass = gate.replace('if [[ "$public" == true && "$TF_VAR_docs_accounts_ready" != true ]]; then', 'if false; then', 1)
     assert bypass != gate

@@ -5,6 +5,7 @@ run "packs_alerts" {
   command = plan
   variables {
     docs_accounts_ready = true
+    docs_pipeline_ready = true
     service_images      = { iyi-packs-catalog = "example.test/packs-catalog:approved" }
   }
   override_data {

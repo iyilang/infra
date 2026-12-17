@@ -24,6 +24,7 @@ resource "google_cloud_run_v2_service" "services" {
     # The baked renderer was measured at 20 concurrent requests; do not use the higher Cloud Run default.
     service_account                  = data.google_service_account.runtime[each.value.account].email
     max_instance_request_concurrency = each.key == "iyi-docs" ? 20 : null
+    execution_environment            = each.key == "iyi-docs" && local.docs_config.pipeline == "on" ? "EXECUTION_ENVIRONMENT_GEN2" : null
     timeout                          = "60s"
 
     dynamic "scaling" {
@@ -43,6 +44,18 @@ resource "google_cloud_run_v2_service" "services" {
       }
     }
 
+    dynamic "volumes" {
+      for_each = each.key == "iyi-docs" && local.docs_config.pipeline == "on" ? [1] : []
+      content {
+        name = "docs-store"
+        gcs {
+          bucket        = data.google_storage_bucket.objects["docs"].name
+          read_only     = true
+          mount_options = ["metadata-cache-ttl-secs=10"]
+        }
+      }
+    }
+
     containers {
       image = var.service_images[each.key]
       args  = each.value.args
@@ -52,6 +65,24 @@ resource "google_cloud_run_v2_service" "services" {
         content {
           name       = "cloudsql"
           mount_path = "/cloudsql"
+        }
+      }
+
+      dynamic "volume_mounts" {
+        for_each = each.key == "iyi-docs" && local.docs_config.pipeline == "on" ? [1] : []
+        content {
+          name       = "docs-store"
+          mount_path = "/docs-store"
+        }
+      }
+
+      dynamic "startup_probe" {
+        for_each = each.key == "iyi-docs" && local.docs_config.pipeline == "on" ? [1] : []
+        content {
+          http_get {
+            path = "/health"
+            port = 8080
+          }
         }
       }
 
@@ -79,7 +110,7 @@ resource "google_cloud_run_v2_service" "services" {
       resources {
         limits = {
           cpu    = "1"
-          memory = "512Mi"
+          memory = each.key == "iyi-docs" && local.docs_config.pipeline == "on" ? "1Gi" : "512Mi"
         }
         cpu_idle = true
       }

@@ -4,6 +4,7 @@ mock_provider "google-beta" {}
 variables {
   try_accounts_ready  = true
   docs_accounts_ready = true
+  docs_pipeline_ready = true
   service_images = {
     iyi-try-runner = "example.invalid/try-runner:test"
   }

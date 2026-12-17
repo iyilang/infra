@@ -14,6 +14,8 @@ env:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    # Recording unattested: bootstrap's WIF condition admits pull_request
+    # subjects for this workflow; see jwaldrip/stoop#426.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -30,57 +32,77 @@ jobs:
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
-      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+      - uses: jwaldrip/stoop@v0
         with:
           scope: validate
+      # Init installs providers and prepares .terraform for the following checks.
+      - name: Initialize Terraform without cloud credentials
+        run: terraform -chdir=terraform init -backend=false -input=false
+      # Provider processes are external to the trace, so always run validation.
       - name: Validate without cloud credentials
+        env:
+          STOOP_FULL: "1"
+        shell: stoop sh {0}
         run: |
-          stoop run -- ./node_modules/.bin/firebase --version
-          stoop run -- terraform -chdir=terraform fmt -check -diff -recursive
-          # Init installs providers and prepares .terraform for the following checks.
-          terraform -chdir=terraform init -backend=false -input=false
+          ./node_modules/.bin/firebase --version
+          terraform -chdir=terraform fmt -check -diff -recursive
           # Terraform starts its own provider processes and communicates with them locally.
-          stoop run --allow-network -- terraform -chdir=terraform test
+          terraform -chdir=terraform test
           # Terraform starts its own provider processes and communicates with them locally.
-          stoop run --allow-network -- terraform -chdir=terraform validate
+          terraform -chdir=terraform validate
           # The Docs plan test runs Terraform with mocked providers, which communicate locally.
-          stoop run --allow-network -- python3 scripts/test-docs-plan.py
-          stoop run --allow-network -- python3 scripts/test-packs-terraform.py
-          stoop run --allow-network -- python3 scripts/test-packs-monitoring.py
-          stoop run -- python3 scripts/test-plan-gate.py
-          stoop run -- python3 scripts/test-packs-plan.py
-          stoop run -- python3 scripts/test-images.py
-          stoop run -- python3 scripts/test-check-docs.py
-          stoop run -- python3 scripts/test-catalog-guard.py
-          stoop run -- python3 scripts/test-workflow-gate.py
-          stoop run -- python3 scripts/check-bootstrap-gcloud-help.py
-          stoop run -- python3 scripts/test-bootstrap-check.py
-          stoop run -- python3 scripts/test-sanitized-log.py
-          stoop run -- python3 scripts/test-public-bases.py
-          stoop run -- python3 scripts/test-try-readiness.py
-          stoop run -- python3 scripts/test-try-private-proof.py
-          stoop run -- python3 scripts/test-docs-proof.py
-          stoop run -- python3 scripts/test-docs-domain.py
-          stoop run -- python3 scripts/test-docs-gate.py
-          stoop run -- python3 scripts/test-docs-public-plan.py
-          stoop run -- python3 scripts/test-docs-release.py
-          stoop run -- python3 scripts/test-try-quarantine.py
-          stoop run -- python3 scripts/test-try-public.py
-          stoop run -- python3 scripts/test-try-preview.py
-          stoop run -- python3 scripts/test-try-smoke.py
-          stoop run -- python3 scripts/test-try-probes.py
-          stoop run -- python3 scripts/test-try-recovery-live.py
-          stoop run -- python3 scripts/test-runner-recovery-bootstrap.py
-          stoop run -- python3 scripts/test-terraform-state.py
-          stoop run -- python3 scripts/test-newsletter-credential.py
-          stoop run -- python3 scripts/test-packs-credential.py
-          stoop run -- python3 scripts/test-try-rollout.py
-          stoop run -- python3 scripts/test-try-rollout-progress.py
-          stoop run -- python3 scripts/test-try-proof-lib.py
-          stoop run -- python3 scripts/test-try-compat-proof.py
-          stoop run -- python3 scripts/test-try-live-smoke.py
-          stoop run -- python3 scripts/test-try-recover.py
-          stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh
+          python3 scripts/test-docs-plan.py
+          python3 scripts/test-packs-terraform.py
+          python3 scripts/test-packs-monitoring.py
+          python3 scripts/test-plan-gate.py
+          python3 scripts/test-packs-plan.py
+          python3 scripts/test-images.py
+          python3 scripts/test-check-docs.py
+          python3 scripts/test-catalog-guard.py
+          python3 scripts/test-workflow-gate.py
+          python3 scripts/check-bootstrap-gcloud-help.py
+          python3 scripts/test-bootstrap-check.py
+          python3 scripts/test-sanitized-log.py
+          python3 scripts/test-public-bases.py
+          python3 scripts/test-try-readiness.py
+          python3 scripts/test-try-private-proof.py
+          python3 scripts/test-docs-proof.py
+          python3 scripts/test-docs-domain.py
+          python3 scripts/test-docs-gate.py
+          python3 scripts/test-docs-public-plan.py
+          python3 scripts/test-docs-release.py
+          python3 scripts/test-try-quarantine.py
+          python3 scripts/test-try-public.py
+          python3 scripts/test-try-preview.py
+          python3 scripts/test-try-smoke.py
+          python3 scripts/test-try-probes.py
+          python3 scripts/test-try-recovery-live.py
+          python3 scripts/test-runner-recovery-bootstrap.py
+          python3 scripts/test-terraform-state.py
+          python3 scripts/test-newsletter-credential.py
+          python3 scripts/test-packs-credential.py
+          python3 scripts/test-docs-credential.py
+          python3 scripts/test-docs-builder-probes.py
+          python3 scripts/test-docs-builder-proof.py
+          python3 scripts/test-docs-worker-smoke.py
+          python3 scripts/test-docs-store-proof.py
+          python3 scripts/test-docs-catalog-coverage.py
+          python3 scripts/test-docs-activation.py
+          python3 scripts/test-docs-on-demand-smoke.py
+          python3 scripts/test-docs-store-mirror.py
+          python3 scripts/test-docs-preapply.py
+          python3 scripts/test-docs-recovery-order.py
+          python3 scripts/test-docs-origin-check.py
+          python3 scripts/test-docs-mounted-plan.py
+          python3 scripts/test-docs-pipeline-plan.py
+          python3 scripts/test-docs-pipeline-worker.py
+          python3 scripts/test-try-rollout.py
+          python3 scripts/test-try-rollout-progress.py
+          python3 scripts/test-try-proof-lib.py
+          python3 scripts/test-try-compat-proof.py
+          python3 scripts/test-try-live-smoke.py
+          python3 scripts/test-try-recover.py
+          shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh
 
   build:
     runs-on: ubuntu-latest
@@ -91,6 +113,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check pinned docs pipeline image inputs
+        run: |
+          set -euo pipefail
+          source=$(jq -er '.["docs-pipeline"].source' deploy/images.json)
+          commit=$(jq -er '.["docs-pipeline"].commit | select(test("^[0-9a-f]{40}$"))' deploy/images.json)
+          [[ "$source" == https://github.com/iyilang/packs.git ]] || exit 1
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          git init -q "$scratch"
+          git -C "$scratch" fetch -q --depth=1 "$source" "$commit"
+          git -C "$scratch" show "$commit:docker/docs-pipeline.Dockerfile" > "$scratch/Dockerfile"
+          python3 scripts/test-images.py --pipeline-dockerfile "$scratch/Dockerfile"
       # Image builds produce an artifact consumed by the apply job.
       - name: Build changed pinned images
         run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
@@ -200,6 +234,8 @@ jobs:
       TF_VAR_production_sumdb_key_name: ${{ vars.IYI_PRODUCTION_SUMDB_KEY_NAME || '' }}
       TF_VAR_try_accounts_ready: ${{ vars.IYI_TRY_ACCOUNTS_READY || 'false' }}
       TF_VAR_docs_accounts_ready: ${{ vars.IYI_DOCS_ACCOUNTS_READY || 'false' }}
+      TF_VAR_docs_pipeline_ready: ${{ vars.IYI_DOCS_PIPELINE_READY || 'false' }}
+      TF_VAR_docs_pin_generation: ${{ vars.IYI_DOCS_PIN_GENERATION || '' }}
       TF_VAR_try_daily_runner_seconds: ${{ vars.IYI_TRY_DAILY_RUNNER_SECONDS || '36000' }}
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
@@ -376,6 +412,8 @@ jobs:
       TF_VAR_production_sumdb_key_name: ${{ vars.IYI_PRODUCTION_SUMDB_KEY_NAME || '' }}
       TF_VAR_try_accounts_ready: ${{ vars.IYI_TRY_ACCOUNTS_READY || 'false' }}
       TF_VAR_docs_accounts_ready: ${{ vars.IYI_DOCS_ACCOUNTS_READY || 'false' }}
+      TF_VAR_docs_pipeline_ready: ${{ vars.IYI_DOCS_PIPELINE_READY || 'false' }}
+      TF_VAR_docs_pin_generation: ${{ vars.IYI_DOCS_PIN_GENERATION || '' }}
       TF_VAR_try_daily_runner_seconds: ${{ vars.IYI_TRY_DAILY_RUNNER_SECONDS || '36000' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -548,11 +586,29 @@ jobs:
       - name: Read the Docs public gate
         id: docs_gate
         run: |
-          jq -e 'keys == ["public"] and (.public | type == "boolean")' deploy/docs.json >/dev/null || {
-            echo '::error::deploy/docs.json must contain only a boolean public flag.'
+          config=$(jq -ce 'if type == "object" and keys == ["public"] then
+              . + {"pipeline":"off", "on_demand":false}
+            else . end |
+            select(type == "object" and keys == ["on_demand", "pipeline", "public"] and
+              (.public | type == "boolean") and (.on_demand | type == "boolean") and
+              (.pipeline == "off" or .pipeline == "dark" or .pipeline == "on") and
+              (.pipeline != "on" or .public) and (.on_demand == false or .pipeline == "on"))' deploy/docs.json) || {
+            echo '::error::Invalid Docs rollout flags.'
             exit 1
           }
-          public=$(jq -r '.public' deploy/docs.json)
+          public=$(jq -r '.public' <<<"$config")
+          pipeline=$(jq -r '.pipeline' <<<"$config")
+          if [[ "$pipeline" != off && "$TF_VAR_docs_pipeline_ready" != true ]]; then
+            echo '::error::The Docs pipeline requires bootstrapped accounts.'
+            exit 1
+          fi
+          if [[ "$pipeline" != off ]] && ! jq -e '
+            .["iyi-docs-builder"] as $builder |
+            ($builder | type == "string" and test("[^[:space:]]")) and .["iyi-docs-worker"] == $builder
+          ' <<<"$TF_VAR_service_images" >/dev/null; then
+            echo '::error::The Docs pipeline requires a matching pinned builder and worker image.'
+            exit 1
+          fi
           if [[ "$public" == true && "$TF_VAR_docs_accounts_ready" != true ]]; then
             echo '::error::The Docs public gate is set, but Docs accounts are not ready.'
             exit 1
@@ -566,7 +622,8 @@ jobs:
           else
             has_image=false
           fi
-          printf 'public=%s\nhas_image=%s\n' "$public" "$has_image" >> "$GITHUB_OUTPUT"
+          on_demand=$(jq -r '.on_demand' <<<"$config")
+          printf 'public=%s\nhas_image=%s\npipeline=%s\non_demand=%s\n' "$public" "$has_image" "$pipeline" "$on_demand" >> "$GITHUB_OUTPUT"
       # Reconcile any previous transaction before deciding which release path is safe.
       - name: Reconcile and classify Try release
         id: try_release
@@ -664,12 +721,46 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - name: Classify on-demand activation
+        id: docs_activation
+        if: ${{ steps.docs_gate.outputs.on_demand == 'true' }}
+        run: |
+          python3 scripts/docs-activation.py "$RUNNER_TEMP/iyi-plan.json" >> "$GITHUB_OUTPUT"
       # Recovery verification checks current cloud IAM state.
       - name: Provision packs database credentials
         run: python3 scripts/provision-packs-db.py
+      - name: Provision docs database credentials
+        if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
+        run: python3 scripts/provision-docs-db.py
       - name: Verify live runner recovery
         run: python3 scripts/check-try-recovery-live.py "$RUNNER_TEMP/iyi-plan.json"
       # Apply changes cloud infrastructure using this run's checked plan.
+      - name: Read pre-apply docs worker audience
+        id: docs_preapply_audience
+        if: ${{ steps.docs_gate.outputs.pipeline == 'on' }}
+        run: |
+          worker=$(gcloud run services describe iyi-docs-worker --project=iyi-lang --region=us-central1 --format='value(status.url)')
+          [[ "$worker" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || exit 1
+          printf 'worker=%s\n' "$worker" >> "$GITHUB_OUTPUT"
+      - name: Check published docs before apply
+        if: ${{ steps.docs_gate.outputs.pipeline == 'on' }}
+        env:
+          IYI_DOCS_WORKER_URL: ${{ steps.docs_preapply_audience.outputs.worker }}
+          IYI_DOCS_REQUIRE_CATALOG: "true"
+        run: |
+          set -euo pipefail
+          image=$(jq -er '.["iyi-docs-worker"]' <<<"$TF_VAR_service_images")
+          digest=$(gcloud artifacts docker images describe "$image" --format='value(image_summary.digest)')
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
+          export IYI_DOCS_PIPELINE_IMAGE="us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline@$digest"
+          bash scripts/docs-store-proof.sh
+          if [[ -z "${TF_VAR_docs_pin_generation:-}" ]]; then
+            token=$(gcloud auth print-identity-token --include-email --audiences="$IYI_DOCS_WORKER_URL")
+            [[ -n "$token" && "$token" != *$'\n'* ]] || exit 1
+            printf 'header = "Authorization: Bearer %s"\n' "$token" |
+              curl -q --fail --silent --show-error --connect-timeout 5 --max-time 30 --config - "$IYI_DOCS_WORKER_URL/status" |
+              jq -e '.fuse.ok == true and (.last_tick | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120)' >/dev/null
+          fi
       - name: Apply checked plan
         id: checked_apply
         env:
@@ -682,6 +773,46 @@ jobs:
             python3 scripts/print-sanitized-log.py "$RUNNER_TEMP/iyi-apply.log" || echo 'Terraform output withheld: it could not be sanitized.'
             exit 1
           fi
+      # The catalog job applies its migrations before refreshing the catalog.
+      - name: Run updated Packs catalog job
+        run: |
+          changed=$(jq -r 'if type != "array" or any(.[]; type != "string") then error("invalid image list") else any(.[]; startswith("us-central1-docker.pkg.dev/iyi-lang/iyi/packs-catalog:")) end' "$RUNNER_TEMP/iyi-images/tags.json")
+          case "$changed" in
+            true) gcloud run jobs execute iyi-packs-catalog --project="$IYI_PROJECT_ID" --region=us-central1 --wait ;;
+            false) echo 'Packs catalog image unchanged.' ;;
+            *) echo '::error::Invalid Packs catalog image selection.' >&2; exit 1 ;;
+          esac
+      - name: Read docs pipeline audiences
+        id: docs_pipeline_audiences
+        if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
+        run: |
+          builder=$(gcloud run services describe iyi-docs-builder --project=iyi-lang --region=us-central1 --format='value(status.url)')
+          worker=$(gcloud run services describe iyi-docs-worker --project=iyi-lang --region=us-central1 --format='value(status.url)')
+          [[ "$builder" =~ ^https://[a-z0-9.-]+\.run\.app$ && "$worker" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || exit 1
+          printf 'builder=%s\nworker=%s\n' "$builder" "$worker" >> "$GITHUB_OUTPUT"
+      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
+        id: docs_builder_auth
+        if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
+        with:
+          project_id: ${{ vars.IYI_PROJECT_ID }}
+          workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
+          service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          token_format: id_token
+          id_token_audience: ${{ steps.docs_pipeline_audiences.outputs.builder }}
+          id_token_include_email: true
+      - name: Attest docs builder revision
+        if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
+        env:
+          IYI_DOCS_BUILDER_URL: ${{ steps.docs_pipeline_audiences.outputs.builder }}
+          IYI_DOCS_BUILDER_TOKEN: ${{ steps.docs_builder_auth.outputs.id_token }}
+        run: bash scripts/docs-builder-proof.sh
+      - name: Check docs worker publication
+        if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
+        timeout-minutes: 21
+        env:
+          IYI_DOCS_WORKER_URL: ${{ steps.docs_pipeline_audiences.outputs.worker }}
+        run: bash scripts/docs-worker-smoke.sh
       - name: Stage Try release candidates
         if: ${{ steps.try_release.outputs.mode == 'zero-downtime' }}
         timeout-minutes: 15
@@ -849,9 +980,16 @@ jobs:
             echo '::error::Invalid public Docs origin.'; exit 1
           }
           printf 'url=%s\n' "$origin" >> "$GITHUB_OUTPUT"
+      - name: Verify Docs origin before Hosting
+        id: docs_public_origin_check
+        if: ${{ steps.docs_gate.outputs.public == 'true' && steps.docs_public_origin.outcome == 'success' }}
+        continue-on-error: true
+        env:
+          IYI_DOCS_ORIGIN: ${{ steps.docs_public_origin.outputs.url }}
+        run: python3 scripts/docs-origin-check.py
       - name: Deploy public Docs Hosting
         id: docs_public_deploy
-        if: ${{ steps.docs_gate.outputs.public == 'true' && steps.docs_public_origin.outcome == 'success' }}
+        if: ${{ steps.docs_gate.outputs.public == 'true' && steps.docs_public_origin.outcome == 'success' && steps.docs_public_origin_check.outcome == 'success' }}
         continue-on-error: true
         env:
           IYI_DOCS_PUBLIC: ${{ steps.docs_gate.outputs.public }}
@@ -864,6 +1002,20 @@ jobs:
           project_id: ${{ vars.IYI_PROJECT_ID }}
           workload_identity_provider: ${{ vars.IYI_WIF_PROVIDER }}
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
+      - name: Check public docs catalog coverage
+        if: ${{ steps.docs_gate.outputs.pipeline == 'on' && steps.docs_public_deploy.outcome == 'success' }}
+        continue-on-error: true
+        run: python3 scripts/docs-catalog-coverage.py
+      - name: Check public docs routes
+        if: ${{ steps.docs_gate.outputs.pipeline == 'on' && steps.docs_public_deploy.outcome == 'success' }}
+        run: python3 scripts/docs-public-smoke.py
+      - name: Check on-demand documentation
+        if: ${{ steps.docs_gate.outputs.on_demand == 'true' && steps.docs_public_deploy.outcome == 'success' }}
+        env:
+          IYI_DOCS_WORKER_URL: ${{ steps.docs_pipeline_audiences.outputs.worker }}
+          IYI_DOCS_RUN_ID: ${{ github.run_id }}
+          IYI_DOCS_ACTIVATION: ${{ steps.docs_activation.outputs.activation }}
+        run: python3 scripts/docs-on-demand-smoke.py
       - name: Prove public Docs
         id: docs_public_proof
         if: ${{ steps.docs_gate.outputs.public == 'true' && steps.docs_public_deploy.outcome == 'success' }}

@@ -11,5 +11,7 @@
   "iyi-try": "try",
   "iyi-try-runner": "try-runner",
   "iyi-guides": "guides",
-  "iyi-packs-catalog": "packs-catalog"
+  "iyi-packs-catalog": "packs-catalog",
+  "iyi-docs-builder": "docs-pipeline",
+  "iyi-docs-worker": "docs-pipeline"
 }

@@ -402,8 +402,8 @@ def try_relationship_errors(changes):
     return errors
 
 
-def check_docs_service(resource, after, change, public, approved_image):
-    """Reject changes that expose the baked store or weaken its runtime boundary."""
+def check_docs_service(resource, after, change, public, approved_image, pipeline="off", on_demand=False):
+    """Reject unsafe Docs runtime and store settings."""
     errors = []
     unknown = change.get("after_unknown", {})
     address = 'google_cloud_run_v2_service.services["iyi-docs"]'
@@ -436,7 +436,30 @@ def check_docs_service(resource, after, change, public, approved_image):
         template = template[0]
         if template.get("service_account") != "iyi-docs@iyi-lang.iam.gserviceaccount.com":
             errors.append("docs must use the iyi-docs runtime account")
-        if template.get("volumes") not in (None, []):
+        mounted = pipeline == "on"
+        volumes = template.get("volumes")
+        if mounted:
+            if not isinstance(volumes, list) or len(volumes) != (2 if on_demand else 1):
+                raise ValueError("unexpected docs volumes")
+            by_name = {entry.get("name"): entry for entry in volumes}
+            if len(by_name) != len(volumes) or set(by_name) != ({"docs-store", "cloudsql"} if on_demand else {"docs-store"}):
+                raise ValueError("unexpected docs volume names")
+            if on_demand:
+                sql_volume = by_name["cloudsql"]
+                sql = single_block(sql_volume.get("cloud_sql_instance"))
+                if (sql.get("instances") != ["iyi-lang:us-central1:iyi-newsletter"] or
+                        any(sql_volume.get(kind) not in (None, []) for kind in ("gcs", "empty_dir", "secret", "nfs"))):
+                    errors.append("docs Cloud SQL mount must target the shared instance")
+            volume = by_name["docs-store"]
+            gcs = single_block(volume.get("gcs"))
+            if (template.get("execution_environment") != "EXECUTION_ENVIRONMENT_GEN2" or
+                    volume.get("name") != "docs-store" or
+                    gcs.get("bucket") != "iyi-iyi-lang-docs-objects" or
+                    gcs.get("read_only") is not True or
+                    gcs.get("mount_options") != ["metadata-cache-ttl-secs=10"] or
+                    any(volume.get(kind) not in (None, []) for kind in ("cloud_sql_instance", "empty_dir", "secret", "nfs"))):
+                errors.append("docs store volume must be the read-only bucket on gen2")
+        elif volumes not in (None, []):
             errors.append("docs must not mount volumes")
         if template.get("max_instance_request_concurrency") != 20:
             errors.append("docs concurrency must be 20")
@@ -446,7 +469,20 @@ def check_docs_service(resource, after, change, public, approved_image):
         if not isinstance(containers, list) or len(containers) != 1:
             raise ValueError("invalid containers")
         container = containers[0]
-        if container.get("volume_mounts") not in (None, []):
+        if mounted:
+            mounts = container.get("volume_mounts")
+            if not isinstance(mounts, list) or len(mounts) != (2 if on_demand else 1):
+                raise ValueError("unexpected docs mounts")
+            mount_map = {entry.get("name"): entry.get("mount_path") for entry in mounts}
+            expected_mounts = {"docs-store": "/docs-store"}
+            if on_demand:
+                expected_mounts["cloudsql"] = "/cloudsql"
+            probe = single_block(container.get("startup_probe"))
+            http = single_block(probe.get("http_get"))
+            if (mount_map != expected_mounts or
+                    http.get("path") != "/health" or http.get("port") != 8080):
+                errors.append("docs store mount and startup health probe are required")
+        elif container.get("volume_mounts") not in (None, []):
             errors.append("docs must not mount volumes")
         if (container.get("command") not in (None, []) or container.get("args") not in (None, []) or
                 container.get("working_dir") not in (None, "")):
@@ -456,24 +492,33 @@ def check_docs_service(resource, after, change, public, approved_image):
             errors.append("docs image must match the approved resolved image")
         resources = container["resources"]
         if (not isinstance(resources, list) or len(resources) != 1 or
-                resources[0].get("limits") != {"cpu": "1", "memory": "512Mi"} or
+                resources[0].get("limits") != {"cpu": "1", "memory": "1Gi" if mounted else "512Mi"} or
                 resources[0].get("cpu_idle") is not True):
             errors.append("docs runtime must use one CPU and 512Mi")
         env = container.get("env", [])
-        expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/app/docs-store"),
+        expected_env = {("IYI_WEB_ENV", "production"), ("DOCS_DIR", "/docs-store" if mounted else "/app/docs-store"),
                         ("DOCS_CANONICAL_ORIGIN", "https://docs.iyi.dev")}
-        if (not isinstance(env, list) or len(env) != len(expected_env) or
-                any(not isinstance(entry, dict) or entry.get("value_source") not in (None, [])
-                    for entry in env) or
-                {(entry.get("name"), entry.get("value")) for entry in env} != expected_env):
-            errors.append("docs environment must contain only the expected literal runtime values")
+        if not isinstance(env, list) or any(not isinstance(entry, dict) for entry in env):
+            raise ValueError("invalid docs environment")
+        literals = [entry for entry in env if entry.get("name") != "DATABASE_URL"]
+        secret = [entry for entry in env if entry.get("name") == "DATABASE_URL"]
+        if (len(literals) != len(expected_env) or
+                any(entry.get("value_source") not in (None, []) for entry in literals) or
+                {(entry.get("name"), entry.get("value")) for entry in literals} != expected_env or
+                len(secret) != (1 if on_demand else 0)):
+            errors.append("docs environment must contain only the expected runtime values")
+        if on_demand:
+            ref = single_block(single_block(secret[0].get("value_source")).get("secret_key_ref"))
+            if (ref.get("secret") != "iyi-docs-database-url" or ref.get("version") != "latest" or
+                    secret[0].get("value") not in (None, "")):
+                errors.append("docs web credential must use the expected secret")
         unknown_template = unknown.get("template", [])
         if unknown_template:
             if not isinstance(unknown_template, list) or len(unknown_template) != 1:
                 raise ValueError("unknown template")
             unknown_template = unknown_template[0]
             if (any(unknown_template.get(field, False) is not False
-                    for field in ("service_account", "max_instance_request_concurrency", "timeout")) or
+                    for field in ("service_account", "max_instance_request_concurrency", "timeout", "execution_environment")) or
                     unknown_template.get("volumes") not in (None, False, [])):
                 raise ValueError("unknown template safety field")
             unknown_containers = unknown_template.get("containers", [])
@@ -483,7 +528,7 @@ def check_docs_service(resource, after, change, public, approved_image):
                 unknown_container = unknown_containers[0]
                 if (unknown_container.get("image", False) is not False or
                         any(unknown_container.get(field) not in (None, False, [])
-                            for field in ("volume_mounts", "command", "args")) or
+                            for field in ("volume_mounts", "command", "args", "startup_probe")) or
                         unknown_container.get("working_dir", False) is not False):
                     raise ValueError("unknown container safety field")
                 unknown_resources = unknown_container.get("resources", [])
@@ -907,9 +952,285 @@ def packs_monitoring_errors(resource, change, after, plan, changes):
     return []
 
 
+def docs_pipeline_service_errors(resource, change, after, image, on_demand):
+    """Validate the hosted builder and worker's known security-sensitive fields."""
+    address = resource.get("address")
+    builder = address == "google_cloud_run_v2_service.docs_builder[0]"
+    worker = address == "google_cloud_run_v2_service.docs_worker[0]"
+    if not (builder or worker):
+        if after.get("name") in ("iyi-docs-builder", "iyi-docs-worker"):
+            return ["unexpected docs pipeline service address"]
+        template = single_block(after.get("template"))
+        if resource.get("type") == "google_cloud_run_v2_job":
+            template = single_block(template.get("template"))
+        if template.get("service_account") in (
+                "iyi-docs-builder@iyi-lang.iam.gserviceaccount.com",
+                "iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"):
+            return ["docs pipeline identities may not run other workloads"]
+        return []
+    try:
+        name = "iyi-docs-builder" if builder else "iyi-docs-worker"
+        limit = 2 if builder else 1
+        if (after["name"] != name or after["project"] != "iyi-lang" or
+                after["location"] != "us-central1" or after["ingress"] != "INGRESS_TRAFFIC_ALL" or
+                after["invoker_iam_disabled"] is not False):
+            raise ValueError("service identity or IAM")
+        scale = single_block(after["scaling"])
+        if scale.get("min_instance_count") != 0 or scale.get("max_instance_count") != limit:
+            raise ValueError("service scaling")
+        template = single_block(after["template"])
+        if (template.get("service_account") != name + "@iyi-lang.iam.gserviceaccount.com" or
+                template.get("execution_environment") != ("EXECUTION_ENVIRONMENT_GEN1" if builder else "EXECUTION_ENVIRONMENT_GEN2") or
+                template.get("timeout") != ("1000s" if builder else "1800s") or
+                template.get("max_instance_request_concurrency") != (1 if builder else 2) or
+                single_block(template.get("scaling")).get("max_instance_count") != limit):
+            raise ValueError("service template")
+        container = single_block(template["containers"])
+        if (not image or container.get("image") != image or
+                container.get("args") != (["builder"] if builder else ["worker"]) or
+                container.get("command") not in (None, []) or
+                single_block(container.get("ports")).get("container_port") != 8080):
+            raise ValueError("container image or command")
+        resources = single_block(container.get("resources"))
+        if (resources.get("limits") != ({"cpu": "2", "memory": "4Gi"} if builder else {"cpu": "1", "memory": "2Gi"}) or
+                resources.get("cpu_idle") is not True or
+                (builder and resources.get("startup_cpu_boost") is not True)):
+            raise ValueError("container resources")
+        probe = single_block(container.get("startup_probe"))
+        if (single_block(probe.get("http_get")).get("path") != "/health" or
+                single_block(probe.get("http_get")).get("port") != 8080 or
+                (builder and (probe.get("period_seconds") != 1 or probe.get("failure_threshold") != 120))):
+            raise ValueError("startup probe")
+        envs = container.get("env")
+        if not isinstance(envs, list) or len({e.get("name") for e in envs}) != len(envs):
+            raise ValueError("environment")
+        env = {e.get("name"): e for e in envs}
+        if builder:
+            if set(env) != {"DOCS_BUILD_DEADLINE"} or env["DOCS_BUILD_DEADLINE"].get("value") != "900" or env["DOCS_BUILD_DEADLINE"].get("value_source") not in (None, []):
+                raise ValueError("builder environment")
+        else:
+            expected = {"DOCS_BUCKET": "iyi-iyi-lang-docs-objects", "DOCS_REQUESTS": "1" if on_demand else "0",
+                        "DOCS_BUILDER_CONCURRENCY": "2"}
+            budget_names = {"DOCS_BUDGET_TOTAL_SECONDS", "DOCS_BUDGET_REQUEST_SECONDS", "DOCS_BUDGET_OWNER_SECONDS"}
+            if set(env) != set(expected) | budget_names | {"DOCS_BUILDER_URL", "DATABASE_URL", "DOCS_PIN_GENERATION"}:
+                raise ValueError("worker environment")
+            generation = env["DOCS_PIN_GENERATION"].get("value", "")
+            if (not isinstance(generation, str) or generation in (".", "..") or
+                    (generation and not re.fullmatch(r"[A-Za-z0-9_+.-]+", generation)) or
+                    env["DOCS_PIN_GENERATION"].get("value_source") not in (None, []) or
+                    env["DOCS_BUILDER_URL"].get("value_source") not in (None, [])):
+                raise ValueError("worker generation pin or builder URL")
+            for key, value in expected.items():
+                if env[key].get("value", "") != value or env[key].get("value_source") not in (None, []):
+                    raise ValueError("worker environment value")
+            budgets = {"DOCS_BUDGET_TOTAL_SECONDS": "28800",
+                       "DOCS_BUDGET_REQUEST_SECONDS": "14400",
+                       "DOCS_BUDGET_OWNER_SECONDS": "7200"}
+            for key, value in budgets.items():
+                if env[key].get("value") != value or env[key].get("value_source") not in (None, []):
+                    raise ValueError("worker budget")
+            if not (int(budgets["DOCS_BUDGET_OWNER_SECONDS"]) <= int(budgets["DOCS_BUDGET_REQUEST_SECONDS"])
+                    <= int(budgets["DOCS_BUDGET_TOTAL_SECONDS"])):
+                raise ValueError("worker budget ordering")
+            ref = single_block(single_block(env["DATABASE_URL"].get("value_source")).get("secret_key_ref"))
+            if (ref.get("secret") != "iyi-docs-worker-database-url" or ref.get("version") != "latest" or
+                    env["DATABASE_URL"].get("value") not in (None, "")):
+                raise ValueError("worker secret")
+        volumes = template.get("volumes")
+        mounts = container.get("volume_mounts")
+        if not isinstance(volumes, list) or not isinstance(mounts, list):
+            raise ValueError("volumes")
+        by_name = {item.get("name"): item for item in volumes}
+        mount_map = {item.get("name"): item.get("mount_path") for item in mounts}
+        if len(by_name) != len(volumes) or len(mount_map) != len(mounts):
+            raise ValueError("duplicate volumes or mounts")
+        for name, volume in by_name.items():
+            intended = "empty_dir" if name == "scratch" else "cloud_sql_instance" if name == "cloudsql" else "gcs"
+            if any(volume.get(kind) not in (None, []) for kind in ("empty_dir", "cloud_sql_instance", "gcs", "secret", "nfs") if kind != intended):
+                raise ValueError("unexpected volume source")
+        if builder:
+            empty = single_block(by_name.get("scratch", {}).get("empty_dir"))
+            if (set(by_name) != {"scratch"} or mount_map != {"scratch": "/scratch"} or
+                    empty.get("medium") != "MEMORY" or empty.get("size_limit") != "1536Mi"):
+                raise ValueError("builder scratch")
+        else:
+            sql = single_block(by_name.get("cloudsql", {}).get("cloud_sql_instance"))
+            gcs = single_block(by_name.get("docs-store", {}).get("gcs"))
+            if (set(by_name) != {"cloudsql", "docs-store"} or mount_map != {"cloudsql": "/cloudsql", "docs-store": "/docs-store"} or
+                    sql.get("instances") != ["iyi-lang:us-central1:iyi-newsletter"] or
+                    gcs.get("bucket") != "iyi-iyi-lang-docs-objects" or gcs.get("read_only") is not True or
+                    gcs.get("mount_options") != ["metadata-cache-ttl-secs=10"]):
+                raise ValueError("worker mounts")
+        unknown = change.get("after_unknown", {})
+        if not isinstance(unknown, dict) or any(unknown_at(unknown, key) for key in
+                ("name", "project", "location", "ingress", "invoker_iam_disabled", "scaling")):
+            raise ValueError("unknown service identity or scaling")
+        if any(unknown_at(unknown, "template", 0, key) for key in
+               ("service_account", "execution_environment", "timeout", "max_instance_request_concurrency",
+                "scaling", "volumes")):
+            raise ValueError("unknown service template")
+        if any(unknown_at(unknown, "template", 0, "containers", 0, key) for key in
+               ("image", "args", "command", "ports", "resources", "volume_mounts", "startup_probe")):
+            raise ValueError("unknown container configuration")
+        for index, entry in enumerate(envs):
+            mask = ("template", 0, "containers", 0, "env", index)
+            if (unknown_at(unknown, *mask, "name") or unknown_at(unknown, *mask, "value_source") or
+                    (entry["name"] != "DOCS_BUILDER_URL" and unknown_at(unknown, *mask, "value"))):
+                raise ValueError("unknown environment")
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError) as error:
+        return ["invalid docs pipeline service: " + str(error)]
+    return []
+
+
+def docs_pipeline_invoker_errors(resource, after, name):
+    grants = {
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-worker"]': ("iyi-docs-builder", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-deployer"]': ("iyi-docs-builder", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["worker-worker"]': ("iyi-docs-worker", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["worker-deployer"]': ("iyi-docs-worker", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+    }
+    address = resource.get("address")
+    if name in ("iyi-docs-builder", "iyi-docs-worker") or address in grants:
+        if grants.get(address) != (name, after.get("member")):
+            return ["unexpected docs pipeline invoker grant"]
+    return []
+
+
+def docs_pipeline_scheduler_errors(resource, change, after, pipeline):
+    try:
+        if (resource.get("address") != "google_cloud_scheduler_job.docs_tick[0]" or
+                after.get("name") != "iyi-docs-tick" or after.get("project") != "iyi-lang" or
+                after.get("region") != "us-central1" or after.get("schedule") != "* * * * *" or
+                after.get("time_zone") != "Etc/UTC" or after.get("paused") is not (pipeline == "off") or
+                after.get("attempt_deadline") != "1800s"):
+            raise ValueError("identity, schedule or deadline")
+        retry = single_block(after.get("retry_config"))
+        target = single_block(after.get("http_target"))
+        token = single_block(target.get("oidc_token"))
+        if (type(retry.get("retry_count")) is not int or retry["retry_count"] != 0 or
+                target.get("http_method") != "POST" or target.get("body") not in (None, "") or
+                target.get("headers") not in (None, {}) or target.get("oauth_token") not in (None, []) or
+                token.get("service_account_email") != "iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"):
+            raise ValueError("retry, target or token")
+        unknown = change.get("after_unknown", {})
+        if not isinstance(unknown, dict) or any(unknown_at(unknown, name) for name in
+                ("project", "region", "name", "schedule", "time_zone", "paused", "attempt_deadline", "retry_config")):
+            raise ValueError("unknown scheduler identity")
+        if any(unknown_at(unknown, "http_target", 0, key) for key in
+               ("http_method", "body", "headers", "oauth_token")) or unknown_at(unknown, "http_target", 0, "oidc_token", 0, "service_account_email"):
+            raise ValueError("unknown scheduler target")
+    except (TypeError, ValueError, AttributeError):
+        return ["invalid docs scheduler"]
+    return []
+
+
+def docs_pipeline_reference(plan, address, path, target):
+    """Require an unresolved endpoint to refer only to the intended service URI."""
+    try:
+        resources = plan["configuration"]["root_module"]["resources"]
+        matches = [item for item in resources if item.get("address") == address]
+        if len(matches) != 1:
+            return False
+        expression = matches[0]["expressions"]
+        for component in path:
+            expression = expression[component]
+        refs = set(expression["references"])
+        return refs in ({target, target + ".uri"}, {target, target + "[0].uri"})
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return False
+
+
+def docs_pipeline_relationship_errors(plan, changes):
+    errors = []
+    def change_at(address):
+        kind = address.split(".", 1)[0]
+        matches = [item.get("change") for item in changes if isinstance(item, dict) and
+                   item.get("mode") == "managed" and item.get("type") == kind and item.get("address") == address]
+        return matches[0] if len(matches) == 1 and isinstance(matches[0], dict) else None
+
+    builder = change_at("google_cloud_run_v2_service.docs_builder[0]")
+    worker = change_at("google_cloud_run_v2_service.docs_worker[0]")
+    scheduler = change_at("google_cloud_scheduler_job.docs_tick[0]")
+    if not any((builder, worker, scheduler)):
+        return []
+    if not all((builder, worker, scheduler)):
+        return ["docs pipeline requires both services and scheduler"]
+    for key in ("builder-worker", "builder-deployer", "worker-worker", "worker-deployer"):
+        if change_at(f'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["{key}"]') is None:
+            errors.append("docs pipeline requires all four invoker grants")
+    try:
+        builder_after, worker_after = builder["after"], worker["after"]
+        env = single_block(single_block(worker_after["template"])["containers"])["env"]
+        matches = [index for index, entry in enumerate(env) if entry.get("name") == "DOCS_BUILDER_URL"]
+        if len(matches) != 1:
+            raise ValueError("worker builder URL")
+        index = matches[0]
+        unknown = worker.get("after_unknown", {})
+        url_unknown = unknown_at(unknown, "template", 0, "containers", 0, "env", index, "value")
+        if url_unknown:
+            target = "google_cloud_run_v2_service.docs_builder"
+            resources = plan["configuration"]["root_module"]["resources"]
+            config = next(item for item in resources if item.get("address") == "google_cloud_run_v2_service.docs_worker")
+            entries = config["expressions"]["template"][0]["containers"][0]["env"]
+            candidates = [entry for entry in entries if entry.get("name", {}).get("constant_value") == "DOCS_BUILDER_URL"]
+            if len(candidates) != 1 or set(candidates[0]["value"]["references"]) not in (
+                    {target, target + ".uri"}, {target, target + "[0].uri"}):
+                raise ValueError("unverified builder URL reference")
+        elif not builder_after.get("uri") or env[index].get("value") != builder_after["uri"]:
+            raise ValueError("builder URL mismatch")
+        target = single_block(scheduler["after"]["http_target"])
+        token = single_block(target["oidc_token"])
+        mask = scheduler.get("after_unknown", {})
+        for key, actual, expected, path in (
+            ("URI", target.get("uri"), str(worker_after.get("uri", "")) + "/tick",
+             ("http_target", 0, "uri")),
+            ("audience", token.get("audience"), worker_after.get("uri"),
+             ("http_target", 0, "oidc_token", 0, "audience")),
+        ):
+            if unknown_at(mask, *path):
+                if not docs_pipeline_reference(plan, "google_cloud_scheduler_job.docs_tick", path,
+                                               "google_cloud_run_v2_service.docs_worker"):
+                    raise ValueError("unverified scheduler " + key)
+            elif not worker_after.get("uri") or actual != expected:
+                raise ValueError("scheduler " + key + " mismatch")
+    except (KeyError, IndexError, StopIteration, TypeError, AttributeError, ValueError) as error:
+        errors.append("invalid docs pipeline relationship: " + str(error))
+    return errors
+
+
+def contains_docs_secret(value):
+    if isinstance(value, str):
+        return "iyi-docs-worker-database-url" in value or "iyi-docs-database-url" in value
+    if isinstance(value, dict):
+        return any(contains_docs_secret(item) for item in value.values())
+    if isinstance(value, list):
+        return any(contains_docs_secret(item) for item in value)
+    return False
+
+
+def has_docs_unsafe(value):
+    if isinstance(value, dict):
+        return value.get("name") == "DOCS_BUILDER_UNSAFE" or any(has_docs_unsafe(item) for item in value.values())
+    if isinstance(value, list):
+        return any(has_docs_unsafe(item) for item in value)
+    return False
+
+
+def normalize_docs_rollout(rollout):
+    if isinstance(rollout, dict) and set(rollout) == {"public"}:
+        rollout = {"pipeline": "off", "on_demand": False, **rollout}
+    if (not isinstance(rollout, dict) or set(rollout) != {"public", "pipeline", "on_demand"} or
+            type(rollout["public"]) is not bool or type(rollout["on_demand"]) is not bool or
+            rollout["pipeline"] not in ("off", "dark", "on") or
+            (rollout["pipeline"] == "on" and not rollout["public"]) or
+            (rollout["on_demand"] and rollout["pipeline"] != "on")):
+        raise ValueError("invalid docs rollout flags")
+    return rollout
+
+
 def check(plan, *, database_provision=None, database_ready=False, recovery_allow_tag=False,
           public_probe_allow_image_reference=False, docs_public=None, docs_image=None, try_traffic="any",
-          packs_flags=None, packs_image=None):
+          packs_flags=None, packs_image=None, docs_pipeline_image=None):
     if try_traffic not in ("any", "pinned"):
         return ["invalid Try traffic mode"]
     if database_provision is None:
@@ -944,13 +1265,18 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             raise ValueError()
     except (OSError, ValueError, TypeError):
         return ["invalid packs catalog config"]
+    docs_rollout = None
     if docs_public is None:
         try:
             with (Path(__file__).resolve().parent.parent / "deploy/docs.json").open(encoding="utf-8") as source:
                 rollout = json.load(source)
-            if not isinstance(rollout, dict) or set(rollout) != {"public"} or type(rollout["public"]) is not bool:
-                return ["invalid docs rollout flags"]
+            rollout = normalize_docs_rollout(rollout)
             docs_public = rollout["public"]
+            docs_rollout = rollout
+            if rollout["pipeline"] != "off":
+                readiness = plan.get("variables", {}).get("docs_pipeline_ready") if isinstance(plan, dict) and isinstance(plan.get("variables"), dict) else None
+                if not isinstance(readiness, dict) or readiness.get("value") not in (True, "true"):
+                    return ["docs pipeline requires bootstrapped accounts"]
         except (OSError, ValueError):
             return ["invalid docs rollout flags"]
     if type(docs_public) is not bool:
@@ -978,6 +1304,15 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         return errors + ["missing resource changes"]
     if not changes and not creation_only:
         errors.append("empty resource changes with managed prior state")
+    if docs_rollout is not None and docs_rollout["pipeline"] != "off":
+        required = {
+            "google_cloud_run_v2_service.docs_builder[0]",
+            "google_cloud_run_v2_service.docs_worker[0]",
+            "google_cloud_scheduler_job.docs_tick[0]",
+        }
+        present = [item.get("address") for item in changes if isinstance(item, dict) and item.get("mode") == "managed"]
+        if not isinstance(docs_pipeline_image, str) or not docs_pipeline_image.strip() or any(present.count(address) != 1 for address in required):
+            errors.append("active docs pipeline requires both services, scheduler and pinned image")
     if docs_public:
         errors.extend(docs_resource_errors(plan, changes, docs_image))
     monitoring_present = [item.get("address") for item in changes
@@ -1043,8 +1378,19 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         if not isinstance(after, dict):
             errors.append("invalid resource values")
             continue
+        if has_docs_unsafe(after):
+            errors.append("DOCS_BUILDER_UNSAFE is forbidden")
+        if (contains_docs_secret(after) and
+                resource.get("address") not in ("google_cloud_run_v2_service.docs_worker[0]",
+                                                'google_cloud_run_v2_service.services["iyi-docs"]')):
+            errors.append("docs secret used outside its intended runtime")
+        if (resource.get("address") == "google_cloud_run_v2_service.docs_worker[0]" and
+                "iyi-docs-database-url" in json.dumps(after)):
+            errors.append("docs web credential is not available to the worker")
         if kind in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"}:
             errors.extend(packs_run_errors(resource, change, after, packs_flags, packs_image, catalog_config))
+            on_demand = docs_rollout.get("on_demand", False) if docs_rollout is not None else False
+            errors.extend(docs_pipeline_service_errors(resource, change, after, docs_pipeline_image, on_demand))
             if not isinstance(after.get("name"), str) or not after["name"].startswith("iyi-"):
                 errors.append("Cloud Run resource outside the iyi namespace")
             if kind == "google_cloud_run_v2_service":
@@ -1052,13 +1398,19 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 errors.extend(public_probe_epoch_errors(resource, change, after, public_probe_allow_image_reference))
                 if (resource.get("address") == 'google_cloud_run_v2_service.services["iyi-docs"]' or
                         after.get("name") == "iyi-docs"):
-                    errors.extend(check_docs_service(resource, after, change, docs_public, docs_image))
+                    errors.extend(check_docs_service(resource, after, change, docs_public, docs_image,
+                                                     docs_rollout["pipeline"] if docs_rollout else "off",
+                                                     docs_rollout["on_demand"] if docs_rollout else False))
         if kind in {"google_monitoring_notification_channel", "google_monitoring_uptime_check_config", "google_monitoring_alert_policy"}:
             errors.extend(packs_monitoring_errors(resource, change, after, plan, changes))
         if kind not in {"google_cloud_run_v2_service", "google_cloud_run_v2_job"} and contains_packs_secret(after):
             errors.append("packs secret used outside its intended runtime")
         if kind == "google_cloud_scheduler_job":
-            errors.extend(packs_scheduler_errors(resource, change, after, packs_flags))
+            if resource.get("address") == "google_cloud_scheduler_job.docs_tick[0]" or after.get("name") == "iyi-docs-tick":
+                pipeline = docs_rollout.get("pipeline", "off") if docs_rollout is not None else "off"
+                errors.extend(docs_pipeline_scheduler_errors(resource, change, after, pipeline))
+            else:
+                errors.extend(packs_scheduler_errors(resource, change, after, packs_flags))
         if kind == "google_cloud_run_v2_service_iam_member":
             if recoveries and actions == ["update"]:
                 errors.append("IAM updates are forbidden during runner recovery")
@@ -1069,7 +1421,10 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                 (name == "iyi-try-runner" and
                  after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
                 (name in ("iyi-try", "iyi-guides", "iyi-docs", "iyi-try-proof") and
-                 after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
+                 after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com") or
+                (name in ("iyi-docs-builder", "iyi-docs-worker") and after.get("member") in (
+                    "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com",
+                    "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"))
             )
             unknown = change.get("after_unknown", {})
             if (after.get("project") != "iyi-lang" or after.get("location") != "us-central1" or
@@ -1079,6 +1434,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                     not allowed_invoker or
                     ((name == "iyi-try-proof") != (resource.get("address") == PROOF_INVOKER))):
                 errors.append("unexpected Cloud Run invoker grant")
+            errors.extend(docs_pipeline_invoker_errors(resource, after, name))
             docs_grant_address = 'google_cloud_run_v2_service_iam_member.docs_proof_invoker["iyi-docs"]'
             if resource.get("address") == docs_grant_address or name == "iyi-docs":
                 if (resource.get("address") != docs_grant_address or name != "iyi-docs" or
@@ -1171,6 +1527,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                     or after.get("instance") != "iyi-newsletter" or after.get("deletion_policy") != "PREVENT"
                     or not isinstance(unknown, dict) or any(unknown_at(unknown, k) for k in ("project", "instance", "name", "deletion_policy"))):
                 errors.append("unexpected Cloud SQL database")
+    errors.extend(docs_pipeline_relationship_errors(plan, changes))
     errors.extend(try_relationship_errors(changes))
     return errors
 
@@ -1290,9 +1647,12 @@ def main():
         service_images = json.loads(os.environ.get("TF_VAR_service_images", "{}"))
         if not isinstance(service_images, dict):
             raise ValueError("invalid service images")
+        pipeline_image = service_images.get("iyi-docs-builder")
+        if pipeline_image != service_images.get("iyi-docs-worker"):
+            raise ValueError("docs pipeline service images differ")
         errors = check(plan, recovery_allow_tag=is_pr, public_probe_allow_image_reference=is_pr,
                        docs_image=service_images.get("iyi-docs"), packs_image=service_images.get("iyi-packs-catalog"),
-                       try_traffic=args.try_traffic)
+                       docs_pipeline_image=pipeline_image, try_traffic=args.try_traffic)
         print(summary(plan, errors))
     except (OSError, ValueError, TypeError):
         print("Terraform plan rejected: invalid or unavailable plan data.")

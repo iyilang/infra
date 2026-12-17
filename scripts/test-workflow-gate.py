@@ -207,7 +207,8 @@ def public_release_contract(body):
         "Read the Docs public gate",
         "Reconcile and classify Try release", "Close Try and Guides to anonymous callers before deploy",
         "Release Try traffic pins", "Pin Try traffic", "Create and check plan",
-        "Provision packs database credentials", "Verify live runner recovery", "Apply checked plan", "Stage Try release candidates",
+        "Provision packs database credentials", "Verify live runner recovery", "Apply checked plan", "Run updated Packs catalog job",
+        "Stage Try release candidates",
         "Read Try proof audiences", "Prove private Try previews", "Release Try runner",
         "Release Try front", "Release Guides", "Commit Try release",
         "Read Docs proof audience", "Prove private Docs", "Deploy Hosting",
@@ -222,8 +223,8 @@ def public_release_contract(body):
         "id: public_gate" in gate and schema in gate and reads == ["deploy/try-guides.json"],
         "TF_VAR_custom_domains_enabled" in gate and "deploy/custom-domains.json" in gate,
         "bash scripts/public-bases.sh)" in gate and "bash scripts/public-bases.sh active" in gate,
-        "stoop run --allow-network -- terraform -chdir=terraform test" in validate,
-        "stoop run -- python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
+        "terraform -chdir=terraform test" in validate,
+        "python3 scripts/test-public-bases.py" in validate and "scripts/public-bases.sh" in validate,
         all(position >= 0 for position in positions) and positions == sorted(positions),
         "run: python3 scripts/provision-packs-db.py" in packs_credentials and "if:" not in packs_credentials,
         "id: try_release" in reconcile and "python3 scripts/try-rollout.py reconcile --verdict" in reconcile,
@@ -272,24 +273,67 @@ apply = job("apply")
 require(yaml_valid(workflow), "the workflow must parse as YAML with unique keys, no aliases and no explicit tags")
 apply_model = job_model(apply, "apply")
 
+
+def exercise_catalog_step(tags, exit_code=0):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        images = root / "iyi-images"
+        images.mkdir()
+        (images / "tags.json").write_text(tags, encoding="utf-8")
+        command = root / "gcloud"
+        command.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$*" > "$RUNNER_TEMP/catalog-call"\nexit "$GCLOUD_EXIT"\n',
+            encoding="utf-8",
+        )
+        command.chmod(0o755)
+        env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", RUNNER_TEMP=str(root),
+                   IYI_PROJECT_ID="iyi-lang", GCLOUD_EXIT=str(exit_code))
+        item = step_model(apply_model, "Run updated Packs catalog job")
+        result = run_actions_script(item["run"], env=env, cwd=root, shell=item.get("shell"))
+        call = (root / "catalog-call").read_text(encoding="utf-8") if (root / "catalog-call").exists() else ""
+        return result.returncode, call
+
+
+catalog_step = step_model(apply_model, "Run updated Packs catalog job")
+require("if" not in catalog_step and not masks_failure(catalog_step),
+        "catalog execution must follow a successful apply and must not mask failures")
+catalog_image = "us-central1-docker.pkg.dev/iyi-lang/iyi/packs-catalog:abc"
+other_image = "us-central1-docker.pkg.dev/iyi-lang/iyi/packs:abc"
+status, call = exercise_catalog_step(json.dumps([other_image, catalog_image]))
+require(status == 0 and call.strip() == "run jobs execute iyi-packs-catalog --project=iyi-lang --region=us-central1 --wait",
+        "a changed catalog image must execute the catalog job and wait")
+status, call = exercise_catalog_step(json.dumps([other_image]))
+require(status == 0 and not call, "an unchanged catalog image must not execute the job")
+status, call = exercise_catalog_step(json.dumps([catalog_image]), exit_code=7)
+require(status != 0 and call, "catalog job failure must fail the apply job")
+for invalid in ("{", "{}", '[12]'):
+    status, call = exercise_catalog_step(invalid)
+    require(status != 0 and not call, "invalid image artifacts must fail closed")
+
+
 def validation_stoop_contract(body):
-    action = ("      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1\n"
-              "        with:\n          scope: validate\n")
+    actions = [f"      - uses: jwaldrip/stoop@{ref}\n        with:\n          scope: validate\n"
+               for ref in ("v0", "fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1")]
+    action = next((candidate for candidate in actions if candidate in body), "")
     script = step(body, "Validate without cloud credentials")
-    if body.count(action) != 1 or not script or body.index(action) > body.index("      - name: Validate without cloud credentials\n"):
+    init = step(body, "Initialize Terraform without cloud credentials")
+    if (body.count(action) != 1 or not script or not init or
+            body.index(action) > body.index("      - name: Validate without cloud credentials\n") or
+            "shell: stoop sh {0}" not in script or
+            "run: terraform -chdir=terraform init -backend=false -input=false" not in init or
+            "stoop sh" in init):
         return False
-    commands = [line.strip() for line in script.splitlines()
+    commands = [line.strip() for line in script.split("        run: |\n", 1)[1].splitlines()
                 if line.startswith("          ") and not line.lstrip().startswith("#")]
     return commands == [
-        "stoop run -- ./node_modules/.bin/firebase --version",
-        "stoop run -- terraform -chdir=terraform fmt -check -diff -recursive",
-        "terraform -chdir=terraform init -backend=false -input=false",
-        "stoop run --allow-network -- terraform -chdir=terraform test",
-        "stoop run --allow-network -- terraform -chdir=terraform validate",
-        "stoop run --allow-network -- python3 scripts/test-docs-plan.py",
-        "stoop run --allow-network -- python3 scripts/test-packs-terraform.py",
-        "stoop run --allow-network -- python3 scripts/test-packs-monitoring.py",
-        *[f"stoop run -- python3 scripts/{name}" for name in (
+        "./node_modules/.bin/firebase --version",
+        "terraform -chdir=terraform fmt -check -diff -recursive",
+        "terraform -chdir=terraform test",
+        "terraform -chdir=terraform validate",
+        "python3 scripts/test-docs-plan.py",
+        "python3 scripts/test-packs-terraform.py",
+        "python3 scripts/test-packs-monitoring.py",
+        *[f"python3 scripts/{name}" for name in (
             "test-plan-gate.py", "test-packs-plan.py", "test-images.py", "test-check-docs.py",
             "test-catalog-guard.py", "test-workflow-gate.py",
             "check-bootstrap-gcloud-help.py", "test-bootstrap-check.py",
@@ -299,24 +343,29 @@ def validation_stoop_contract(body):
             "test-try-preview.py", "test-try-smoke.py", "test-try-probes.py",
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py", "test-packs-credential.py",
+            "test-docs-credential.py", "test-docs-builder-probes.py", "test-docs-builder-proof.py",
+            "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py",
+            "test-docs-store-mirror.py", "test-docs-preapply.py", "test-docs-recovery-order.py", "test-docs-origin-check.py",
+            "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py",
+            "test-docs-pipeline-worker.py",
             "test-try-rollout.py", "test-try-rollout-progress.py", "test-try-proof-lib.py",
             "test-try-compat-proof.py", "test-try-live-smoke.py",
             "test-try-recover.py",
         )],
-        "stoop run -- shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh",
+        "shellcheck bootstrap/bootstrap.sh scripts/deploy.sh scripts/deploy-docs.sh scripts/rollback-docs.sh scripts/docs-domain-ready.sh scripts/set-hosting-retention.sh scripts/main-tip.sh scripts/public-bases.sh scripts/smoke.sh scripts/try-public.sh scripts/try-quarantine.sh scripts/docs-proof.sh scripts/try-recover.sh scripts/try-proof-lib.sh scripts/try-compat-proof.sh scripts/try-live-smoke.sh scripts/docs-builder-proof.sh scripts/docs-worker-smoke.sh scripts/docs-store-proof.sh",
     ]
 
 
-require(validation_stoop_contract(validate), "validate must wrap every check with the pinned stoop action")
+require(validation_stoop_contract(validate), "validate must wrap every check with the approved stoop action")
 require(workflow.count("jwaldrip/stoop@") == 1, "stoop must only be installed in credential-free validation")
 require(not validation_stoop_contract(validate.replace(
-    "stoop run -- python3 scripts/test-images.py", "python3 scripts/test-images.py", 1)),
+    "shell: stoop sh {0}", "shell: bash", 1)),
     "stoop gate must reject an unwrapped validation check")
 require(not validation_stoop_contract(validate.replace("scope: validate", "scope: other", 1)),
         "stoop gate must reject a different proof scope")
 require(not validation_stoop_contract(validate.replace(
-    "terraform -chdir=terraform init -backend=false -input=false",
-    "stoop run -- terraform -chdir=terraform init -backend=false -input=false", 1)),
+    "run: terraform -chdir=terraform init -backend=false -input=false",
+    "shell: stoop sh {0}\n        run: terraform -chdir=terraform init -backend=false -input=false", 1)),
     "stoop gate must reject skipping provider initialization")
 
 require(not re.search(r"(?m)^\s*(pull_request_target|workflow_dispatch):", workflow),
@@ -438,9 +487,9 @@ require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi-(?
 require(not re.search(r'\b(?:cat|head|tail|tee|less)\b[^\n]*\$RUNNER_TEMP/iyi(?:-plan\.json|\.tfplan)', workflow),
         "saved plans and JSON plans must not be printed")
 require("TF_LOG" not in workflow, "Terraform debug logging may expose credentials")
-require("stoop run -- python3 scripts/test-sanitized-log.py" in validate and "stoop run -- python3 scripts/test-terraform-state.py" in validate,
+require("python3 scripts/test-sanitized-log.py" in validate and "python3 scripts/test-terraform-state.py" in validate,
         "credential-free validation must exercise log redaction and state preflight")
-require("stoop run -- python3 scripts/test-check-docs.py" in validate,
+require("python3 scripts/test-check-docs.py" in validate,
         "credential-free validation must exercise the docs page check")
 require("python3 scripts/check-terraform-state.py" in plan and
         "IYI_STATE_TOKEN: ${{ steps.preinit_auth.outputs.auth_token }}" in plan,
@@ -465,8 +514,7 @@ require('IYI_BILLING_ACCOUNT' not in workflow and 'TF_VAR_billing_account' not i
 action_lines = re.findall(r"(?m)^\s*- uses: ([^\n]+)$", workflow)
 require(action_lines, "workflow has no actions")
 for action in action_lines:
-    require(re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+", action) is not None or
-            action == "jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1",
+    require(action == "jwaldrip/stoop@v0" or re.fullmatch(r"[^@\s]+@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*", action) is not None,
             f"action is not pinned to a commit with a version comment: {action}")
 require("scripts/images.py plan" in plan and "scripts/images.py plan" in apply,
         "both plan and apply must use pinned images")
@@ -935,14 +983,20 @@ def step_condition(expression, values):
 
 
 def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true", docs_public="false",
-                 try_ready="true", outputs_on_failure=(), mode="closed"):
+                 try_ready="true", outputs_on_failure=(), mode="closed", docs_pipeline="off"):
     """Replay the parsed apply job with injected step results: guards, masking and outputs."""
     job = job_model(body, "apply")
     failed, outcomes, outputs, ran = False, {}, {}, []
     env = {"TF_VAR_try_accounts_ready": try_ready, "TF_VAR_docs_accounts_ready": ready}
     produced = {
         "public_gate": {"public": public},
-        "docs_gate": {"public": docs_public, "has_image": enabled},
+        "docs_gate": {"public": docs_public, "has_image": enabled, "pipeline": docs_pipeline, "on_demand": "false"},
+        "docs_pipeline_audiences": {"builder": "https://builder.run.app", "worker": "https://worker.run.app"},
+        "docs_builder_auth": {"id_token": "fake-builder-token"},
+        "docs_worker_auth": {"id_token": "fake-worker-token"},
+        "docs_preapply_audience": {"worker": "https://worker.run.app"},
+        "docs_preapply_auth": {"id_token": "fake-worker-token"},
+        "docs_activation": {"activation": "false"},
         "checked_apply": {"started": "true"},
         "try_release": {"mode": mode, "quarantine": "false" if mode == "zero-downtime" else "true"},
         "try_audiences": {"front": "https://iyi-try.example.run.app",
@@ -954,6 +1008,7 @@ def replay_apply(body, failing=(), *, ready="true", enabled="true", public="true
         "docs_audience": {"enabled": enabled, "url": "https://iyi-docs-example-uc.a.run.app"},
         "docs_proof_auth": {"id_token": "fake-token"},
         "docs_public_origin": {"url": "https://iyi-docs-example-uc.a.run.app"},
+        "docs_public_origin_check": {},
         "docs_public_deploy": {},
         "docs_public_proof": {},
         "docs_containment_auth": {},
@@ -1027,8 +1082,12 @@ DOCS_FAILED = dict(opened=True, closed=False, apply="success", recovery=False, d
 TRY_FAILED = dict(opened=False, closed=True, apply="failure", recovery=True, docs=None)
 SCENARIOS = (
     ((), {}, OK),
+    ((), {"docs_pipeline": "dark"}, OK),
+    (("Attest docs builder revision",), {"docs_pipeline": "dark"}, TRY_FAILED),
+    (("Check docs worker publication",), {"docs_pipeline": "dark"}, TRY_FAILED),
     ((), {"docs_public": "true"}, OK),
     (("docs_public_origin",), {"docs_public": "true"}, DOCS_FAILED),
+    (("docs_public_origin_check",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_deploy",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_proof",), {"docs_public": "true"}, DOCS_FAILED),
     (("docs_public_proof", "docs_rollback"), {"docs_public": "true"}, DOCS_FAILED),
@@ -1083,6 +1142,17 @@ def scenarios_hold(text):
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
 
+# After rollback Hosting has no rewrite. A normal deploy must verify the origin,
+# restore Hosting, and only then call the public host.
+_, ran, outputs = replay_apply(job_in(workflow, "apply"), docs_public="true", docs_pipeline="on")
+recovery_steps = ("Verify Docs origin before Hosting", "Deploy public Docs Hosting", "Check public docs routes", "Prove public Docs")
+require(all(name in ran for name in recovery_steps) and
+        [ran.index(name) for name in recovery_steps] == sorted(ran.index(name) for name in recovery_steps) and
+        outputs["docs_public_proof"] == "success", "Docs Hosting recovery order failed")
+_, ran, _ = replay_apply(job_in(workflow, "apply"), ("docs_public_origin_check",), docs_public="true", docs_pipeline="on")
+require("Deploy public Docs Hosting" not in ran and "Roll back unproved Docs" in ran,
+        "unhealthy authenticated origin must not restore the rewrite")
+
 state, output = replay(workflow, ("docs_proof_auth",), outputs_on_failure=("docs_proof_auth",))
 require(state == DOCS_FAILED and output["docs_auth"] == "failure" and output["docs_proof"] == "success",
         "an auth failure remains fatal to Docs even if it wrote a token and the proof succeeded")
@@ -1125,6 +1195,8 @@ for description, old, new in (
 
 def no_run_expressions(text):
     """Accept only canonical workflow keys and inspect all run scalars."""
+    # Only the credential-free validation step may select the pinned stoop shell.
+    text = re.sub(r"(?ms)(^      - name: Validate without cloud credentials\n(?:(?!      - )[^\n]*\n)*?)        shell: stoop sh \{0\}\n", r"\1", text, count=1)
     block_indent, block_key = None, None
     for line in text.splitlines():
         stripped = line.strip()

@@ -3,7 +3,7 @@
     "root_module": {
       "resources": [
         {
-          "address": "google_cloud_run_v2_service.docs_builder_staged",
+          "address": "google_cloud_run_v2_service.docs_builder_c",
           "count_expression": {
             "references": [
               "local.docs_pipeline_enabled"
@@ -28,7 +28,7 @@
               ]
             },
             "name": {
-              "constant_value": "iyi-docs-builder-b"
+              "constant_value": "iyi-docs-builder-c"
             },
             "project": {
               "references": [
@@ -101,7 +101,7 @@
                         "http_get": [
                           {
                             "path": {
-                              "constant_value": "/health"
+                              "constant_value": "/live"
                             },
                             "port": {
                               "constant_value": 8080
@@ -175,7 +175,7 @@
             ]
           },
           "mode": "managed",
-          "name": "docs_builder_staged",
+          "name": "docs_builder_c",
           "provider_config_key": "google",
           "schema_version": 0,
           "type": "google_cloud_run_v2_service"
@@ -239,9 +239,9 @@
                         },
                         "value": {
                           "references": [
-                            "google_cloud_run_v2_service.docs_builder_staged[0].uri",
-                            "google_cloud_run_v2_service.docs_builder_staged[0]",
-                            "google_cloud_run_v2_service.docs_builder_staged"
+                            "google_cloud_run_v2_service.docs_builder_c[0].uri",
+                            "google_cloud_run_v2_service.docs_builder_c[0]",
+                            "google_cloud_run_v2_service.docs_builder_c"
                           ]
                         }
                       },
@@ -501,7 +501,7 @@
   },
   "resource_changes": [
     {
-      "address": "google_cloud_run_v2_service.docs_builder_staged[0]",
+      "address": "google_cloud_run_v2_service.docs_builder_c[0]",
       "change": {
         "actions": [
           "create"
@@ -527,7 +527,7 @@
           "labels": null,
           "location": "us-central1",
           "multi_region_settings": [],
-          "name": "iyi-docs-builder-b",
+          "name": "iyi-docs-builder-c",
           "project": "iyi-lang",
           "scaling": [
             {
@@ -556,7 +556,7 @@
                       "value_source": []
                     }
                   ],
-                  "image": "us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline@sha256:cf1130ecc819276eab359073f35519d7731bc3dd3295ad2769f4e865d5fcd20e",
+                  "image": "us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline@sha256:bb1e336117461643e6d6d485e7ac589d2a9af8d99c897b1ed0c732dcdcdd3296",
                   "liveness_probe": [],
                   "name": null,
                   "ports": [
@@ -583,7 +583,7 @@
                       "http_get": [
                         {
                           "http_headers": [],
-                          "path": "/health",
+                          "path": "/live",
                           "port": 8080
                         }
                       ],
@@ -746,7 +746,7 @@
         "before": null
       },
       "mode": "managed",
-      "name": "docs_builder_staged",
+      "name": "docs_builder_c",
       "type": "google_cloud_run_v2_service"
     },
     {
@@ -853,7 +853,7 @@
                       "value_source": []
                     }
                   ],
-                  "image": "us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline@sha256:cf1130ecc819276eab359073f35519d7731bc3dd3295ad2769f4e865d5fcd20e",
+                  "image": "us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline@sha256:bb1e336117461643e6d6d485e7ac589d2a9af8d99c897b1ed0c732dcdcdd3296",
                   "liveness_probe": [],
                   "name": null,
                   "ports": [
@@ -1127,7 +1127,7 @@
           "condition": [],
           "location": "us-central1",
           "member": "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com",
-          "name": "iyi-docs-builder-b",
+          "name": "iyi-docs-builder-c",
           "project": "iyi-lang",
           "role": "roles/run.invoker"
         },
@@ -1152,7 +1152,7 @@
           "condition": [],
           "location": "us-central1",
           "member": "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com",
-          "name": "iyi-docs-builder-b",
+          "name": "iyi-docs-builder-c",
           "project": "iyi-lang",
           "role": "roles/run.invoker"
         },

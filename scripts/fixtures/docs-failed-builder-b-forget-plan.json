@@ -1,0 +1,182 @@
+{
+  "prior_state": {
+    "values": {
+      "root_module": {
+        "resources": [
+          {
+            "mode": "managed"
+          }
+        ]
+      }
+    }
+  },
+  "resource_changes": [
+    {
+      "action_reason": "delete_because_no_resource_config",
+      "address": "google_cloud_run_v2_service.docs_builder_staged[0]",
+      "change": {
+        "actions": [
+          "forget"
+        ],
+        "after": null,
+        "after_unknown": {},
+        "before": {
+          "deletion_protection": false,
+          "id": "projects/iyi-lang/locations/us-central1/services/iyi-docs-builder-b",
+          "invoker_iam_disabled": false,
+          "latest_ready_revision": null,
+          "location": "us-central1",
+          "name": "iyi-docs-builder-b",
+          "project": "iyi-lang",
+          "template": [
+            {
+              "service_account": "iyi-docs-builder@iyi-lang.iam.gserviceaccount.com"
+            }
+          ],
+          "uri": null
+        }
+      },
+      "mode": "managed",
+      "name": "docs_builder_staged",
+      "type": "google_cloud_run_v2_service"
+    },
+    {
+      "address": "google_cloud_run_v2_service.services[\"iyi-docs\"]",
+      "change": {
+        "actions": [
+          "update"
+        ],
+        "after": {
+          "ingress": "INGRESS_TRAFFIC_ALL",
+          "invoker_iam_disabled": true,
+          "location": "us-central1",
+          "name": "iyi-docs",
+          "project": "iyi-lang",
+          "scaling": [
+            {
+              "manual_instance_count": 0,
+              "max_instance_count": 2,
+              "min_instance_count": 0,
+              "scaling_mode": ""
+            }
+          ],
+          "template": [
+            {
+              "annotations": {},
+              "containers": [
+                {
+                  "args": [],
+                  "base_image_uri": "",
+                  "build_info": [],
+                  "command": [],
+                  "depends_on": [],
+                  "env": [
+                    {
+                      "name": "DOCS_CANONICAL_ORIGIN",
+                      "value": "https://docs.iyi.dev",
+                      "value_source": []
+                    },
+                    {
+                      "name": "DOCS_DIR",
+                      "value": "/app/docs-store",
+                      "value_source": []
+                    },
+                    {
+                      "name": "IYI_WEB_ENV",
+                      "value": "production",
+                      "value_source": []
+                    }
+                  ],
+                  "image": "us-central1-docker.pkg.dev/iyi-lang/iyi/docs@sha256:80db06f3a371f0905dc7216a6fd632346d2313a3c6498e55aee6fab0fcdac6e6",
+                  "liveness_probe": [],
+                  "name": "",
+                  "ports": [
+                    {
+                      "container_port": 8080,
+                      "name": "http1"
+                    }
+                  ],
+                  "readiness_probe": [],
+                  "resources": [
+                    {
+                      "cpu_idle": true,
+                      "limits": {
+                        "cpu": "1",
+                        "memory": "512Mi"
+                      },
+                      "startup_cpu_boost": false
+                    }
+                  ],
+                  "sandbox_launcher": false,
+                  "startup_probe": [
+                    {
+                      "failure_threshold": 1,
+                      "grpc": [],
+                      "http_get": [],
+                      "initial_delay_seconds": 0,
+                      "period_seconds": 240,
+                      "tcp_socket": [
+                        {
+                          "port": 8080
+                        }
+                      ],
+                      "timeout_seconds": 240
+                    }
+                  ],
+                  "volume_mounts": [],
+                  "working_dir": ""
+                }
+              ],
+              "encryption_key": "",
+              "execution_environment": "",
+              "gpu_zonal_redundancy_disabled": false,
+              "health_check_disabled": false,
+              "labels": {},
+              "max_instance_request_concurrency": 20,
+              "node_selector": [],
+              "revision": "",
+              "sandboxes": [],
+              "scaling": [],
+              "service_account": "iyi-docs@iyi-lang.iam.gserviceaccount.com",
+              "session_affinity": false,
+              "timeout": "60s",
+              "volumes": [],
+              "vpc_access": [],
+              "workload_identity_config": []
+            }
+          ],
+          "traffic": [
+            {
+              "percent": 100,
+              "revision": "",
+              "tag": "",
+              "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST"
+            }
+          ]
+        },
+        "after_unknown": {},
+        "before": {
+          "traffic": [
+            {
+              "percent": 100,
+              "revision": "",
+              "tag": "",
+              "type": "TRAFFIC_TARGET_ALLOCATION_TYPE_LATEST"
+            }
+          ]
+        }
+      },
+      "mode": "managed",
+      "name": "services",
+      "type": "google_cloud_run_v2_service"
+    }
+  ],
+  "variables": {
+    "docs_accounts_ready": {
+      "value": "true"
+    },
+    "docs_pipeline_ready": {
+      "value": "false"
+    }
+  }
+}

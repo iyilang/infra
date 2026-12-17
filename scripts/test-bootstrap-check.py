@@ -254,7 +254,7 @@ def fake_gcloud(words):
         if scenario == "docs-web-worker-secret" and key == "secrets iyi-docs-worker-database-url":
             bindings = bindings + [{"role": "roles/secretmanager.secretAccessor", "members": [f"serviceAccount:{DOCS_EMAIL}"]}]
         if scenario in ("docs-service-outsider", "docs-worker-service-outsider") and key == (
-            "run services iyi-docs-builder-b" if scenario == "docs-service-outsider" else "run services iyi-docs-worker"
+            "run services iyi-docs-builder-c" if scenario == "docs-service-outsider" else "run services iyi-docs-worker"
         ):
             bindings = bindings + [{"role": "roles/run.invoker", "members": ["user:attacker@example.test"]}]
         if scenario == "builder-project-grant" and key == "projects iyi-lang":
@@ -355,7 +355,7 @@ def main():
             ("docs-bucket-outsider", "unexpected direct IAM binding on gs://iyi-iyi-lang-docs-objects: user:attacker@example.test roles/storage.objectAdmin"),
             ("docs-web-bucket-writer", f"unexpected direct IAM binding on gs://iyi-iyi-lang-docs-objects: serviceAccount:{DOCS_EMAIL} roles/storage.objectCreator"),
             ("docs-web-worker-secret", f"unexpected direct IAM binding on iyi-docs-worker-database-url: serviceAccount:{DOCS_EMAIL} roles/secretmanager.secretAccessor"),
-            ("docs-service-outsider", "unexpected direct IAM binding on iyi-docs-builder-b: user:attacker@example.test roles/run.invoker"),
+            ("docs-service-outsider", "unexpected direct IAM binding on iyi-docs-builder-c: user:attacker@example.test roles/run.invoker"),
             ("docs-worker-service-outsider", "unexpected direct IAM binding on iyi-docs-worker: user:attacker@example.test roles/run.invoker"),
             ("billing-other-account", "DRIFT: the supplied billing account"),
             ("billing-disabled", "DRIFT: the supplied billing account"),

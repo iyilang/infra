@@ -8,6 +8,7 @@ ACTIONS = {"no-op", "create", "read", "update", "delete", "forget"}
 PIPELINE = {
     "google_cloud_run_v2_service.docs_builder[0]",
     "google_cloud_run_v2_service.docs_builder_staged[0]",
+    "google_cloud_run_v2_service.docs_builder_c[0]",
     "google_cloud_run_v2_service.docs_worker[0]",
     "google_cloud_scheduler_job.docs_tick[0]",
 }
@@ -34,7 +35,8 @@ def scope(plan, pipeline):
             continue
         if actions == ["forget"]:
             # Only a previously gated pipeline incident cleanup is unrelated.
-            if pipeline != "on" and address == "google_cloud_run_v2_service.docs_builder[0]":
+            if pipeline != "on" and address in ("google_cloud_run_v2_service.docs_builder[0]",
+                                                 "google_cloud_run_v2_service.docs_builder_staged[0]"):
                 continue
             changed += 1
             continue

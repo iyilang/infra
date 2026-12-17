@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the authenticated origin gate refuses bad health, CSP and redirects."""
+"""Verify the anonymous origin gate refuses bad health, CSP and redirects."""
 import importlib.util
 import io
 from pathlib import Path
@@ -13,9 +13,10 @@ class Response(io.BytesIO):
     headers = {'Content-Security-Policy': m.CSP}
 class Opener:
     def open(self, request, timeout):
-        assert request.get_header('Authorization') == 'Bearer token'
+        assert request.get_header('Authorization') is None
         return Response(b'ok')
-with patch.object(m.subprocess, 'check_output', return_value='token'), patch.object(m, 'build_opener', return_value=Opener()):
+assert not hasattr(m, 'subprocess')
+with patch.object(m, 'build_opener', return_value=Opener()):
     m.check('https://docs-1.run.app')
     try: m.check('https://docs.run.app.evil.test')
     except ValueError: pass

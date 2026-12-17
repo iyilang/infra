@@ -71,13 +71,13 @@ def first_plan(plan):
     root = values.get("root_module")
     return root is None or not _has_managed_resources(root)
 
-# Incident recovery only: remove after the failed Docs builder is cleared from
-# Terraform state and a healthy pipeline has been deployed.
-def is_failed_docs_builder_deletion(resource, plan, rollout):
+# Incident recovery only: remove after the failed Docs builder is forgotten
+# and the service has been re-imported for a healthy pipeline rollout.
+def is_failed_docs_builder_forget(resource, plan, rollout):
     if (not isinstance(resource, dict) or resource.get("mode") != "managed" or
             resource.get("type") != "google_cloud_run_v2_service" or
             resource.get("address") != "google_cloud_run_v2_service.docs_builder[0]" or
-            resource.get("action_reason") != "delete_because_count_index" or
+            resource.get("action_reason") != "delete_because_no_resource_config" or
             resource.get("deposed") is not None or resource.get("previous_address") is not None or
             not isinstance(rollout, dict) or rollout != {"public": True, "pipeline": "off", "on_demand": False}):
         return False
@@ -86,7 +86,7 @@ def is_failed_docs_builder_deletion(resource, plan, rollout):
             not (pipeline_readiness["value"] is False or pipeline_readiness["value"] == "false")):
         return False
     change = resource.get("change")
-    if (not isinstance(change, dict) or change.get("actions") != ["delete"] or
+    if (not isinstance(change, dict) or change.get("actions") != ["forget"] or
             change.get("after", object()) is not None or change.get("importing") is not None):
         return False
     before = change.get("before")
@@ -1425,12 +1425,12 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                         isinstance(resource.get("address"), str) and resource["address"] in protected)
     if any(count > 1 for count in addresses.values()):
         errors.append("duplicate protected Try service")
-    # Permit exactly one incident cleanup; all other deletion and replacement
-    # rules and the public Docs checks continue to apply.
+    # Permit exactly one incident forget; all deletion and replacement rules
+    # and the public Docs checks continue to apply.
     builder_matches = [r for r in changes if isinstance(r, dict) and
                        r.get("address") == "google_cloud_run_v2_service.docs_builder[0]"]
     docs_cleanup = (builder_matches[0] if len(builder_matches) == 1 and
-                    is_failed_docs_builder_deletion(builder_matches[0], plan, docs_rollout) else None)
+                    is_failed_docs_builder_forget(builder_matches[0], plan, docs_rollout) else None)
     recoveries = sum(is_tainted_runner_replacement(resource) for resource in changes)
     if recoveries > 1:
         errors.append("multiple runner recoveries are forbidden")

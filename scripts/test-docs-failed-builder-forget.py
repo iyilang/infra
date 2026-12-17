@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Constrain the temporary recovery to the actual never-ready builder."""
+"""Constrain the temporary forget to the actual never-ready builder."""
 import copy
 import importlib.util
 import io
@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location('gate', ROOT / 'scripts/check-plan.py')
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
-fixture = json.loads((ROOT / 'scripts/fixtures/docs-failed-builder-delete-plan.json').read_text())
+fixture = json.loads((ROOT / 'scripts/fixtures/docs-failed-builder-forget-plan.json').read_text())
 BUILDER = 'google_cloud_run_v2_service.docs_builder[0]'
 DOCS = 'google_cloud_run_v2_service.services["iyi-docs"]'
 image = next(r for r in fixture['resource_changes'] if r['address'] == DOCS)['change']['after']['template'][0]['containers'][0]['image']
@@ -32,17 +32,20 @@ def change(plan):
 
 assert not check(fixture), check(fixture)
 allowed_rollout = {'public': True, 'pipeline': 'off', 'on_demand': False}
-assert gate.is_failed_docs_builder_deletion(change(fixture), fixture, allowed_rollout)
+assert gate.is_failed_docs_builder_forget(change(fixture), fixture, allowed_rollout)
 for rollout in (None, {}, {'public': False, 'pipeline': 'off', 'on_demand': False},
                 {'public': True, 'pipeline': 'dark', 'on_demand': False},
                 {'public': True, 'pipeline': 'on', 'on_demand': False},
                 {'public': True, 'pipeline': 'off', 'on_demand': True}):
-    assert not gate.is_failed_docs_builder_deletion(change(fixture), fixture, rollout), rollout
+    assert not gate.is_failed_docs_builder_forget(change(fixture), fixture, rollout), rollout
 for label, mutate in (
     ('wrong address', lambda r: r.update(address='google_cloud_run_v2_service.docs_worker[0]')),
     ('wrong type', lambda r: r.update(type='google_cloud_scheduler_job')),
     ('wrong mode', lambda r: r.update(mode='data')),
     ('wrong reason', lambda r: r.update(action_reason='replace_because_tainted')),
+    ('delete reason', lambda r: r.update(action_reason='delete_because_count_index')),
+    ('delete action', lambda r: r['change'].update(actions=['delete'])),
+    ('original deletion', lambda r: (r.update(action_reason='delete_because_count_index'), r['change'].update(actions=['delete']))),
     ('deposed', lambda r: r.update(deposed='old')),
     ('previous address', lambda r: r.update(previous_address='elsewhere')),
     ('replace', lambda r: r['change'].update(actions=['delete', 'create'])),
@@ -66,14 +69,14 @@ for label, mutate in (
     candidate = copy.deepcopy(fixture)
     target = change(candidate)
     mutate(target)
-    assert not gate.is_failed_docs_builder_deletion(target, candidate, allowed_rollout), f'{label} passed exception'
+    assert not gate.is_failed_docs_builder_forget(target, candidate, allowed_rollout), f'{label} passed exception'
     assert check(candidate), f'{label} accepted'
 for value in (True, 'true', None, 0):
     candidate = copy.deepcopy(fixture)
     candidate['variables']['docs_pipeline_ready']['value'] = value
-    assert not gate.is_failed_docs_builder_deletion(change(candidate), candidate, allowed_rollout)
+    assert not gate.is_failed_docs_builder_forget(change(candidate), candidate, allowed_rollout)
     assert check(candidate), f'readiness {value!r} accepted'
-assert check(fixture, {'public': True, 'pipeline': 'on', 'on_demand': False}), 'active pipeline deletion accepted'
+assert check(fixture, {'public': True, 'pipeline': 'on', 'on_demand': False}), 'active pipeline forget accepted'
 for address, kind in (('google_cloud_run_v2_service.docs_worker[0]', 'google_cloud_run_v2_service'),
                       ('google_cloud_scheduler_job.docs_tick[0]', 'google_cloud_scheduler_job'),
                       ('google_cloud_run_v2_service.services["iyi-docs"]', 'google_cloud_run_v2_service')):
@@ -81,7 +84,19 @@ for address, kind in (('google_cloud_run_v2_service.docs_worker[0]', 'google_clo
     candidate['resource_changes'].append({'address': address, 'mode':'managed','type':kind,
                                           'change':{'actions':['delete'], 'before':{}, 'after':None}})
     assert check(candidate), f'extra deletion {address} accepted'
+    candidate = copy.deepcopy(fixture)
+    candidate['resource_changes'].append({'address': address, 'mode':'managed','type':kind,
+                                          'action_reason':'delete_because_no_resource_config',
+                                          'change':{'actions':['forget'], 'before':{}, 'after':None}})
+    assert check(candidate), f'extra forget {address} accepted'
 candidate = copy.deepcopy(fixture)
 candidate['resource_changes'].append(copy.deepcopy(change(candidate)))
-assert check(candidate), 'duplicate builder deletion accepted'
-print('Only the never-ready Docs builder deletion is allowed during disabled recovery.')
+assert check(candidate), 'duplicate builder forget accepted'
+candidate = copy.deepcopy(fixture)
+staged = copy.deepcopy(change(candidate))
+staged['address'] = 'google_cloud_run_v2_service.docs_builder_staged[0]'
+staged['change'] = {'actions': ['create'], 'before': None,
+                    'after': {'name': 'iyi-docs-builder', 'project': 'iyi-lang', 'location': 'us-central1'}}
+candidate['resource_changes'].append(staged)
+assert check(candidate), 'staged builder was allowed to create the orphaned service'
+print('Only the never-ready Docs builder forget is allowed during disabled recovery.')

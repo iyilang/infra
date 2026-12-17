@@ -12,11 +12,11 @@
   },
   "resource_changes": [
     {
-      "action_reason": "delete_because_count_index",
+      "action_reason": "delete_because_no_resource_config",
       "address": "google_cloud_run_v2_service.docs_builder[0]",
       "change": {
         "actions": [
-          "delete"
+          "forget"
         ],
         "after": null,
         "after_unknown": {},

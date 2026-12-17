@@ -14,5 +14,5 @@ resource "google_cloud_run_v2_service_iam_member" "docs_pipeline_invoker" {
   name       = each.value.service
   role       = "roles/run.invoker"
   member     = each.value.member
-  depends_on = [google_cloud_run_v2_service.docs_builder, google_cloud_run_v2_service.docs_worker]
+  depends_on = [google_cloud_run_v2_service.docs_builder_staged, google_cloud_run_v2_service.docs_worker]
 }

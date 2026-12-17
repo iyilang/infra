@@ -15,15 +15,24 @@ fixture = json.loads((ROOT / 'scripts/fixtures/docs-pipeline-real-plan.json').re
 image = next(r['change']['after']['template'][0]['containers'][0]['image'] for r in fixture['resource_changes']
              if r['address'] == 'google_cloud_run_v2_service.docs_builder[0]')
 original_open = Path.open
+original_read_text = Path.read_text
 
 def config_open(path, *args, **kwargs):
     if path.name == 'docs.json':
         return io.StringIO('{"public":true,"pipeline":"dark","on_demand":false}')
     return original_open(path, *args, **kwargs)
 
+def archived_source(path, *args, **kwargs):
+    source = original_read_text(path, *args, **kwargs)
+    if path.name == 'resource.google_cloud_run_v2_service.docs_pipeline.tf':
+        return source.replace('google_cloud_run_v2_service.docs_builder_staged[0].uri',
+                              'google_cloud_run_v2_service.docs_builder[0].uri')
+    return source
+
+
 def check(plan):
-    # The fixture deliberately excludes unrelated existing public Docs resources.
-    with patch.object(Path, 'open', config_open), patch.object(gate, 'docs_resource_errors', return_value=[]):
+    # The fixture is historical and excludes unrelated existing public Docs resources.
+    with patch.object(Path, 'open', config_open), patch.object(Path, 'read_text', archived_source), patch.object(gate, 'docs_resource_errors', return_value=[]):
         return gate.check(plan, docs_pipeline_image=image, docs_image='unused',
                           packs_flags={'database_provision': False, 'database_ready': False, 'catalog_paused': False})
 
@@ -98,7 +107,10 @@ for address, path in ((worker, 'builder'), (scheduler, 'uri'), (scheduler, 'audi
     assert check(mutant), f'duplicate {path} references accepted'
 # Terraform JSON records references, not literal interpolation prefixes or suffixes.
 # Refuse a changed expression even when it retains the same referenced resource.
-builder_source = (ROOT / 'terraform/resource.google_cloud_run_v2_service.docs_pipeline.tf').read_text()
+staged_source = (ROOT / 'terraform/resource.google_cloud_run_v2_service.docs_pipeline.tf').read_text()
+assert not gate.docs_pipeline_source_valid('builder', staged_source), 'staged builder must not pass active gate'
+builder_source = staged_source.replace('google_cloud_run_v2_service.docs_builder_staged[0].uri',
+                                       'google_cloud_run_v2_service.docs_builder[0].uri')
 scheduler_source = (ROOT / 'terraform/resource.google_cloud_scheduler_job.docs_tick.tf').read_text()
 for kind, original, bad in (
     ('builder', builder_source, builder_source.replace(

@@ -98,6 +98,7 @@ jobs:
           python3 scripts/test-docs-pipeline-plan.py
           python3 scripts/test-docs-real-plan.py
           python3 scripts/test-docs-failed-builder-forget.py
+          python3 scripts/test-docs-plan-scope.py
           python3 scripts/test-docs-pipeline-worker.py
           python3 scripts/test-try-rollout.py
           python3 scripts/test-try-rollout-progress.py
@@ -719,6 +720,13 @@ jobs:
             *) echo '::error::Unknown Try release mode.'; exit 1 ;;
           esac
           python3 scripts/check-plan.py "$RUNNER_TEMP/iyi-plan.json" --try-traffic "$traffic"
+      # Partial apply can affect Docs only if its saved plan changes Docs. When
+      # the mounted pipeline is on, conservatively treat every apply as in scope.
+      - name: Classify Docs changes in the saved plan
+        id: docs_scope
+        env:
+          IYI_DOCS_PIPELINE: ${{ steps.docs_gate.outputs.pipeline }}
+        run: python3 scripts/docs-plan-scope.py "$RUNNER_TEMP/iyi-plan.json" >> "$GITHUB_OUTPUT"
       - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
         with:
           project_id: ${{ vars.IYI_PROJECT_ID }}
@@ -803,7 +811,7 @@ jobs:
         id: docs_pipeline_audiences
         if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
         run: |
-          builder=$(gcloud run services describe iyi-docs-builder --project=iyi-lang --region=us-central1 --format='value(status.url)')
+          builder=$(gcloud run services describe iyi-docs-builder-b --project=iyi-lang --region=us-central1 --format='value(status.url)')
           worker=$(gcloud run services describe iyi-docs-worker --project=iyi-lang --region=us-central1 --format='value(status.url)')
           [[ "$builder" =~ ^https://[a-z0-9.-]+\.run\.app$ && "$worker" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || exit 1
           printf 'builder=%s\nworker=%s\n' "$builder" "$worker" >> "$GITHUB_OUTPUT"
@@ -1076,7 +1084,7 @@ jobs:
           service_account: ${{ vars.IYI_DEPLOYER_SERVICE_ACCOUNT }}
       - name: Roll back unproved Docs
         id: docs_rollback
-        if: ${{ always() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true' && steps.docs_public_proof.outcome != 'success' }}
+        if: ${{ always() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true' && (steps.docs_scope.outputs.terraform != 'unchanged' || steps.docs_public_deploy.outcome != 'skipped') && steps.docs_public_proof.outcome != 'success' }}
         timeout-minutes: 15
         continue-on-error: true
         env:

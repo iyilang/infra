@@ -64,7 +64,7 @@ def proof_contract(body):
     containment_auth = re.search(r"(?ms)^      - uses: google-github-actions/auth@[^\n]+\n        id: docs_containment_auth\n(.*?)(?=^      - (?:name|uses):|\Z)", body)
     public_auth = re.search(r"(?ms)^      - uses: google-github-actions/auth@[^\n]+\n        id: docs_public_auth\n(.*?)(?=^      - (?:name|uses):|\Z)", body)
     order = [body.find(f"      - name: {name}\n") for name in (
-        "Read the Docs public gate", "Create and check plan", "Apply checked plan",
+        "Read the Docs public gate", "Create and check plan", "Classify Docs changes in the saved plan", "Apply checked plan",
         "Prove private Try previews", "Read Docs proof audience", "Prove private Docs",
         "Deploy Hosting", "Smoke published Try and Guides routes", "Read public Docs origin",
         "Verify Docs origin before Hosting", "Deploy public Docs Hosting", "Prove public Docs", "Roll back unproved Docs",
@@ -91,7 +91,7 @@ def proof_contract(body):
             "steps.docs_public_deploy.outcome == 'success'" in public_proof and
             "IYI_DOCS_PROOF_MODE: public" in public_proof and
             "run: bash scripts/docs-proof.sh" in public_proof and
-            "always() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true' && steps.docs_public_proof.outcome != 'success'" in rollback and
+            "always() && steps.docs_gate.outputs.public == 'true' && steps.checked_apply.outputs.started == 'true' && (steps.docs_scope.outputs.terraform != 'unchanged' || steps.docs_public_deploy.outcome != 'skipped') && steps.docs_public_proof.outcome != 'success'" in rollback and
             containment_auth is not None and
             public_auth is not None and
             "steps.docs_public_deploy.outcome == 'success'" in public_auth.group(1) and

@@ -7,13 +7,6 @@ from pathlib import Path
 spec = importlib.util.spec_from_file_location("gate", Path(__file__).with_name("check-plan.py"))
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
-# These tests use the previously captured active plan while the incident
-# configuration intentionally stages the builder under a blocked address.
-pipeline_source = (Path(__file__).resolve().parent.parent / 'terraform/resource.google_cloud_run_v2_service.docs_pipeline.tf').read_text()
-pipeline_source = pipeline_source.replace('google_cloud_run_v2_service.docs_builder_staged[0].uri',
-                                          'google_cloud_run_v2_service.docs_builder[0].uri')
-source_check = gate.docs_pipeline_source_valid
-gate.docs_pipeline_source_valid = lambda kind: source_check(kind, pipeline_source if kind == 'builder' else None)
 image = "us-central1-docker.pkg.dev/iyi-lang/iyi/docs-pipeline:0123456789ab-0123456789ab"
 
 assert gate.normalize_docs_rollout({"public": True}) == {"public": True, "pipeline": "off", "on_demand": False}
@@ -41,7 +34,7 @@ def builder():
                  "resources": block(limits={"cpu": "2", "memory": "4Gi"}, cpu_idle=True, startup_cpu_boost=True),
                  "volume_mounts": [{"name": "scratch", "mount_path": "/scratch"}],
                  "startup_probe": block(period_seconds=1, failure_threshold=120, http_get=block(path="/health", port=8080))}
-    return {"name": "iyi-docs-builder", "project": "iyi-lang", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
+    return {"name": "iyi-docs-builder-b", "project": "iyi-lang", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
             "invoker_iam_disabled": False, "scaling": block(min_instance_count=0, max_instance_count=2),
             "template": block(service_account="iyi-docs-builder@iyi-lang.iam.gserviceaccount.com",
                               execution_environment="EXECUTION_ENVIRONMENT_GEN1", timeout="1000s",
@@ -50,7 +43,7 @@ def builder():
 
 
 def check(value):
-    return gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_builder[0]"},
+    return gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_builder_staged[0]"},
                                              {"after_unknown": {}}, value, image, False)
 
 
@@ -118,7 +111,7 @@ assert check_scheduler(scheduler, {"retry_config": True})
 for target in ("builder", "worker"):
     for principal in ("worker", "deployer"):
         address = f'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["{target}-{principal}"]'
-        name = "iyi-docs-" + target
+        name = "iyi-docs-builder-b" if target == "builder" else "iyi-docs-worker"
         member = ("serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com" if principal == "worker"
                   else "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
         assert not gate.docs_pipeline_invoker_errors({"address": address}, {"member": member}, name)
@@ -126,7 +119,7 @@ for target in ("builder", "worker"):
         assert gate.docs_pipeline_invoker_errors({"address": address + "-other"}, {"member": member}, name)
         assert gate.docs_pipeline_invoker_errors({"address": address}, {"member": member}, "iyi-docs-other")
 
-builder_address = "google_cloud_run_v2_service.docs_builder"
+builder_address = "google_cloud_run_v2_service.docs_builder_staged"
 worker_address = "google_cloud_run_v2_service.docs_worker"
 worker_change = {"after": {"template": block(containers=block(env=[{"name": "DOCS_BUILDER_URL"}]))},
                  "after_unknown": {"template": [{"containers": [{"env": [{"value": True}]}]}]}}

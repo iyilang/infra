@@ -3,7 +3,7 @@
     "root_module": {
       "resources": [
         {
-          "address": "google_cloud_run_v2_service.docs_builder",
+          "address": "google_cloud_run_v2_service.docs_builder_staged",
           "count_expression": {
             "references": [
               "local.docs_pipeline_enabled"
@@ -28,7 +28,7 @@
               ]
             },
             "name": {
-              "constant_value": "iyi-docs-builder"
+              "constant_value": "iyi-docs-builder-b"
             },
             "project": {
               "references": [
@@ -175,7 +175,7 @@
             ]
           },
           "mode": "managed",
-          "name": "docs_builder",
+          "name": "docs_builder_staged",
           "provider_config_key": "google",
           "schema_version": 0,
           "type": "google_cloud_run_v2_service"
@@ -239,9 +239,9 @@
                         },
                         "value": {
                           "references": [
-                            "google_cloud_run_v2_service.docs_builder[0].uri",
-                            "google_cloud_run_v2_service.docs_builder[0]",
-                            "google_cloud_run_v2_service.docs_builder"
+                            "google_cloud_run_v2_service.docs_builder_staged[0].uri",
+                            "google_cloud_run_v2_service.docs_builder_staged[0]",
+                            "google_cloud_run_v2_service.docs_builder_staged"
                           ]
                         }
                       },
@@ -501,7 +501,7 @@
   },
   "resource_changes": [
     {
-      "address": "google_cloud_run_v2_service.docs_builder[0]",
+      "address": "google_cloud_run_v2_service.docs_builder_staged[0]",
       "change": {
         "actions": [
           "create"
@@ -527,7 +527,7 @@
           "labels": null,
           "location": "us-central1",
           "multi_region_settings": [],
-          "name": "iyi-docs-builder",
+          "name": "iyi-docs-builder-b",
           "project": "iyi-lang",
           "scaling": [
             {
@@ -746,7 +746,7 @@
         "before": null
       },
       "mode": "managed",
-      "name": "docs_builder",
+      "name": "docs_builder_staged",
       "type": "google_cloud_run_v2_service"
     },
     {
@@ -1127,7 +1127,7 @@
           "condition": [],
           "location": "us-central1",
           "member": "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com",
-          "name": "iyi-docs-builder",
+          "name": "iyi-docs-builder-b",
           "project": "iyi-lang",
           "role": "roles/run.invoker"
         },
@@ -1152,7 +1152,7 @@
           "condition": [],
           "location": "us-central1",
           "member": "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com",
-          "name": "iyi-docs-builder",
+          "name": "iyi-docs-builder-b",
           "project": "iyi-lang",
           "role": "roles/run.invoker"
         },

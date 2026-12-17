@@ -4,12 +4,11 @@ data "google_service_account" "docs_pipeline" {
   account_id = each.key
 }
 
-# Staged under a different address while the never-ready service is forgotten.
-# Re-adopt the existing service and restore the original address before enabling.
+# A new service name leaves the previously failed, forgotten service untouched.
 resource "google_cloud_run_v2_service" "docs_builder_staged" {
   count                = local.docs_pipeline_enabled ? 1 : 0
   project              = var.project_id
-  name                 = "iyi-docs-builder"
+  name                 = "iyi-docs-builder-b"
   location             = var.region
   ingress              = "INGRESS_TRAFFIC_ALL"
   invoker_iam_disabled = false

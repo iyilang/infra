@@ -12,7 +12,7 @@ fetch() {
     curl -q --fail --silent --show-error --connect-timeout 5 --max-time 1000 \
       --config - --request "$method" --output "$output" "$origin$path"
 }
-gcloud run services describe iyi-docs-builder --project=iyi-lang --region=us-central1 --format=json >"$tmp/service"
+gcloud run services describe iyi-docs-builder-b --project=iyi-lang --region=us-central1 --format=json >"$tmp/service"
 revision=$(jq -er '.status.latestReadyRevisionName | select(type == "string" and test("^[a-zA-Z0-9-]+$"))' "$tmp/service")
 jq -e --arg rev "$revision" '.status.latestCreatedRevisionName == $rev and
   (.status.traffic | length == 1 and .[0].revisionName == $rev and .[0].percent == 100)' "$tmp/service" >/dev/null

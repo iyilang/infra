@@ -13,7 +13,7 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 fixture = json.loads((ROOT / 'scripts/fixtures/docs-pipeline-real-plan.json').read_text())
 image = next(r['change']['after']['template'][0]['containers'][0]['image'] for r in fixture['resource_changes']
-             if r['address'] == 'google_cloud_run_v2_service.docs_builder_staged[0]')
+             if r['address'] == 'google_cloud_run_v2_service.docs_builder_c[0]')
 original_open = Path.open
 
 def config_open(path, *args, **kwargs):
@@ -28,6 +28,15 @@ def check(plan):
                           packs_flags={'database_provision': False, 'database_ready': False, 'catalog_paused': False})
 
 assert not check(fixture), check(fixture)
+
+# Terraform reports builder liveness independently of its attestation health.
+# An active plan may only carry the exact /live startup route.
+for bad_path in ('/health', '/', '/ready'):
+    mutant = copy.deepcopy(fixture)
+    builder_change = next(r['change'] for r in mutant['resource_changes']
+                          if r['address'] == 'google_cloud_run_v2_service.docs_builder_c[0]')
+    builder_change['after']['template'][0]['containers'][0]['startup_probe'][0]['http_get'][0]['path'] = bad_path
+    assert check(mutant), f'wrong startup probe {bad_path} accepted'
 
 for mode, enabled in (('on', False), ('on-demand', True)):
     row = fixture['scenarios'][mode]
@@ -52,7 +61,7 @@ for mode, enabled in (('on', False), ('on-demand', True)):
 def resource(plan, name):
     return next(r for r in plan['resource_changes'] if r['address'] == name)['change']
 
-builder = 'google_cloud_run_v2_service.docs_builder_staged[0]'
+builder = 'google_cloud_run_v2_service.docs_builder_c[0]'
 worker = 'google_cloud_run_v2_service.docs_worker[0]'
 scheduler = 'google_cloud_scheduler_job.docs_tick[0]'
 builder_grant = 'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-worker"]'
@@ -103,8 +112,8 @@ assert gate.docs_pipeline_source_valid('builder', builder_source)
 scheduler_source = (ROOT / 'terraform/resource.google_cloud_scheduler_job.docs_tick.tf').read_text()
 for kind, original, bad in (
     ('builder', builder_source, builder_source.replace(
-        'value = google_cloud_run_v2_service.docs_builder_staged[0].uri',
-        'value = "https://evil.test/?x=${google_cloud_run_v2_service.docs_builder_staged[0].uri}"')),
+        'value = google_cloud_run_v2_service.docs_builder_c[0].uri',
+        'value = "https://evil.test/?x=${google_cloud_run_v2_service.docs_builder_c[0].uri}"')),
     ('uri', scheduler_source, scheduler_source.replace(
         '${google_cloud_run_v2_service.docs_worker[0].uri}/tick',
         '${google_cloud_run_v2_service.docs_worker[0].uri}/wrong')),

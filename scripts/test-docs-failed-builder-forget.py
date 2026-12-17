@@ -94,9 +94,39 @@ candidate['resource_changes'].append(copy.deepcopy(change(candidate)))
 assert check(candidate), 'duplicate builder forget accepted'
 candidate = copy.deepcopy(fixture)
 staged = copy.deepcopy(change(candidate))
-staged['address'] = 'google_cloud_run_v2_service.docs_builder_staged[0]'
+staged['address'] = 'google_cloud_run_v2_service.docs_builder_c[0]'
 staged['change'] = {'actions': ['create'], 'before': None,
-                    'after': {'name': 'iyi-docs-builder', 'project': 'iyi-lang', 'location': 'us-central1'}}
+                    'after': {'name': 'iyi-docs-builder-b', 'project': 'iyi-lang', 'location': 'us-central1'}}
 candidate['resource_changes'].append(staged)
-assert check(candidate), 'staged builder was allowed to create the orphaned service'
+assert check(candidate), 'new builder was allowed to reuse the orphaned name'
+
+# The current failed builder-b has the same SA but a distinct address/name.
+b_fixture = json.loads((ROOT / 'scripts/fixtures/docs-failed-builder-b-forget-plan.json').read_text())
+b = next(r for r in b_fixture['resource_changes'] if r['address'] == 'google_cloud_run_v2_service.docs_builder_staged[0]')
+assert gate.is_failed_docs_builder_forget(b, b_fixture, allowed_rollout)
+assert not check(b_fixture), check(b_fixture)
+for label, mutate in (
+    ('old name', lambda r: r['change']['before'].update(name='iyi-docs-builder')),
+    ('wrong id', lambda r: r['change']['before'].update(id='projects/iyi-lang/locations/us-central1/services/iyi-docs-builder')),
+    ('wrong SA', lambda r: r['change']['before']['template'][0].update(service_account='other@example.test')),
+    ('public IAM', lambda r: r['change']['before'].update(invoker_iam_disabled=True)),
+    ('protected', lambda r: r['change']['before'].update(deletion_protection=True)),
+    ('ready', lambda r: r['change']['before'].update(latest_ready_revision='revision')),
+    ('uri', lambda r: r['change']['before'].update(uri='https://builder.run.app')),
+    ('delete', lambda r: r['change'].update(actions=['delete'])),
+    ('replace', lambda r: r['change'].update(actions=['delete','create'])),
+    ('wrong reason', lambda r: r.update(action_reason='replace_because_tainted')),
+):
+    candidate = copy.deepcopy(b)
+    mutate(candidate)
+    assert not gate.is_failed_docs_builder_forget(candidate, b_fixture, allowed_rollout), label
+dark = copy.deepcopy(b_fixture)
+dark['variables']['docs_pipeline_ready']['value'] = True
+dark_rollout = {'public': True, 'pipeline': 'dark', 'on_demand': False}
+assert gate.is_failed_docs_builder_forget(b, dark, dark_rollout)
+assert not gate.is_failed_docs_builder_forget(b, dark, {'public': True, 'pipeline': 'on', 'on_demand': False})
+assert not gate.is_failed_docs_builder_forget(b, b_fixture, dark_rollout)
+assert not gate.is_failed_docs_builder_forget(b, dark, allowed_rollout)
+assert not gate.is_failed_docs_builder_forget(b, b_fixture, {'public': True, 'pipeline': 'off', 'on_demand': True})
+assert not gate.is_failed_docs_builder_forget(b, b_fixture, {'public': True, 'pipeline': 'off', 'on_demand': False, 'extra': 1})
 print('Only the never-ready Docs builder forget is allowed during disabled recovery.')

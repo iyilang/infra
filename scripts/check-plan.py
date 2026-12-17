@@ -74,16 +74,28 @@ def first_plan(plan):
 # Incident recovery only: remove after the failed Docs builder is forgotten
 # and the service has been re-imported for a healthy pipeline rollout.
 def is_failed_docs_builder_forget(resource, plan, rollout):
+    old_builders = {
+        "google_cloud_run_v2_service.docs_builder[0]": "iyi-docs-builder",
+        "google_cloud_run_v2_service.docs_builder_staged[0]": "iyi-docs-builder-b",
+    }
     if (not isinstance(resource, dict) or resource.get("mode") != "managed" or
             resource.get("type") != "google_cloud_run_v2_service" or
-            resource.get("address") != "google_cloud_run_v2_service.docs_builder[0]" or
+            resource.get("address") not in old_builders or
             resource.get("action_reason") != "delete_because_no_resource_config" or
             resource.get("deposed") is not None or resource.get("previous_address") is not None or
-            not isinstance(rollout, dict) or rollout != {"public": True, "pipeline": "off", "on_demand": False}):
+            not isinstance(rollout, dict) or set(rollout) != {"public", "pipeline", "on_demand"} or
+            rollout.get("public") is not True or
+            rollout.get("on_demand") is not False):
         return False
+    name = old_builders[resource["address"]]
     pipeline_readiness = plan.get("variables", {}).get("docs_pipeline_ready") if isinstance(plan, dict) and isinstance(plan.get("variables"), dict) else None
-    if (not isinstance(pipeline_readiness, dict) or set(pipeline_readiness) != {"value"} or
-            not (pipeline_readiness["value"] is False or pipeline_readiness["value"] == "false")):
+    if not isinstance(pipeline_readiness, dict) or set(pipeline_readiness) != {"value"}:
+        return False
+    ready = pipeline_readiness["value"]
+    off = rollout.get("pipeline") == "off" and (ready is False or ready == "false")
+    dark = (resource["address"] == "google_cloud_run_v2_service.docs_builder_staged[0]" and
+            rollout.get("pipeline") == "dark" and (ready is True or ready == "true"))
+    if not (off or dark):
         return False
     change = resource.get("change")
     if (not isinstance(change, dict) or change.get("actions") != ["forget"] or
@@ -93,8 +105,8 @@ def is_failed_docs_builder_forget(resource, plan, rollout):
     if not isinstance(before, dict):
         return False
     return (
-        before.get("id") == "projects/iyi-lang/locations/us-central1/services/iyi-docs-builder" and
-        before.get("name") == "iyi-docs-builder" and before.get("project") == "iyi-lang" and
+        before.get("id") == "projects/iyi-lang/locations/us-central1/services/" + name and
+        before.get("name") == name and before.get("project") == "iyi-lang" and
         before.get("location") == "us-central1" and before.get("deletion_protection") is False and
         before.get("invoker_iam_disabled") is False and
         "latest_ready_revision" in before and before["latest_ready_revision"] in (None, "") and
@@ -987,10 +999,10 @@ def packs_monitoring_errors(resource, change, after, plan, changes):
 def docs_pipeline_service_errors(resource, change, after, image, on_demand):
     """Validate the hosted builder and worker's known security-sensitive fields."""
     address = resource.get("address")
-    builder = address == "google_cloud_run_v2_service.docs_builder_staged[0]"
+    builder = address == "google_cloud_run_v2_service.docs_builder_c[0]"
     worker = address == "google_cloud_run_v2_service.docs_worker[0]"
     if not (builder or worker):
-        if after.get("name") in ("iyi-docs-builder", "iyi-docs-builder-b", "iyi-docs-worker"):
+        if after.get("name") in ("iyi-docs-builder", "iyi-docs-builder-b", "iyi-docs-builder-c", "iyi-docs-worker"):
             return ["unexpected docs pipeline service address"]
         template = single_block(after.get("template"))
         if resource.get("type") == "google_cloud_run_v2_job":
@@ -1001,7 +1013,7 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
             return ["docs pipeline identities may not run other workloads"]
         return []
     try:
-        name = "iyi-docs-builder-b" if builder else "iyi-docs-worker"
+        name = "iyi-docs-builder-c" if builder else "iyi-docs-worker"
         runtime = "iyi-docs-builder" if builder else "iyi-docs-worker"
         limit = 2 if builder else 1
         if (after["name"] != name or after["project"] != "iyi-lang" or
@@ -1030,7 +1042,7 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
                 (builder and resources.get("startup_cpu_boost") is not True)):
             raise ValueError("container resources")
         probe = single_block(container.get("startup_probe"))
-        if (single_block(probe.get("http_get")).get("path") != "/health" or
+        if (single_block(probe.get("http_get")).get("path") != ("/live" if builder else "/health") or
                 single_block(probe.get("http_get")).get("port") != 8080 or
                 (builder and (probe.get("period_seconds") != 1 or probe.get("failure_threshold") != 120))):
             raise ValueError("startup probe")
@@ -1119,13 +1131,13 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
 
 def docs_pipeline_invoker_errors(resource, after, name):
     grants = {
-        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-worker"]': ("iyi-docs-builder-b", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
-        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-deployer"]': ("iyi-docs-builder-b", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-worker"]': ("iyi-docs-builder-c", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
+        'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-deployer"]': ("iyi-docs-builder-c", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
         'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["worker-worker"]': ("iyi-docs-worker", "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"),
         'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["worker-deployer"]': ("iyi-docs-worker", "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com"),
     }
     address = resource.get("address")
-    if name in ("iyi-docs-builder", "iyi-docs-builder-b", "iyi-docs-worker") or address in grants:
+    if name in ("iyi-docs-builder", "iyi-docs-builder-b", "iyi-docs-builder-c", "iyi-docs-worker") or address in grants:
         if grants.get(address) != (name, after.get("member")):
             return ["unexpected docs pipeline invoker grant"]
     return []
@@ -1180,7 +1192,7 @@ def docs_pipeline_source_valid(kind, source=None):
         return (len(re.findall(r'(?m)^[ \t]*name[ \t]*=[ \t]*"DOCS_BUILDER_URL"[ \t]*$', source)) == 1 and
                 bool(re.search(r'(?m)^[ \t]*env[ \t]*\{[ \t]*\n'
                                r'[ \t]*name[ \t]*=[ \t]*"DOCS_BUILDER_URL"[ \t]*\n'
-                               r'[ \t]*value[ \t]*=[ \t]*google_cloud_run_v2_service\.docs_builder_staged\[0\]\.uri[ \t]*\n'
+                               r'[ \t]*value[ \t]*=[ \t]*google_cloud_run_v2_service\.docs_builder_c\[0\]\.uri[ \t]*\n'
                                r'[ \t]*\}', source)))
     field = "uri" if kind == "uri" else "audience"
     lines = re.findall(rf'(?m)^[ \t]*{field}[ \t]*=[^\n]*$', source)
@@ -1219,7 +1231,7 @@ def docs_pipeline_relationship_errors(plan, changes):
                    item.get("mode") == "managed" and item.get("type") == kind and item.get("address") == address]
         return matches[0] if len(matches) == 1 and isinstance(matches[0], dict) else None
 
-    builder = change_at("google_cloud_run_v2_service.docs_builder_staged[0]")
+    builder = change_at("google_cloud_run_v2_service.docs_builder_c[0]")
     worker = change_at("google_cloud_run_v2_service.docs_worker[0]")
     scheduler = change_at("google_cloud_scheduler_job.docs_tick[0]")
     if not any((builder, worker, scheduler)):
@@ -1239,7 +1251,7 @@ def docs_pipeline_relationship_errors(plan, changes):
         unknown = worker.get("after_unknown", {})
         url_unknown = unknown_at(unknown, "template", 0, "containers", 0, "env", index, "value")
         if url_unknown:
-            target = "google_cloud_run_v2_service.docs_builder_staged"
+            target = "google_cloud_run_v2_service.docs_builder_c"
             resources = plan["configuration"]["root_module"]["resources"]
             config = next(item for item in resources if item.get("address") == "google_cloud_run_v2_service.docs_worker")
             entries = config["expressions"]["template"][0]["containers"][0]["env"]
@@ -1387,7 +1399,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
         errors.append("empty resource changes with managed prior state")
     if docs_rollout is not None and docs_rollout["pipeline"] != "off":
         required = {
-            "google_cloud_run_v2_service.docs_builder_staged[0]",
+            "google_cloud_run_v2_service.docs_builder_c[0]",
             "google_cloud_run_v2_service.docs_worker[0]",
             "google_cloud_scheduler_job.docs_tick[0]",
         }
@@ -1429,7 +1441,8 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
     # Permit exactly one incident forget; all deletion and replacement rules
     # and the public Docs checks continue to apply.
     builder_matches = [r for r in changes if isinstance(r, dict) and
-                       r.get("address") == "google_cloud_run_v2_service.docs_builder[0]"]
+                       r.get("address") in ("google_cloud_run_v2_service.docs_builder[0]",
+                                            "google_cloud_run_v2_service.docs_builder_staged[0]")]
     docs_cleanup = (builder_matches[0] if len(builder_matches) == 1 and
                     is_failed_docs_builder_forget(builder_matches[0], plan, docs_rollout) else None)
     recoveries = sum(is_tainted_runner_replacement(resource) for resource in changes)
@@ -1440,7 +1453,9 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
             errors.append("invalid resource change")
             continue
         if resource["mode"] == "data":
-            if resource.get("address") == "google_cloud_run_v2_service.docs_builder[0]":
+            if resource.get("address") in ("google_cloud_run_v2_service.docs_builder[0]",
+                                           "google_cloud_run_v2_service.docs_builder_staged[0]",
+                                           "google_cloud_run_v2_service.docs_builder_c[0]"):
                 errors.append("docs builder cannot be a data resource")
             continue
         if resource is docs_cleanup:
@@ -1513,7 +1528,7 @@ def check(plan, *, database_provision=None, database_ready=False, recovery_allow
                  after.get("member") == "serviceAccount:iyi-try@iyi-lang.iam.gserviceaccount.com") or
                 (name in ("iyi-try", "iyi-guides", "iyi-docs", "iyi-try-proof") and
                  after.get("member") == "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com") or
-                (name in ("iyi-docs-builder-b", "iyi-docs-worker") and after.get("member") in (
+                (name in ("iyi-docs-builder-c", "iyi-docs-worker") and after.get("member") in (
                     "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com",
                     "serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com"))
             )

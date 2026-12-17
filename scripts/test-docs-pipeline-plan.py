@@ -33,8 +33,8 @@ def builder():
                  "env": [{"name": "DOCS_BUILD_DEADLINE", "value": "900"}],
                  "resources": block(limits={"cpu": "2", "memory": "4Gi"}, cpu_idle=True, startup_cpu_boost=True),
                  "volume_mounts": [{"name": "scratch", "mount_path": "/scratch"}],
-                 "startup_probe": block(period_seconds=1, failure_threshold=120, http_get=block(path="/health", port=8080))}
-    return {"name": "iyi-docs-builder-b", "project": "iyi-lang", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
+                 "startup_probe": block(period_seconds=1, failure_threshold=120, http_get=block(path="/live", port=8080))}
+    return {"name": "iyi-docs-builder-c", "project": "iyi-lang", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
             "invoker_iam_disabled": False, "scaling": block(min_instance_count=0, max_instance_count=2),
             "template": block(service_account="iyi-docs-builder@iyi-lang.iam.gserviceaccount.com",
                               execution_environment="EXECUTION_ENVIRONMENT_GEN1", timeout="1000s",
@@ -43,7 +43,7 @@ def builder():
 
 
 def check(value):
-    return gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_builder_staged[0]"},
+    return gate.docs_pipeline_service_errors({"address": "google_cloud_run_v2_service.docs_builder_c[0]"},
                                              {"after_unknown": {}}, value, image, False)
 
 
@@ -77,6 +77,7 @@ mutations = [
     lambda v: v["template"][0]["containers"][0]["startup_probe"][0].update(failure_threshold=200),
     lambda v: v["template"][0]["containers"][0]["startup_probe"][0].update(period_seconds=2),
     lambda v: v["template"][0]["containers"][0]["startup_probe"][0]["http_get"][0].update(path="/"),
+    lambda v: v["template"][0]["containers"][0]["startup_probe"][0]["http_get"][0].update(path="/health"),
     lambda v: v["template"][0]["containers"][0]["startup_probe"][0]["http_get"][0].update(port=9000),
 ]
 for mutate in mutations:
@@ -111,7 +112,7 @@ assert check_scheduler(scheduler, {"retry_config": True})
 for target in ("builder", "worker"):
     for principal in ("worker", "deployer"):
         address = f'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["{target}-{principal}"]'
-        name = "iyi-docs-builder-b" if target == "builder" else "iyi-docs-worker"
+        name = "iyi-docs-builder-c" if target == "builder" else "iyi-docs-worker"
         member = ("serviceAccount:iyi-docs-worker@iyi-lang.iam.gserviceaccount.com" if principal == "worker"
                   else "serviceAccount:iyi-deployer@iyi-lang.iam.gserviceaccount.com")
         assert not gate.docs_pipeline_invoker_errors({"address": address}, {"member": member}, name)
@@ -119,7 +120,7 @@ for target in ("builder", "worker"):
         assert gate.docs_pipeline_invoker_errors({"address": address + "-other"}, {"member": member}, name)
         assert gate.docs_pipeline_invoker_errors({"address": address}, {"member": member}, "iyi-docs-other")
 
-builder_address = "google_cloud_run_v2_service.docs_builder_staged"
+builder_address = "google_cloud_run_v2_service.docs_builder_c"
 worker_address = "google_cloud_run_v2_service.docs_worker"
 worker_change = {"after": {"template": block(containers=block(env=[{"name": "DOCS_BUILDER_URL"}]))},
                  "after_unknown": {"template": [{"containers": [{"env": [{"value": True}]}]}]}}

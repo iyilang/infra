@@ -5,10 +5,10 @@ data "google_service_account" "docs_pipeline" {
 }
 
 # A new service name leaves the previously failed, forgotten service untouched.
-resource "google_cloud_run_v2_service" "docs_builder_staged" {
+resource "google_cloud_run_v2_service" "docs_builder_c" {
   count                = local.docs_pipeline_enabled ? 1 : 0
   project              = var.project_id
-  name                 = "iyi-docs-builder-b"
+  name                 = "iyi-docs-builder-c"
   location             = var.region
   ingress              = "INGRESS_TRAFFIC_ALL"
   invoker_iam_disabled = false
@@ -52,7 +52,7 @@ resource "google_cloud_run_v2_service" "docs_builder_staged" {
         period_seconds        = 1
         failure_threshold     = 120
         http_get {
-          path = "/health"
+          path = "/live"
           port = 8080
         }
       }
@@ -113,7 +113,7 @@ resource "google_cloud_run_v2_service" "docs_worker" {
       }
       env {
         name  = "DOCS_BUILDER_URL"
-        value = google_cloud_run_v2_service.docs_builder_staged[0].uri
+        value = google_cloud_run_v2_service.docs_builder_c[0].uri
       }
       env {
         name = "DATABASE_URL"

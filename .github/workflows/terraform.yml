@@ -811,7 +811,7 @@ jobs:
         id: docs_pipeline_audiences
         if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
         run: |
-          builder=$(gcloud run services describe iyi-docs-builder-b --project=iyi-lang --region=us-central1 --format='value(status.url)')
+          builder=$(gcloud run services describe iyi-docs-builder-c --project=iyi-lang --region=us-central1 --format='value(status.url)')
           worker=$(gcloud run services describe iyi-docs-worker --project=iyi-lang --region=us-central1 --format='value(status.url)')
           [[ "$builder" =~ ^https://[a-z0-9.-]+\.run\.app$ && "$worker" =~ ^https://[a-z0-9.-]+\.run\.app$ ]] || exit 1
           printf 'builder=%s\nworker=%s\n' "$builder" "$worker" >> "$GITHUB_OUTPUT"
@@ -828,7 +828,7 @@ jobs:
           id_token_include_email: true
       - name: Attest docs builder revision
         if: ${{ steps.docs_gate.outputs.pipeline != 'off' }}
-        timeout-minutes: 50
+        timeout-minutes: 40
         env:
           IYI_DOCS_BUILDER_URL: ${{ steps.docs_pipeline_audiences.outputs.builder }}
           IYI_DOCS_BUILDER_TOKEN: ${{ steps.docs_builder_auth.outputs.id_token }}

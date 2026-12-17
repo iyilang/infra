@@ -63,7 +63,7 @@ for identity, consumer, audience, token_env in (
     step = workflow[start:end if end >= 0 else None]
     assert token_env + ': ${{ steps.' + identity + '.outputs.id_token }}' in step
     if identity == 'docs_builder_auth':
-        assert 'timeout-minutes: 50' in step, "builder checks must end within ID token lifetime"
+        assert 'timeout-minutes: 40' in step, "builder checks must end within ID token lifetime"
     if identity == 'docs_worker_auth':
         assert 'timeout-minutes: 21' in step, "worker polling must end within ID token lifetime"
     if identity == 'docs_preapply_auth':

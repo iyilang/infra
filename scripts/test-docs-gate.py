@@ -139,7 +139,10 @@ for old, new in (
     assert mutant != apply and not proof_contract(mutant), old
 
 rollout = json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8"))
-assert set(rollout) == {"public"} and type(rollout["public"]) is bool
+assert type(rollout["public"]) is bool
+assert set(rollout) in ({"public"}, {"public", "pipeline", "on_demand"})
+if "pipeline" in rollout:
+    assert rollout["pipeline"] in ("off", "dark", "on") and type(rollout["on_demand"]) is bool
 
 hosting = json.loads((ROOT / "hosting/docs.firebase.json").read_text(encoding="utf-8"))["hosting"]
 assert hosting["site"] == "iyi-docs" and hosting["public"] == "empty"

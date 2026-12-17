@@ -1062,15 +1062,17 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
                     gcs.get("mount_options") != ["metadata-cache-ttl-secs=10"]):
                 raise ValueError("worker mounts")
         unknown = change.get("after_unknown", {})
-        if not isinstance(unknown, dict) or any(unknown_at(unknown, key) for key in
-                ("name", "project", "location", "ingress", "invoker_iam_disabled", "scaling")):
+        if (not isinstance(unknown, dict) or
+                any(unknown_at(unknown, key) for key in ("name", "project", "location", "ingress", "invoker_iam_disabled")) or
+                any(unknown_at(unknown, "scaling", 0, key) for key in ("min_instance_count", "max_instance_count", "scaling_mode"))):
             raise ValueError("unknown service identity or scaling")
         if any(unknown_at(unknown, "template", 0, key) for key in
                ("service_account", "execution_environment", "timeout", "max_instance_request_concurrency",
                 "scaling", "volumes")):
             raise ValueError("unknown service template")
-        if any(unknown_at(unknown, "template", 0, "containers", 0, key) for key in
-               ("image", "args", "command", "ports", "resources", "volume_mounts", "startup_probe")):
+        if (any(unknown_at(unknown, "template", 0, "containers", 0, key) for key in
+                ("image", "args", "command", "resources", "volume_mounts", "startup_probe")) or
+                unknown_at(unknown, "template", 0, "containers", 0, "ports", 0, "container_port")):
             raise ValueError("unknown container configuration")
         for index, entry in enumerate(envs):
             mask = ("template", 0, "containers", 0, "env", index)
@@ -1114,7 +1116,7 @@ def docs_pipeline_scheduler_errors(resource, change, after, pipeline):
             raise ValueError("retry, target or token")
         unknown = change.get("after_unknown", {})
         if not isinstance(unknown, dict) or any(unknown_at(unknown, name) for name in
-                ("project", "region", "name", "schedule", "time_zone", "paused", "attempt_deadline", "retry_config")):
+                ("project", "region", "name", "schedule", "time_zone", "paused", "attempt_deadline")) or unknown_at(unknown, "retry_config", 0, "retry_count"):
             raise ValueError("unknown scheduler identity")
         if any(unknown_at(unknown, "http_target", 0, key) for key in
                ("http_method", "body", "headers", "oauth_token")) or unknown_at(unknown, "http_target", 0, "oidc_token", 0, "service_account_email"):
@@ -1122,6 +1124,36 @@ def docs_pipeline_scheduler_errors(resource, change, after, pipeline):
     except (TypeError, ValueError, AttributeError):
         return ["invalid docs scheduler"]
     return []
+
+
+def docs_pipeline_source_valid(kind, source=None):
+    """Check expression text omitted by Terraform's JSON reference list."""
+    files = {
+        "builder": "resource.google_cloud_run_v2_service.docs_pipeline.tf",
+        "uri": "resource.google_cloud_scheduler_job.docs_tick.tf",
+        "audience": "resource.google_cloud_scheduler_job.docs_tick.tf",
+    }
+    if kind not in files:
+        return False
+    if source is None:
+        try:
+            source = (Path(__file__).resolve().parent.parent / "terraform" / files[kind]).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return False
+    # Terraform also permits block comments, including multiline text that
+    # otherwise looks exactly like an allowed expression.
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    if kind == "builder":
+        return (len(re.findall(r'(?m)^[ \t]*name[ \t]*=[ \t]*"DOCS_BUILDER_URL"[ \t]*$', source)) == 1 and
+                bool(re.search(r'(?m)^[ \t]*env[ \t]*\{[ \t]*\n'
+                               r'[ \t]*name[ \t]*=[ \t]*"DOCS_BUILDER_URL"[ \t]*\n'
+                               r'[ \t]*value[ \t]*=[ \t]*google_cloud_run_v2_service\.docs_builder\[0\]\.uri[ \t]*\n'
+                               r'[ \t]*\}', source)))
+    field = "uri" if kind == "uri" else "audience"
+    lines = re.findall(rf'(?m)^[ \t]*{field}[ \t]*=[^\n]*$', source)
+    expected = ('"${google_cloud_run_v2_service.docs_worker[0].uri}/tick"' if kind == "uri"
+                else "google_cloud_run_v2_service.docs_worker[0].uri")
+    return len(lines) == 1 and bool(re.fullmatch(rf'[ \t]*{field}[ \t]*=[ \t]*{re.escape(expected)}[ \t]*', lines[0]))
 
 
 def docs_pipeline_reference(plan, address, path, target):
@@ -1134,8 +1166,14 @@ def docs_pipeline_reference(plan, address, path, target):
         expression = matches[0]["expressions"]
         for component in path:
             expression = expression[component]
+        if (not isinstance(expression, dict) or set(expression) != {"references"} or
+                not isinstance(expression["references"], list) or
+                any(not isinstance(ref, str) for ref in expression["references"])):
+            return False
         refs = set(expression["references"])
-        return refs in ({target, target + ".uri"}, {target, target + "[0].uri"})
+        return len(refs) == len(expression["references"]) and refs in (
+            {target, target + ".uri"}, {target, target + "[0].uri"},
+            {target, target + "[0]", target + "[0].uri"})
     except (KeyError, IndexError, TypeError, AttributeError):
         return False
 
@@ -1173,8 +1211,17 @@ def docs_pipeline_relationship_errors(plan, changes):
             config = next(item for item in resources if item.get("address") == "google_cloud_run_v2_service.docs_worker")
             entries = config["expressions"]["template"][0]["containers"][0]["env"]
             candidates = [entry for entry in entries if entry.get("name", {}).get("constant_value") == "DOCS_BUILDER_URL"]
-            if len(candidates) != 1 or set(candidates[0]["value"]["references"]) not in (
-                    {target, target + ".uri"}, {target, target + "[0].uri"}):
+            if len(candidates) != 1:
+                raise ValueError("unverified builder URL reference")
+            value_expression = candidates[0]["value"]
+            if (not isinstance(value_expression, dict) or set(value_expression) != {"references"} or
+                    not isinstance(value_expression["references"], list) or
+                    any(not isinstance(ref, str) for ref in value_expression["references"]) or
+                    len(set(value_expression["references"])) != len(value_expression["references"]) or
+                    set(value_expression["references"]) not in (
+                        {target, target + ".uri"}, {target, target + "[0].uri"},
+                        {target, target + "[0]", target + "[0].uri"}) or
+                    not docs_pipeline_source_valid("builder")):
                 raise ValueError("unverified builder URL reference")
         elif not builder_after.get("uri") or env[index].get("value") != builder_after["uri"]:
             raise ValueError("builder URL mismatch")
@@ -1188,8 +1235,9 @@ def docs_pipeline_relationship_errors(plan, changes):
              ("http_target", 0, "oidc_token", 0, "audience")),
         ):
             if unknown_at(mask, *path):
-                if not docs_pipeline_reference(plan, "google_cloud_scheduler_job.docs_tick", path,
-                                               "google_cloud_run_v2_service.docs_worker"):
+                if (not docs_pipeline_reference(plan, "google_cloud_scheduler_job.docs_tick", path,
+                                                "google_cloud_run_v2_service.docs_worker") or
+                        not docs_pipeline_source_valid("uri" if key == "URI" else "audience")):
                     raise ValueError("unverified scheduler " + key)
             elif not worker_after.get("uri") or actual != expected:
                 raise ValueError("scheduler " + key + " mismatch")

@@ -62,7 +62,7 @@ def resource(plan, name):
     return next(r for r in plan['resource_changes'] if r['address'] == name)['change']
 
 builder = 'google_cloud_run_v2_service.docs_builder_c[0]'
-worker = 'google_cloud_run_v2_service.docs_worker[0]'
+worker = 'google_cloud_run_v2_service.docs_worker_b[0]'
 scheduler = 'google_cloud_scheduler_job.docs_tick[0]'
 builder_grant = 'google_cloud_run_v2_service_iam_member.docs_pipeline_invoker["builder-worker"]'
 for mutate in (
@@ -70,8 +70,8 @@ for mutate in (
     lambda p: resource(p, builder)['after'].update(invoker_iam_disabled=True),
     lambda p: resource(p, builder_grant)['after'].update(member='allUsers'),
     lambda p: resource(p, builder)['after']['scaling'][0].update(max_instance_count=9),
-    lambda p: resource(p, builder)['after_unknown']['scaling'][0].update(max_instance_count=True),
-    lambda p: resource(p, builder)['after_unknown']['template'][0]['containers'][0]['ports'][0].update(container_port=True),
+    lambda p: resource(p, worker)['after_unknown']['scaling'][0].update(max_instance_count=True),
+    lambda p: resource(p, worker)['after_unknown']['template'][0]['containers'][0]['ports'][0].update(container_port=True),
     lambda p: resource(p, scheduler)['after_unknown']['retry_config'][0].update(retry_count=True),
     lambda p: resource(p, scheduler)['after']['retry_config'][0].update(retry_count=1),
     lambda p: resource(p, scheduler)['after']['http_target'][0]['oidc_token'][0].update(service_account_email='evil@example.test'),
@@ -83,7 +83,11 @@ for address, path in ((worker, 'builder'), (scheduler, 'uri'), (scheduler, 'audi
     mutant = copy.deepcopy(fixture)
     configs = mutant['configuration']['root_module']['resources']
     if path == 'builder':
-        entry = next(r for r in configs if r['address'] == 'google_cloud_run_v2_service.docs_worker')
+        worker_change = resource(mutant, worker)
+        env = worker_change['after']['template'][0]['containers'][0]['env']
+        idx = next(i for i, item in enumerate(env) if item['name'] == 'DOCS_BUILDER_URL')
+        worker_change['after_unknown']['template'][0]['containers'][0]['env'][idx]['value'] = True
+        entry = next(r for r in configs if r['address'] == 'google_cloud_run_v2_service.docs_worker_b')
         entry['expressions']['template'][0]['containers'][0]['env'][0]['value']['references'] = ['google_cloud_run_v2_service.evil.uri']
     else:
         entry = next(r for r in configs if r['address'] == 'google_cloud_scheduler_job.docs_tick')
@@ -94,7 +98,11 @@ for address, path in ((worker, 'builder'), (scheduler, 'uri'), (scheduler, 'audi
     mutant = copy.deepcopy(fixture)
     configs = mutant['configuration']['root_module']['resources']
     if path == 'builder':
-        entry = next(r for r in configs if r['address'] == 'google_cloud_run_v2_service.docs_worker')
+        worker_change = resource(mutant, worker)
+        env = worker_change['after']['template'][0]['containers'][0]['env']
+        idx = next(i for i, item in enumerate(env) if item['name'] == 'DOCS_BUILDER_URL')
+        worker_change['after_unknown']['template'][0]['containers'][0]['env'][idx]['value'] = True
+        entry = next(r for r in configs if r['address'] == 'google_cloud_run_v2_service.docs_worker_b')
         expression = entry['expressions']['template'][0]['containers'][0]['env'][0]['value']
     else:
         entry = next(r for r in configs if r['address'] == 'google_cloud_scheduler_job.docs_tick')
@@ -115,18 +123,24 @@ for kind, original, bad in (
         'value = google_cloud_run_v2_service.docs_builder_c[0].uri',
         'value = "https://evil.test/?x=${google_cloud_run_v2_service.docs_builder_c[0].uri}"')),
     ('uri', scheduler_source, scheduler_source.replace(
-        '${google_cloud_run_v2_service.docs_worker[0].uri}/tick',
-        '${google_cloud_run_v2_service.docs_worker[0].uri}/wrong')),
+        '${google_cloud_run_v2_service.docs_worker_b[0].uri}/tick',
+        '${google_cloud_run_v2_service.docs_worker_b[0].uri}/wrong')),
     ('audience', scheduler_source, scheduler_source.replace(
-        'audience              = google_cloud_run_v2_service.docs_worker[0].uri',
-        'audience              = "https://evil.test/?x=${google_cloud_run_v2_service.docs_worker[0].uri}"')),
+        'audience              = google_cloud_run_v2_service.docs_worker_b[0].uri',
+        'audience              = "https://evil.test/?x=${google_cloud_run_v2_service.docs_worker_b[0].uri}"')),
 ):
     assert bad != original and gate.docs_pipeline_source_valid(kind, original)
     assert not gate.docs_pipeline_source_valid(kind, bad), f'wrong literal {kind} expression accepted'
     assert not gate.docs_pipeline_source_valid(kind, '/*\n' + original + '\n*/'), f'commented {kind} expression accepted'
     actual = gate.docs_pipeline_source_valid
+    candidate = copy.deepcopy(fixture)
+    if kind == 'builder':
+        worker_change = resource(candidate, worker)
+        env = worker_change['after']['template'][0]['containers'][0]['env']
+        idx = next(i for i, item in enumerate(env) if item['name'] == 'DOCS_BUILDER_URL')
+        worker_change['after_unknown']['template'][0]['containers'][0]['env'][idx]['value'] = True
     with patch.object(gate, 'docs_pipeline_source_valid',
                       side_effect=lambda field: actual(field, bad if field == kind else (
                           builder_source if field == 'builder' else scheduler_source))):
-        assert check(fixture), f'changed {kind} source passed the real plan gate'
+        assert check(candidate), f'changed {kind} source passed the real plan gate'
 print('Redacted real plan accepted; identity, IAM, limits and target mutations rejected.')

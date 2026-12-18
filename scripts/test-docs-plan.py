@@ -189,7 +189,7 @@ run "mode" { command = plan }
             assert envs["DOCS_DIR"]["value"] == ("/docs-store" if pipeline == "on" else "/app/docs-store")
             assert ("DATABASE_URL" in envs) == on_demand
             assert container["resources"][0]["limits"]["memory"] == ("1Gi" if pipeline == "on" else "512Mi")
-            worker = resources["google_cloud_run_v2_service.docs_worker[0]"]["template"][0]["containers"][0]
+            worker = resources["google_cloud_run_v2_service.docs_worker_b[0]"]["template"][0]["containers"][0]
             assert next(e["value"] for e in worker["env"] if e["name"] == "DOCS_REQUESTS") == ("1" if on_demand else "0")
             assert resources["google_cloud_scheduler_job.docs_tick[0]"]["paused"] is False
     print("Dark, pipeline-on and on-demand Terraform fixtures pass.")

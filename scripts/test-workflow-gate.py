@@ -1166,6 +1166,17 @@ def scenarios_hold(text):
     return True
 
 require(scenarios_hold(workflow), "Docs and Try workflow failure isolation replay failed")
+# A dark pipeline may only create its worker after DB credential provisioning.
+scope_body = job_in(workflow, "apply")
+provision = scope_body.index("- name: Provision docs database credentials")
+apply_at = scope_body.index("- name: Apply checked plan")
+require(provision < apply_at and
+        "steps.docs_gate.outputs.pipeline != 'off'" in scope_body[provision:apply_at],
+        "Docs DB provisioning must precede dark pipeline apply")
+_, ran, outputs = replay_apply(scope_body, ("Provision docs database credentials",),
+                               docs_public="true", docs_pipeline="dark", docs_terraform="unchanged")
+require("Apply checked plan" not in ran and "Roll back unproved Docs" not in ran,
+        "failed Docs DB provisioning must stop apply without withdrawing public Docs")
 for old, new in (
     (" && (steps.docs_scope.outputs.terraform != 'unchanged' || steps.docs_public_deploy.outcome != 'skipped')", ""),
     ("steps.docs_scope.outputs.terraform != 'unchanged'", "steps.docs_scope.outputs.terraform == 'changed'"),

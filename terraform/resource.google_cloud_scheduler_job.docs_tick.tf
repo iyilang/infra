@@ -13,10 +13,10 @@ resource "google_cloud_scheduler_job" "docs_tick" {
   }
   http_target {
     http_method = "POST"
-    uri         = "${google_cloud_run_v2_service.docs_worker[0].uri}/tick"
+    uri         = "${google_cloud_run_v2_service.docs_worker_b[0].uri}/tick"
     oidc_token {
       service_account_email = data.google_service_account.docs_pipeline["iyi-docs-worker"].email
-      audience              = google_cloud_run_v2_service.docs_worker[0].uri
+      audience              = google_cloud_run_v2_service.docs_worker_b[0].uri
     }
   }
   depends_on = [

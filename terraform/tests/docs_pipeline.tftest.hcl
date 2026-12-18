@@ -50,12 +50,12 @@ run "pipeline_off_with_bootstrap" {
   }
   assert {
     condition = (
-      google_cloud_run_v2_service.docs_worker[0].template[0].execution_environment == "EXECUTION_ENVIRONMENT_GEN2" &&
-      google_cloud_run_v2_service.docs_worker[0].template[0].max_instance_request_concurrency == 2 &&
-      google_cloud_run_v2_service.docs_worker[0].template[0].timeout == "1800s" &&
-      google_cloud_run_v2_service.docs_worker[0].template[0].containers[0].startup_probe[0].http_get[0].path == "/health" &&
-      google_cloud_run_v2_service.docs_worker[0].scaling[0].max_instance_count == 1 &&
-      google_cloud_run_v2_service.docs_worker[0].invoker_iam_disabled == false
+      google_cloud_run_v2_service.docs_worker_b[0].template[0].execution_environment == "EXECUTION_ENVIRONMENT_GEN2" &&
+      google_cloud_run_v2_service.docs_worker_b[0].template[0].max_instance_request_concurrency == 2 &&
+      google_cloud_run_v2_service.docs_worker_b[0].template[0].timeout == "1800s" &&
+      google_cloud_run_v2_service.docs_worker_b[0].template[0].containers[0].startup_probe[0].http_get[0].path == "/health" &&
+      google_cloud_run_v2_service.docs_worker_b[0].scaling[0].max_instance_count == 1 &&
+      google_cloud_run_v2_service.docs_worker_b[0].invoker_iam_disabled == false
     )
     error_message = "The worker must enforce its request, instance and IAM limits."
   }

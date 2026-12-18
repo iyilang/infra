@@ -14,6 +14,7 @@ fetch_status() {
   [[ "$status" =~ ^[0-9]{3}$ ]] && (( $(wc -c <"$output") <= 65536 ))
 }
 fetch_status /health "$tmp/health" 30
+# shellcheck source=scripts/docs-auth-retry.sh
 source scripts/docs-auth-retry.sh
 docs_retry_first_403 iyi-docs-worker-b /health "$tmp/health" 30
 [[ "$status" == 200 ]] || { echo "Worker /health returned status $status." >&2; exit 1; }

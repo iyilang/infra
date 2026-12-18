@@ -7,11 +7,24 @@ token=${IYI_DOCS_BUILDER_TOKEN:?missing builder ID token}
 [[ "$token" =~ ^[A-Za-z0-9._-]+$ ]] || { echo 'Invalid builder token.' >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# `curl --fail` discards the body of an HTTP error, which is the only place the
+# builder reports why a probe failed. Keep the status and print a bounded,
+# printable-ASCII body instead.
 fetch() {
-  local method=$1 path=$2 output=$3
-  printf 'header = "Authorization: Bearer %s"\n' "$token" |
-    curl -q --fail --silent --show-error --connect-timeout 5 --max-time 1000 \
-      --config - --request "$method" --output "$output" "$origin$path"
+  local method=$1 path=$2 output=$3 code
+  : >"$output"
+  if ! code=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+      curl -q --silent --show-error --connect-timeout 5 --max-time 1000 \
+        --config - --request "$method" --output "$output" --write-out '%{http_code}' "$origin$path"); then
+    printf 'Builder %s transport failure (status %s).\n' "$path" "${code:-unavailable}" >&2
+    return 1
+  fi
+  if [[ ! "$code" =~ ^2[0-9][0-9]$ ]]; then
+    printf 'Builder %s returned status %s; body: ' "$path" "$code" >&2
+    LC_ALL=C head -c 4096 "$output" | LC_ALL=C tr -cd '\11\12\15\40-\176' >&2
+    printf '\n' >&2
+    return 1
+  fi
 }
 gcloud run services describe iyi-docs-builder-c --project=iyi-lang --region=us-central1 --format=json >"$tmp/service"
 revision=$(jq -er '.status.latestReadyRevisionName | select(type == "string" and test("^[a-zA-Z0-9-]+$"))' "$tmp/service")

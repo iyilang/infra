@@ -1,101 +1,250 @@
 #!/usr/bin/env python3
-"""Provision Docs login roles after the current catalog migration succeeds."""
+"""Provision Docs logins after the current catalog migration succeeds."""
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
+from urllib.error import HTTPError
 
-spec = importlib.util.spec_from_file_location("packs_credentials", Path(__file__).with_name("provision-packs-db.py"))
+spec = importlib.util.spec_from_file_location('packs_credentials', Path(__file__).with_name('provision-packs-db.py'))
 packs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(packs)
+spec = importlib.util.spec_from_file_location('sanitizer', Path(__file__).with_name('print-sanitized-log.py'))
+sanitizer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sanitizer)
+
+# Only generated values are retained for redaction, never written or logged.
+_private = []
+
+
+def clean(value):
+    if isinstance(value, bytes):
+        value = value[:8192].decode('utf-8', errors='replace')
+    value = str(value)[:8192]
+    for secret in _private:
+        if secret:
+            value = value.replace(secret, '[REDACTED]')
+    return sanitizer.sanitize(value).replace('\n', ' ')[:512]
+
+
+class DiagnosticError(RuntimeError):
+    pass
+
+
+@contextmanager
+def stage(label):
+    try:
+        yield
+    except DiagnosticError:
+        raise
+    except HTTPError as error:
+        try:
+            data = json.loads(error.read(8193))
+            message = data.get('error', {}).get('message', '')
+            if not isinstance(message, str):
+                message = ''
+        except (OSError, ValueError, TypeError, AttributeError):
+            message = ''
+        raise DiagnosticError(f'{label}: HTTP {error.code}: {clean(message) or "Google API request failed"}') from None
+    except subprocess.CalledProcessError as error:
+        detail = clean(error.stderr or b'')
+        raise DiagnosticError(f'{label}: gcloud exit {error.returncode}: {detail or "no diagnostic returned"}') from None
+    except RuntimeError as error:
+        if str(error) == 'Latest secret version is not enabled':
+            raise DiagnosticError(f'{label}: secret has versions, but latest is not ENABLED') from None
+        raise DiagnosticError(f'{label}: RuntimeError') from None
+    except Exception as error:
+        # Unexpected errors may contain request bodies; expose only their class.
+        raise DiagnosticError(f'{label}: {type(error).__name__}') from None
+
+
+def image_summary(value):
+    if not isinstance(value, str):
+        return 'missing'
+    digest = re.search(r'@sha256:([0-9a-f]{64})$', value)
+    if digest:
+        return 'sha256:' + digest.group(1)[:12]
+    # Only this repository's generated tags are echoed.
+    tag = re.search(r':([0-9a-f]{12}-[0-9a-f]{12})$', value)
+    if tag:
+        return 'tag:' + tag.group(1)
+    return 'tag:other' if re.search(r':[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$', value) else 'invalid'
+
+
+def metadata_value(value):
+    if isinstance(value, str) and re.fullmatch(r'[A-Z0-9_]{1,64}', value):
+        return value
+    return 'unknown'
+
+
+def execution_name(value):
+    return value if isinstance(value, str) and re.fullmatch(r'iyi-packs-catalog-[a-z0-9-]{1,80}', value) else 'unknown'
+
+
+def timestamp(value):
+    return value if isinstance(value, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(?:Z|[+-][0-9:]+)', value) else 'unknown'
+
+
+def catalog_job_image(job):
+    try:
+        images = [container['image'] for container in job['spec']['template']['spec']['template']['spec']['containers']]
+    except (KeyError, TypeError, AttributeError):
+        raise DiagnosticError('catalog job: missing or malformed container image') from None
+    if len(images) != 1 or not isinstance(images[0], str) or not images[0]:
+        raise DiagnosticError('catalog job: expected exactly one nonempty container image')
+    return images[0]
+
+
+def catalog_diagnostic(job, executions):
+    images = [catalog_job_image(job)]
+    if not isinstance(executions, list) or not executions:
+        raise DiagnosticError('catalog executions: no executions returned')
+    if any(not isinstance(e, dict) or not isinstance(e.get('metadata', {}).get('creationTimestamp'), str)
+           or not e['metadata']['creationTimestamp'] for e in executions):
+        raise DiagnosticError('catalog executions: missing creation timestamp')
+    recent = sorted(executions, key=lambda e: e['metadata']['creationTimestamp'], reverse=True)[:3]
+    for execution in recent:
+        meta = execution.get('metadata', {})
+        status = execution.get('status', {})
+        if not isinstance(meta, dict) or not isinstance(status, dict):
+            raise DiagnosticError('catalog executions: malformed execution metadata or status')
+        count = status.get('succeededCount')
+        print('Catalog execution: name=%s created=%s completed=%s succeeded=%s' % (
+            execution_name(meta.get('name')), timestamp(meta.get('creationTimestamp')),
+            timestamp(status.get('completionTime')), count if type(count) is int else 'unknown'))
+    latest = recent[0]
+    meta, status = latest.get('metadata', {}), latest.get('status', {})
+    if not isinstance(meta, dict) or not isinstance(status, dict):
+        raise DiagnosticError('catalog executions: malformed latest execution')
+    try:
+        actual = [container['image'] for container in latest['spec']['template']['spec']['containers']]
+    except (KeyError, TypeError, AttributeError):
+        raise DiagnosticError('catalog executions: latest execution has no valid container image') from None
+    observed = image_summary(actual[0]) if len(actual) == 1 else 'invalid'
+    expected = image_summary(images[0])
+    tasks = latest.get('spec', {}).get('taskCount')
+    succeeded = status.get('succeededCount')
+    failed = status.get('failedCount', 0)
+    print('Catalog latest: name=%s created=%s completed=%s tasks=%s succeeded=%s failed=%s job_image=%s execution_image=%s' % (
+        execution_name(meta.get('name')), timestamp(meta.get('creationTimestamp')),
+        timestamp(status.get('completionTime')), tasks if type(tasks) is int else 'unknown',
+        succeeded if type(succeeded) is int else 'unknown', failed if type(failed) is int else 'unknown', expected, observed))
+    if actual != images:
+        note = ('; tag-to-digest equivalence is unverified' if
+                observed.startswith('tag:') != expected.startswith('tag:') else '')
+        raise DiagnosticError('catalog execution image differs from current catalog job image' + note + '; no prior execution is substituted')
+    if not packs.successful_execution(latest):
+        raise DiagnosticError('catalog latest execution has not completed successfully for every task')
 
 
 def current_catalog_succeeded(job, executions):
-    """Require the latest execution, not an older success, to run the current image."""
     try:
-        images = [container["image"] for container in job["spec"]["template"]["spec"]["template"]["spec"]["containers"]]
-        if len(images) != 1 or not isinstance(images[0], str) or not images[0]:
-            return False
-        if not isinstance(executions, list) or not executions:
-            return False
-        if any(not isinstance(e.get("metadata", {}).get("creationTimestamp"), str)
-               or not e["metadata"]["creationTimestamp"] for e in executions):
-            return False
-        latest = max(executions, key=lambda e: e["metadata"]["creationTimestamp"])
-        actual = [container["image"] for container in latest["spec"]["template"]["spec"]["containers"]]
-        return actual == images and packs.successful_execution(latest)
-    except (KeyError, TypeError, ValueError, AttributeError):
+        catalog_diagnostic(job, executions)
+        return True
+    except (DiagnosticError, AttributeError, TypeError):
         return False
 
 
 def provision():
-    with open("deploy/docs.json", encoding="utf-8") as source:
-        config = json.load(source)
-    if isinstance(config, dict) and set(config) == {"public"}:
-        config = {"pipeline": "off", "on_demand": False, **config}
-    if (not isinstance(config, dict) or set(config) != {"public", "pipeline", "on_demand"}
-            or type(config["public"]) is not bool or type(config["on_demand"]) is not bool
-            or config["pipeline"] not in ("off", "dark", "on")
-            or (config["pipeline"] == "on" and not config["public"])
-            or (config["on_demand"] and config["pipeline"] != "on")):
-        raise ValueError("invalid Docs rollout flags")
-    if config["pipeline"] == "off":
-        print("Docs pipeline provisioning is disabled.")
+    with stage('read Docs rollout config'):
+        with open('deploy/docs.json', encoding='utf-8') as source:
+            config = json.load(source)
+    if isinstance(config, dict) and set(config) == {'public'}:
+        config = {'pipeline': 'off', 'on_demand': False, **config}
+    if (not isinstance(config, dict) or set(config) != {'public', 'pipeline', 'on_demand'}
+            or type(config['public']) is not bool or type(config['on_demand']) is not bool
+            or config['pipeline'] not in ('off', 'dark', 'on')
+            or (config['pipeline'] == 'on' and not config['public'])
+            or (config['on_demand'] and config['pipeline'] != 'on')):
+        raise DiagnosticError('Docs rollout config: invalid flags or sequence')
+    if config['pipeline'] == 'off':
+        print('Docs pipeline provisioning is disabled.')
         return
-    if os.environ.get("TF_VAR_docs_pipeline_ready") != "true":
-        raise ValueError("Docs pipeline bootstrap is not ready")
-    if packs.api("GET", f"/instances/{packs.INSTANCE}").get("state") != "RUNNABLE":
-        raise RuntimeError("Shared Cloud SQL instance is not runnable")
-    job = json.loads(packs.gcloud("run", "jobs", "describe", "iyi-packs-catalog", "--region", "us-central1", "--format=json"))
-    executions = json.loads(packs.gcloud("run", "jobs", "executions", "list", "--job", "iyi-packs-catalog", "--region", "us-central1", "--format=json"))
-    if not current_catalog_succeeded(job, executions):
-        raise RuntimeError("Latest catalog execution did not succeed with the current image")
-    users = packs.api("GET", f"/instances/{packs.INSTANCE}/users").get("items", [])
-    if not isinstance(users, list):
-        raise RuntimeError("Unexpected Cloud SQL user list")
-    provision_login(users, "docs_worker_login", "docs_worker", "iyi-docs-worker-database-url")
-    if config["on_demand"]:
-        provision_login(users, "docs_web_login", "docs_web", "iyi-docs-database-url")
+    if os.environ.get('TF_VAR_docs_pipeline_ready') != 'true':
+        raise DiagnosticError('Docs pipeline bootstrap is not ready')
+    with stage('read shared Cloud SQL instance'):
+        state = packs.api('GET', f'/instances/{packs.INSTANCE}').get('state')
+    if state != 'RUNNABLE':
+        raise DiagnosticError('Cloud SQL instance is not RUNNABLE; state=' + metadata_value(state))
+    with stage('read catalog job'):
+        job = json.loads(packs.gcloud('run', 'jobs', 'describe', 'iyi-packs-catalog', '--region', 'us-central1', '--format=json'))
+    with stage('read planned catalog image'):
+        images = json.loads(os.environ['TF_VAR_service_images'])
+        if not isinstance(images, dict) or not isinstance(images.get('iyi-packs-catalog'), str) or not images['iyi-packs-catalog']:
+            raise DiagnosticError('planned catalog image is missing or invalid')
+        planned = images['iyi-packs-catalog']
+        current = catalog_job_image(job)
+        if planned != current:
+            raise DiagnosticError('catalog job differs from this run: current=%s planned=%s; deploy and run the planned catalog image before provisioning' %
+                                  (image_summary(current), image_summary(planned)))
+    with stage('list catalog executions'):
+        executions = json.loads(packs.gcloud('run', 'jobs', 'executions', 'list', '--job', 'iyi-packs-catalog', '--region', 'us-central1', '--format=json'))
+    with stage('check latest catalog execution'):
+        catalog_diagnostic(job, executions)
+    with stage('list Cloud SQL users'):
+        users = packs.api('GET', f'/instances/{packs.INSTANCE}/users').get('items', [])
+    if not isinstance(users, list) or any(not isinstance(user, dict) for user in users):
+        raise DiagnosticError('Cloud SQL users: unexpected response shape')
+    provision_login(users, 'docs_worker_login', 'docs_worker', 'iyi-docs-worker-database-url')
+    if config['on_demand']:
+        provision_login(users, 'docs_web_login', 'docs_web', 'iyi-docs-database-url')
 
 
 def provision_login(users, name, role, secret):
-    matches = [u for u in users if u.get("name") == name]
-    if (len(matches) > 1 or (matches and
-            (matches[0].get("type", "BUILT_IN") != "BUILT_IN"
-             or matches[0].get("databaseRoles") != [role]))):
-        raise RuntimeError("Unexpected Cloud SQL user identity or role membership")
+    matches = [u for u in users if u.get('name') == name]
     exists = bool(matches)
-    version = packs.enabled_secret(secret)
+    print(f'{name}: login_exists={str(exists).lower()}')
+    with stage(f'{name}: check secret version'):
+        version = packs.enabled_secret(secret)
+    print(f'{name}: login_exists={str(exists).lower()} secret_has_versions={str(version).lower()} latest_enabled={str(version).lower()}')
+    if (len(matches) > 1 or (matches and
+            (matches[0].get('type', 'BUILT_IN') != 'BUILT_IN' or matches[0].get('databaseRoles') != [role]))):
+        raise DiagnosticError(f'{name}: duplicate login, non-built-in type, or unexpected role membership')
     if exists != version:
-        raise RuntimeError("Partial credential state; manual recovery required")
+        raise DiagnosticError(f'{name}: partial credential state; manual recovery required')
     if not exists:
-        # libpq ignores max_pool_size; psql requires a URL without that parameter.
         import secrets
         import string
         import time
         from urllib.parse import quote
-        password = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(40))
-        operation = packs.api("POST", f"/instances/{packs.INSTANCE}/users", {
-            "name": name, "password": password, "databaseRoles": [role]})
+        password = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(40))
+        _private.append(password)
+        with stage(f'{name}: create Cloud SQL login'):
+            operation = packs.api('POST', f'/instances/{packs.INSTANCE}/users', {
+                'name': name, 'password': password, 'databaseRoles': [role]})
         deadline = time.monotonic() + 300
         while time.monotonic() < deadline:
-            result = packs.api("GET", "/operations/" + quote(operation["name"], safe=""))
-            if result.get("status") == "DONE":
-                if result.get("error"):
-                    raise RuntimeError("Cloud SQL user operation failed")
+            with stage(f'{name}: read Cloud SQL operation'):
+                result = packs.api('GET', '/operations/' + quote(operation['name'], safe=''))
+            if result.get('status') == 'DONE':
+                if result.get('error'):
+                    error = result['error']
+                    entries = error.get('errors', []) if isinstance(error, dict) else []
+                    first = entries[0] if isinstance(entries, list) and entries and isinstance(entries[0], dict) else {}
+                    code = metadata_value(first.get('code'))
+                    message = first.get('message') if isinstance(first.get('message'), str) else ''
+                    raise DiagnosticError(f'{name}: Cloud SQL user operation failed code={code}: {clean(message) or "no diagnostic returned"}')
                 break
             time.sleep(3)
         else:
-            raise RuntimeError("Cloud SQL user operation timed out")
-        url = f"postgres://{name}:{password}@/packs?host=/cloudsql/{packs.PROJECT}:us-central1:{packs.INSTANCE}"
-        packs.gcloud("secrets", "versions", "add", secret, "--data-file=-", input_bytes=url.encode())
-    print(f"Docs {role} credential is present.")
+            raise DiagnosticError(f'{name}: Cloud SQL user operation timed out')
+        url = f'postgres://{name}:{password}@/packs?host=/cloudsql/{packs.PROJECT}:us-central1:{packs.INSTANCE}'
+        _private.append(url)
+        with stage(f'{name}: add secret version'):
+            packs.gcloud('secrets', 'versions', 'add', secret, '--data-file=-', input_bytes=url.encode())
+    print(f'Docs {role} credential is present.')
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     try:
         provision()
-    except Exception:
-        print("Docs credential provisioning failed; inspect catalog execution and credential state before retrying.", file=sys.stderr)
+    except DiagnosticError as error:
+        print('Docs credential provisioning failed: ' + clean(error), file=sys.stderr)
+        sys.exit(1)
+    except Exception as error:
+        print('Docs credential provisioning failed: unexpected ' + type(error).__name__, file=sys.stderr)
         sys.exit(1)

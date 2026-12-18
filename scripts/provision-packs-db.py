@@ -18,7 +18,7 @@ BASE = f"https://sqladmin.googleapis.com/sql/v1beta4/projects/{PROJECT}"
 def gcloud(*args, input_bytes=None):
     env = dict(os.environ, CLOUDSDK_CORE_DISABLE_FILE_LOGGING="true", CLOUDSDK_CORE_LOG_HTTP="false")
     return subprocess.run(["gcloud", *args, "--project=" + PROJECT, "--quiet"], input=input_bytes,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, env=env).stdout
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=env).stdout
 
 
 def api(method, path, body=None):

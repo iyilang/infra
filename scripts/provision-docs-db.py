@@ -133,19 +133,39 @@ def catalog_diagnostic(job, executions):
         execution_name(meta.get('name')), timestamp(meta.get('creationTimestamp')),
         timestamp(status.get('completionTime')), tasks if type(tasks) is int else 'unknown',
         succeeded if type(succeeded) is int else 'unknown', failed if type(failed) is int else 'unknown', expected, observed))
-    if actual != images:
-        note = ('; tag-to-digest equivalence is unverified' if
-                observed.startswith('tag:') != expected.startswith('tag:') else '')
-        raise DiagnosticError('catalog execution image differs from current catalog job image' + note + '; no prior execution is substituted')
     if not packs.successful_execution(latest):
         raise DiagnosticError('catalog latest execution has not completed successfully for every task')
+    if actual != images:
+        if len(actual) != 1:
+            raise DiagnosticError('catalog latest execution has unexpected container count')
+        try:
+            generation = job['metadata']['generation']
+            current_v2 = packs.cloud_run_job_v2('iyi-packs-catalog')
+            v2_generation = current_v2['generation']
+            containers = current_v2['template']['template']['containers']
+            if (type(generation) not in (int, str) or not str(generation).isdigit()
+                    or str(generation) != str(v2_generation)
+                    or not isinstance(containers, list) or len(containers) != 1
+                    or containers[0]['image'] != images[0]):
+                raise packs.ImageCheckError('job changed between v1 and v2 reads')
+            updated = current_v2['updateTime']
+            created = meta['creationTimestamp']
+            print('Catalog image comparison: job_updated=%s execution_created=%s job_image=%s execution_image=%s' % (
+                timestamp(updated), timestamp(created), expected, observed))
+            if packs.timestamp_ns(created) <= packs.timestamp_ns(updated):
+                raise packs.ImageCheckError('latest execution does not postdate job update')
+            packs.catalog_index_contains(images[0], actual[0])
+        except packs.ImageCheckError as error:
+            raise DiagnosticError('catalog execution image cannot be verified: ' + str(error)) from None
+        except (KeyError, IndexError, TypeError):
+            raise DiagnosticError('catalog job v2: missing or malformed update metadata') from None
 
 
 def current_catalog_succeeded(job, executions):
     try:
         catalog_diagnostic(job, executions)
         return True
-    except (DiagnosticError, AttributeError, TypeError):
+    except (DiagnosticError, AttributeError, TypeError, packs.ImageCheckError):
         return False
 
 

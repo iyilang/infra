@@ -5,12 +5,19 @@ token=${IYI_DOCS_WORKER_TOKEN:?missing worker ID token}
 [[ "$origin" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || { echo 'Invalid worker audience.' >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-fetch() {
+fetch_status() {
+  local path=$1 output=$2 max_seconds=$3
   [[ "$token" =~ ^[A-Za-z0-9._-]+$ ]] || { echo 'Invalid worker token.' >&2; return 1; }
-  printf 'header = "Authorization: Bearer %s"\n' "$token" |
-    curl -q --fail --silent --show-error --connect-timeout 5 --max-time 30 --config - --output "$2" "$origin$1"
+  status=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -q --silent --show-error --connect-timeout 5 --max-time "$max_seconds" --max-filesize 65536 \
+      --config - --output "$output" --write-out '%{http_code}' "$origin$path") || return 1
+  [[ "$status" =~ ^[0-9]{3}$ ]] && (( $(wc -c <"$output") <= 65536 ))
 }
-fetch /health "$tmp/health"
+fetch_status /health "$tmp/health" 30
+# shellcheck source=scripts/docs-auth-retry.sh
+source scripts/docs-auth-retry.sh
+docs_retry_first_403 iyi-docs-worker-b /health "$tmp/health" 30
+[[ "$status" == 200 ]] || { echo "Worker /health returned status $status." >&2; exit 1; }
 jq -e '.ok == true' "$tmp/health" >/dev/null
 timeout=${IYI_DOCS_SMOKE_TIMEOUT:-1200}
 if [[ ! "$timeout" =~ ^[0-9]+$ ]] || (( timeout < 1 || timeout > 1200 )); then
@@ -20,7 +27,13 @@ fi
 end=$((SECONDS + timeout))
 healthy=false
 while (( SECONDS < end )); do
-  if fetch /status "$tmp/status" && jq -e '
+  if ! fetch_status /status "$tmp/status" 30; then
+    status=unavailable
+  fi
+  if [[ "$status" == 403 ]]; then
+    echo 'Worker /status returned 403 after its initial authenticated request.' >&2
+    exit 1
+  elif [[ "$status" == 200 ]] && jq -e '
       .db.ok == true and .db.roles_ok == true and .fuse.ok == true
     ' "$tmp/status" >/dev/null; then
     healthy=true

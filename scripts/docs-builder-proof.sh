@@ -45,6 +45,9 @@ fail_health() {
   exit 1
 }
 fetch_status /live "$tmp/live" 10 || exit 1
+# shellcheck source=scripts/docs-auth-retry.sh
+source scripts/docs-auth-retry.sh
+docs_retry_first_403 iyi-docs-builder-c /live "$tmp/live" 10 || exit 1
 if [[ "$status" != 200 ]] || ! jq -es 'length == 1 and .[0] == {"ok":true}' "$tmp/live" >/dev/null; then
   fail_health /live "$tmp/live"
 fi

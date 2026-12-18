@@ -30,6 +30,19 @@ def worker_get(url, headers):
 with patch.dict(m.os.environ, {"IYI_DOCS_WORKER_TOKEN": "fresh.token"}), patch.object(m, "get", side_effect=worker_get):
     assert m.worker_status("https://worker.run.app")
 assert seen == ["Bearer fresh.token"], "the WIF action token must reach the worker request"
+with patch.dict(m.os.environ, {"IYI_DOCS_WORKER_TOKEN": "fresh.token",
+                              "IYI_DEPLOYER_SERVICE_ACCOUNT": "iyi-deployer@iyi-lang.iam.gserviceaccount.com"}), \
+     patch.object(m.docs_auth, "diagnose") as diagnostic, \
+     patch.object(m.time, "sleep"), \
+     patch.object(m, "get", side_effect=[(403, "denied"), (200, '{"builder":{"attested":true},"fuse":{"ok":true}}')]) as request:
+    assert m.worker_status("https://worker.run.app")
+    assert request.call_count == 2
+    diagnostic.assert_called_once()
+with patch.dict(m.os.environ, {"IYI_DOCS_WORKER_TOKEN": "fresh.token"}), \
+     patch.object(m.docs_auth, "diagnose") as diagnostic, patch.object(m, "get", return_value=(401, "unauthorized")) as request:
+    assert not m.worker_status("https://worker.run.app")
+    assert request.call_count == 1
+    diagnostic.assert_not_called()
 with patch.dict(m.os.environ, {"IYI_DOCS_WORKER_TOKEN": 'bad"\\ninjected'}), patch.object(m, "get", side_effect=worker_get):
     try:
         m.worker_status("https://worker.run.app")

@@ -55,7 +55,10 @@ def run(users=(), secret=False, on_demand=False):
     def api(method, path, body=None):
         events.append((method, path, body))
         if path.endswith("/users") and method == "GET":
-            return {"items": list(users)}
+            # Cloud SQL's list response omits roles; the detail endpoint has them.
+            return {"items": [{k: v for k, v in user.items() if k != "databaseRoles"} for user in users]}
+        if method == "GET" and "/users/" in path:
+            return next(user for user in users if user["name"] == path.rsplit("/", 1)[-1])
         if method == "POST":
             return {"name": "operation"}
         if path.startswith("/operations/"):
@@ -87,7 +90,13 @@ assert [(user["name"], user["databaseRoles"]) for user in created_users] == [
     ("docs_worker_login", ["docs_worker"]), ("docs_web_login", ["docs_web"])]
 assert any(event[0] == "gcloud" and event[1][:4] == ("secrets", "versions", "add", "iyi-docs-database-url") for event in both)
 existing = {"name": "docs_worker_login", "databaseRoles": ["docs_worker"]}
-assert not any(event[0] == "POST" for event in run([existing], True))
+replay = run([existing], True)
+assert not any(event[0] == "POST" or (event[0] == "gcloud" and event[1][:3] == ("secrets", "versions", "add")) for event in replay)
+assert any(event[0] == "GET" and event[1].endswith("/users/docs_worker_login") for event in replay)
+web_existing = {"name": "docs_web_login", "databaseRoles": ["docs_web"]}
+replay = run([existing, web_existing], True, on_demand=True)
+assert not any(event[0] == "POST" or (event[0] == "gcloud" and event[1][:3] == ("secrets", "versions", "add")) for event in replay)
+assert {event[1].rsplit("/", 1)[-1] for event in replay if event[0] == "GET" and "/users/" in event[1]} == {"docs_worker_login", "docs_web_login"}
 for users, version in (([existing], False), ([], True), ([{**existing, "databaseRoles": []}], True)):
     try:
         run(users, version)
@@ -95,6 +104,50 @@ for users, version in (([existing], False), ([], True), ([{**existing, "database
         pass
     else:
         raise AssertionError("unsafe credential state accepted")
+
+# The Cloud SQL list really omits role membership. Both existing login paths
+# must read their individual user and perform no secret or SQL mutation.
+for login, role, secret in (('docs_worker_login', 'docs_worker', 'iyi-docs-worker-database-url'),
+                            ('docs_web_login', 'docs_web', 'iyi-docs-database-url')):
+    listed = {'name': login, 'host': ''}
+    intended = {'name': login, 'host': '', 'databaseRoles': [role]}
+    with patch.object(m.packs, 'enabled_secret', return_value=True), \
+         patch.object(m.packs, 'api', return_value=intended) as api, \
+         patch.object(m.packs, 'gcloud', side_effect=AssertionError('unexpected secret write')):
+        m.provision_login([listed], login, role, secret)
+        api.assert_called_once_with('GET', '/instances/iyi-newsletter/users/' + login)
+
+    for matches, detail, version, phrase in (
+        ([listed, listed], intended, True, 'duplicate login'),
+        ([{**listed, 'type':'CLOUD_IAM_USER'}], intended, True, 'non-built-in'),
+        ([listed], {**intended, 'type':'CLOUD_IAM_SERVICE_ACCOUNT'}, True, 'non-built-in'),
+        ([listed], {**intended, 'databaseRoles':[]}, True, 'unexpected role'),
+        ([listed], {**intended, 'databaseRoles':[role, 'cloudsqlsuperuser']}, True, 'unexpected role'),
+        ([listed], {'name':login}, True, 'unexpected role'),
+        ([listed], {**intended, 'name':'different_user'}, True, 'unexpected role'),
+        ([listed], intended, False, 'partial credential state'),
+        ([], intended, True, 'partial credential state'),
+    ):
+        with patch.object(m.packs, 'enabled_secret', return_value=version), \
+             patch.object(m.packs, 'api', return_value=detail) as api, \
+             patch.object(m.packs, 'gcloud', side_effect=AssertionError('unexpected secret write')):
+            try:
+                m.provision_login(matches, login, role, secret)
+            except m.DiagnosticError as error:
+                assert phrase in str(error), str(error)
+                assert 'count=' in str(error) and 'types=' in str(error) and 'roles=' in str(error)
+            else:
+                raise AssertionError('unsafe user state accepted')
+            assert all(call.args[0] == 'GET' for call in api.call_args_list)
+    with patch.object(m.packs, 'enabled_secret', side_effect=RuntimeError('Latest secret version is not enabled')), \
+         patch.object(m.packs, 'api') as api:
+        try:
+            m.provision_login([listed], login, role, secret)
+        except m.DiagnosticError as error:
+            assert 'not ENABLED' in str(error)
+        else:
+            raise AssertionError('disabled secret version accepted')
+        api.assert_not_called()
 
 # A real mismatch between two digests is refused; a tag and digest are not
 # assumed equivalent without a registry lookup.

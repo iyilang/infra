@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from urllib.error import HTTPError
+from urllib.parse import quote
 
 spec = importlib.util.spec_from_file_location('packs_credentials', Path(__file__).with_name('provision-packs-db.py'))
 packs = importlib.util.module_from_spec(spec)
@@ -214,23 +215,50 @@ def provision():
         provision_login(users, 'docs_web_login', 'docs_web', 'iyi-docs-database-url')
 
 
+def login_observation(matches, detail=None):
+    def kind(user):
+        value = user.get('type', 'BUILT_IN') if isinstance(user, dict) else None
+        return value if isinstance(value, str) and re.fullmatch(r'[A-Z_]{1,40}', value) else '<invalid>'
+
+    types = ','.join(kind(user) for user in matches[:4]) or '<none>'
+    if len(matches) > 4:
+        types += ',...'
+    roles = detail.get('databaseRoles') if isinstance(detail, dict) else None
+    if not isinstance(roles, list):
+        role_text = '<missing>'
+    else:
+        values = [value if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_]{1,63}', value)
+                  else '<invalid>' for value in roles[:8]]
+        role_text = '[' + ','.join(values) + (',...' if len(roles) > 8 else '') + ']'
+    return f'count={len(matches)} types={types} roles={role_text}'
+
+
 def provision_login(users, name, role, secret):
     matches = [u for u in users if u.get('name') == name]
     exists = bool(matches)
-    print(f'{name}: login_exists={str(exists).lower()}')
+    print(f'{name}: login_exists={str(exists).lower()} {login_observation(matches)}')
     with stage(f'{name}: check secret version'):
         version = packs.enabled_secret(secret)
     print(f'{name}: login_exists={str(exists).lower()} secret_has_versions={str(version).lower()} latest_enabled={str(version).lower()}')
-    if (len(matches) > 1 or (matches and
-            (matches[0].get('type', 'BUILT_IN') != 'BUILT_IN' or matches[0].get('databaseRoles') != [role]))):
-        raise DiagnosticError(f'{name}: duplicate login, non-built-in type, or unexpected role membership')
+    if len(matches) > 1:
+        raise DiagnosticError(f'{name}: duplicate login; {login_observation(matches)}')
     if exists != version:
-        raise DiagnosticError(f'{name}: partial credential state; manual recovery required')
+        raise DiagnosticError(f'{name}: partial credential state; manual recovery required; {login_observation(matches)}')
+    if exists:
+        # Cloud SQL users.list omits databaseRoles, so read the individual user.
+        # A missing detail field is not evidence of an empty or safe role set.
+        with stage(f'{name}: read Cloud SQL user detail'):
+            detail = packs.api('GET', f'/instances/{packs.INSTANCE}/users/{quote(name, safe="")}')
+        if (not isinstance(detail, dict) or detail.get('name') != name
+                or matches[0].get('type', 'BUILT_IN') != 'BUILT_IN'
+                or detail.get('type', 'BUILT_IN') != 'BUILT_IN'
+                or detail.get('databaseRoles') != [role]):
+            raise DiagnosticError(f'{name}: non-built-in type or unexpected role membership; '
+                                  f'list_{login_observation(matches)} detail_{login_observation([detail], detail)}')
     if not exists:
         import secrets
         import string
         import time
-        from urllib.parse import quote
         password = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(40))
         _private.append(password)
         with stage(f'{name}: create Cloud SQL login'):

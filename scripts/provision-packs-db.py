@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Provision packs database users without storing credentials in Terraform state."""
+import datetime
+import hashlib
 import json
 import os
+import re
 import secrets
 import string
 import subprocess
 import sys
 import time
 import urllib.request
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 
 PROJECT = "iyi-lang"
@@ -28,6 +32,101 @@ def api(method, path, body=None):
         data=None if body is None else json.dumps(body).encode())
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.load(response)
+
+
+# Cloud Run resolves an image index to a platform manifest in its executions.
+# Never trust an unverified registry response or send this token to a redirect.
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class ImageCheckError(RuntimeError):
+    pass
+
+
+def _get_json(url, accept, max_bytes=1_048_576):
+    token = gcloud("auth", "print-access-token").decode("ascii").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._~+/=-]{1,8192}", token):
+        raise ImageCheckError("invalid access token response")
+    request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token, "Accept": accept})
+    try:
+        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=30) as response:
+            data = response.read(max_bytes + 1)
+    except HTTPError as error:
+        raise ImageCheckError("HTTP " + str(error.code)) from None
+    except (URLError, TimeoutError, OSError):
+        raise ImageCheckError("request failed") from None
+    if len(data) > max_bytes:
+        raise ImageCheckError("response exceeds size limit")
+    try:
+        parsed = json.loads(data)
+    except (ValueError, UnicodeDecodeError):
+        raise ImageCheckError("invalid JSON response") from None
+    return data, parsed
+
+
+def cloud_run_job_v2(name):
+    if name != "iyi-packs-catalog":
+        raise ImageCheckError("unexpected job")
+    url = f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/us-central1/jobs/{name}"
+    _, job = _get_json(url, "application/json")
+    return job
+
+
+def timestamp_ns(value):
+    if not isinstance(value, str):
+        raise ImageCheckError("missing timestamp")
+    match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)", value)
+    if not match:
+        raise ImageCheckError("invalid timestamp")
+    try:
+        instant = datetime.datetime.fromisoformat(match.group(1) + match.group(3).replace("Z", "+00:00"))
+        seconds = int(instant.timestamp())
+    except ValueError:
+        raise ImageCheckError("invalid timestamp") from None
+    return seconds * 1_000_000_000 + int((match.group(2) or "").ljust(9, "0"))
+
+
+def catalog_index_contains(job_image, execution_image):
+    pattern = r"(us-central1-docker\.pkg\.dev/" + re.escape(PROJECT) + r"/iyi/packs-catalog)@sha256:([0-9a-f]{64})"
+    job = re.fullmatch(pattern, job_image) if isinstance(job_image, str) else None
+    execution = re.fullmatch(pattern, execution_image) if isinstance(execution_image, str) else None
+    if not job or not execution or job.group(1) != execution.group(1):
+        raise ImageCheckError("images must be immutable digests of the catalog Artifact Registry image")
+    digest = "sha256:" + job.group(2)
+    url = "https://us-central1-docker.pkg.dev/v2/" + job.group(1).split("/", 1)[1] + "/manifests/" + digest
+    oci = "application/vnd.oci.image.index.v1+json"
+    docker = "application/vnd.docker.distribution.manifest.list.v2+json"
+    media = (oci, docker, "application/vnd.oci.image.manifest.v1+json",
+             "application/vnd.docker.distribution.manifest.v2+json")
+    data, index = _get_json(url, ", ".join(media))
+    if hashlib.sha256(data).hexdigest() != job.group(2):
+        raise ImageCheckError("manifest digest does not match job image")
+    if not isinstance(index, dict) or index.get("schemaVersion") != 2 or index.get("mediaType") not in (oci, docker):
+        raise ImageCheckError("job manifest is not an image index")
+    children = index.get("manifests")
+    if not isinstance(children, list) or not children or len(children) > 128:
+        raise ImageCheckError("image index has an invalid number of manifests")
+    matched = False
+    for child in children:
+        if not isinstance(child, dict):
+            raise ImageCheckError("malformed image index child")
+        platform = child.get("platform")
+        platform = platform if isinstance(platform, dict) else {}
+        os_name, architecture = platform.get("os"), platform.get("architecture")
+        child_digest = child.get("digest")
+        short = child_digest[:19] if isinstance(child_digest, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", child_digest) else "invalid"
+        os_label = os_name if isinstance(os_name, str) and re.fullmatch(r"[a-z0-9_-]{1,24}", os_name) else "unknown"
+        arch_label = architecture if isinstance(architecture, str) and re.fullmatch(r"[a-z0-9_-]{1,24}", architecture) else "unknown"
+        print(f"Catalog index child: digest={short} platform={os_label}/{arch_label}")
+        annotations = child.get("annotations", {})
+        if (os_name == "linux" and architecture == "amd64" and child_digest == "sha256:" + execution.group(2)
+                and child.get("mediaType") in media[2:] and isinstance(annotations, dict)
+                and annotations.get("vnd.docker.reference.type") != "attestation-manifest"):
+            matched = True
+    if not matched:
+        raise ImageCheckError("execution digest is not a linux/amd64 image index child")
 
 
 def enabled_secret(secret):

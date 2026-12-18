@@ -120,12 +120,12 @@ run_digest['spec']['template']['spec']['containers'][0]['image'] = digest_b
 ok, out, error = capture_catalog(job_digest, [run_digest])
 assert not ok and 'sha256:aaaaaaaaaaaa' in out and 'sha256:bbbbbbbbbbbb' in out
 assert 'iyi-packs-catalog-ab123' in out and 'completed=2026-12-16T00:00:01Z' in out
-assert 'tasks=1 succeeded=1 failed=0' in out and 'differs' in error
+assert 'tasks=1 succeeded=1 failed=0' in out and 'missing or malformed' in error
 run_digest['spec']['template']['spec']['containers'][0]['image'] = digest_a
 assert capture_catalog(job_digest, [run_digest])[0]
 run_digest['spec']['template']['spec']['containers'][0]['image'] = 'us-central1-docker.pkg.dev/iyi-lang/iyi/packs-catalog:release'
 ok, _, error = capture_catalog(job_digest, [run_digest])
-assert not ok and 'tag-to-digest equivalence is unverified' in error
+assert not ok and 'missing or malformed' in error
 run_digest['spec']['template']['spec']['containers'][0]['image'] = digest_a
 run_digest['status'] = {}
 ok, out, error = capture_catalog(job_digest, [run_digest])
@@ -237,4 +237,113 @@ newest['metadata']['creationTimestamp'] = '2026-12-16T00:01:00Z'
 newest['status'] = {}
 ok, out, error = capture_catalog(job_digest, [stale, newest])
 assert not ok and 'not completed' in error and 'created=2026-12-16T00:01:00Z' in out
+
+# An index is accepted only when its authenticated bytes hash to the job image,
+# the latest execution postdates the same job generation, and the execution
+# uses a linux/amd64 image manifest child, not a provenance attestation.
+import hashlib
+oci_index = 'application/vnd.oci.image.index.v1+json'
+oci_manifest = 'application/vnd.oci.image.manifest.v1+json'
+child = {'mediaType': oci_manifest, 'digest': 'sha256:' + 'b' * 64,
+         'platform': {'os': 'linux', 'architecture': 'amd64'}}
+attestation = {'mediaType': oci_manifest, 'digest': 'sha256:' + 'c' * 64,
+               'platform': {'os': 'unknown', 'architecture': 'unknown'},
+               'annotations': {'vnd.docker.reference.type': 'attestation-manifest'}}
+registry_root = 'us-central1-docker.pkg.dev/iyi-lang/iyi/packs-catalog@'
+
+def index_fixture(children, media_type=oci_index):
+    raw = json.dumps({'schemaVersion': 2, 'mediaType': media_type, 'manifests': children},
+                     separators=(',', ':')).encode()
+    return raw, registry_root + 'sha256:' + hashlib.sha256(raw).hexdigest()
+
+def compare_fixture(children, execution_digest, updated='2026-12-15T00:00:00Z',
+                    created='2026-12-16T00:00:00Z', media_type=oci_index):
+    raw, source = index_fixture(children, media_type)
+    j = copy.deepcopy(job_digest)
+    j['metadata'] = {'generation': 8}
+    j['spec']['template']['spec']['template']['spec']['containers'][0]['image'] = source
+    e = copy.deepcopy(execution)
+    e['metadata']['creationTimestamp'] = created
+    e['spec']['template']['spec']['containers'][0]['image'] = registry_root + execution_digest
+    v2 = {'generation': '8', 'updateTime': updated,
+          'template': {'template': {'containers': [{'image': source}]}}}
+    def registry(url, accept, max_bytes=1_048_576):
+        assert url.endswith('/v2/iyi-lang/iyi/packs-catalog/manifests/' + source.split('@')[1])
+        assert oci_index in accept and oci_manifest in accept
+        return raw, json.loads(raw)
+    with patch.object(m.packs, 'cloud_run_job_v2', return_value=v2), \
+         patch.object(m.packs, '_get_json', side_effect=registry):
+        return capture_catalog(j, [e])
+
+ok, out, error = compare_fixture([child, attestation], child['digest'])
+assert ok, error
+assert 'platform=linux/amd64' in out and 'platform=unknown/unknown' in out
+assert 'job_updated=2026-12-15T00:00:00Z' in out and 'execution_created=2026-12-16T00:00:00Z' in out
+assert not compare_fixture([child, attestation], 'sha256:' + 'd' * 64)[0]
+assert not compare_fixture([child], child['digest'], updated='2026-12-17T00:00:00Z')[0]
+assert not compare_fixture([child], child['digest'], updated='2026-12-16T00:00:00.000000001Z',
+                           created='2026-12-16T00:00:00.000000001Z')[0]
+assert not compare_fixture([attestation], attestation['digest'])[0]
+disguised_attestation = {**attestation, 'platform': {'os': 'linux', 'architecture': 'amd64'}}
+assert not compare_fixture([disguised_attestation], attestation['digest'])[0]
+assert not compare_fixture([child], child['digest'], media_type=oci_manifest)[0]
+assert not compare_fixture([child], child['digest'], updated='invalid')[0]
+
+# A matching single-image digest needs no registry lookup; a changed generation
+# between the two Cloud Run reads must never be accepted.
+single_job = copy.deepcopy(job_digest)
+single_run = copy.deepcopy(execution)
+single_run['spec']['template']['spec']['containers'][0]['image'] = digest_a
+with patch.object(m.packs, '_get_json', side_effect=AssertionError('unexpected registry access')):
+    assert capture_catalog(single_job, [single_run])[0]
+changed = copy.deepcopy(single_job)
+changed['metadata'] = {'generation': 8}
+single_run['spec']['template']['spec']['containers'][0]['image'] = digest_b
+with patch.object(m.packs, 'cloud_run_job_v2', return_value={'generation':'9', 'updateTime':'2026-12-15T00:00:00Z',
+        'template': {'template': {'containers': [{'image':digest_a}]}}}):
+    ok, _, error = capture_catalog(changed, [single_run])
+    assert not ok and 'changed between v1 and v2' in error
+
+# Registry refusals, oversized responses, digest substitutions, and wrong
+# repositories fail closed. No bearer or provider response body is printed.
+class FakeResponse:
+    def __init__(self, data): self.data = data
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def read(self, size): return self.data[:size]
+class FakeOpener:
+    def __init__(self, result): self.result = result
+    def open(self, request, timeout):
+        assert timeout == 30 and request.get_header('Authorization') == 'Bearer test-token'
+        if isinstance(self.result, Exception): raise self.result
+        return FakeResponse(self.result)
+raw_index, index_image = index_fixture([child, attestation])
+with patch.object(m.packs, 'gcloud', return_value=b'test-token'), \
+     patch.object(m.packs.urllib.request, 'build_opener', return_value=FakeOpener(raw_index)):
+    m.packs.catalog_index_contains(index_image, registry_root + child['digest'])
+for response in (HTTPError('https://example', 403, 'forbidden', {}, io.BytesIO(b'test-token')),
+                 HTTPError('https://example', 404, 'missing', {}, io.BytesIO(b'test-token')),
+                 b'x' * (1_048_576 + 1)):
+    with patch.object(m.packs, 'gcloud', return_value=b'test-token'), \
+         patch.object(m.packs.urllib.request, 'build_opener', return_value=FakeOpener(response)), \
+         patch.object(m.packs, 'cloud_run_job_v2', return_value={'generation':'8',
+             'updateTime':'2026-12-15T00:00:00Z',
+             'template': {'template': {'containers': [{'image':digest_a}]}}}):
+        ok, _, error = capture_catalog(changed, [single_run])
+        assert not ok and 'test-token' not in error
+        assert 'HTTP 403' in error or 'HTTP 404' in error or 'size limit' in error
+with patch.object(m.packs, '_get_json', return_value=(b'{}', {})):
+    try:
+        m.packs.catalog_index_contains(digest_a, digest_b)
+    except m.packs.ImageCheckError as error:
+        assert 'digest does not match' in str(error)
+    else:
+        raise AssertionError('manifest digest substitution accepted')
+try:
+    m.packs.catalog_index_contains(digest_a, digest_b.replace('/iyi/', '/other/'))
+except m.packs.ImageCheckError:
+    pass
+else:
+    raise AssertionError('cross-repository digest accepted')
+
 print('Docs diagnostics distinguish image, execution, API, gcloud and partial-state failures without leaking credentials.')

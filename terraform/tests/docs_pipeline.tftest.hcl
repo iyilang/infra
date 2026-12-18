@@ -43,6 +43,12 @@ run "pipeline_off_with_bootstrap" {
       google_cloud_run_v2_service.docs_builder_c[0].template[0].max_instance_request_concurrency == 1 &&
       google_cloud_run_v2_service.docs_builder_c[0].template[0].timeout == "1000s" &&
       google_cloud_run_v2_service.docs_builder_c[0].template[0].containers[0].startup_probe[0].http_get[0].path == "/live" &&
+      google_cloud_run_v2_service.docs_builder_c[0].template[0].containers[0].resources[0].cpu_idle == false &&
+      google_cloud_run_v2_service.docs_builder_c[0].template[0].containers[0].resources[0].startup_cpu_boost == true &&
+      google_cloud_run_v2_service.docs_builder_c[0].template[0].containers[0].resources[0].limits["cpu"] == "2" &&
+      google_cloud_run_v2_service.docs_builder_c[0].template[0].containers[0].resources[0].limits["memory"] == "4Gi" &&
+      length(google_cloud_run_v2_service.docs_builder_c[0].template[0].containers[0].resources[0].limits) == 2 &&
+      google_cloud_run_v2_service.docs_builder_c[0].scaling[0].min_instance_count == 0 &&
       google_cloud_run_v2_service.docs_builder_c[0].scaling[0].max_instance_count == 2 &&
       google_cloud_run_v2_service.docs_builder_c[0].invoker_iam_disabled == false
     )
@@ -54,6 +60,7 @@ run "pipeline_off_with_bootstrap" {
       google_cloud_run_v2_service.docs_worker_b[0].template[0].max_instance_request_concurrency == 2 &&
       google_cloud_run_v2_service.docs_worker_b[0].template[0].timeout == "1800s" &&
       google_cloud_run_v2_service.docs_worker_b[0].template[0].containers[0].startup_probe[0].http_get[0].path == "/health" &&
+      google_cloud_run_v2_service.docs_worker_b[0].template[0].containers[0].resources[0].cpu_idle == true &&
       google_cloud_run_v2_service.docs_worker_b[0].scaling[0].max_instance_count == 1 &&
       google_cloud_run_v2_service.docs_worker_b[0].invoker_iam_disabled == false
     )

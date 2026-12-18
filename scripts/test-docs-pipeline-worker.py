@@ -56,6 +56,8 @@ for mutation in (
     lambda v: v["template"][0].update(max_instance_request_concurrency=3),
     lambda v: v["template"][0]["containers"][0]["resources"][0]["limits"].update(cpu="2"),
     lambda v: v["template"][0]["containers"][0]["resources"][0].update(cpu_idle=False),
+    lambda v: v["template"][0]["containers"][0]["resources"][0].update(cpu_idle=None),
+    lambda v: v["template"][0]["containers"][0]["resources"][0].update(cpu_idle=1),
     lambda v: v["template"][0]["containers"][0]["startup_probe"][0]["http_get"][0].update(path="/"),
     lambda v: v["template"][0]["containers"][0]["volume_mounts"][1].update(mount_path="/other"),
     lambda v: v["template"][0]["volumes"][1]["gcs"][0].update(bucket="other"),

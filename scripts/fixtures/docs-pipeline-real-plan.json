@@ -80,7 +80,7 @@
                     "resources": [
                       {
                         "cpu_idle": {
-                          "constant_value": true
+                          "constant_value": false
                         },
                         "limits": {
                           "constant_value": {
@@ -606,7 +606,7 @@
                   "readiness_probe": [],
                   "resources": [
                     {
-                      "cpu_idle": true,
+                      "cpu_idle": false,
                       "limits": {
                         "cpu": "2",
                         "memory": "4Gi"

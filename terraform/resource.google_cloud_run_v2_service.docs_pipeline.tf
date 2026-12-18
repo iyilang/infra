@@ -39,7 +39,7 @@ resource "google_cloud_run_v2_service" "docs_builder_c" {
       }
       resources {
         limits            = { cpu = "2", memory = "4Gi" }
-        cpu_idle          = true
+        cpu_idle          = false
         startup_cpu_boost = true
       }
       volume_mounts {
@@ -129,12 +129,12 @@ resource "google_cloud_run_v2_service" "docs_worker_b" {
         cpu_idle = true
       }
       volume_mounts {
-        name       = "cloudsql"
-        mount_path = "/cloudsql"
-      }
-      volume_mounts {
         name       = "docs-store"
         mount_path = "/docs-store"
+      }
+      volume_mounts {
+        name       = "cloudsql"
+        mount_path = "/cloudsql"
       }
       startup_probe {
         initial_delay_seconds = 0
@@ -148,17 +148,17 @@ resource "google_cloud_run_v2_service" "docs_worker_b" {
       }
     }
     volumes {
-      name = "cloudsql"
-      cloud_sql_instance {
-        instances = ["${var.project_id}:${var.region}:iyi-newsletter"]
-      }
-    }
-    volumes {
       name = "docs-store"
       gcs {
         bucket        = data.google_storage_bucket.objects["docs"].name
         read_only     = true
         mount_options = ["metadata-cache-ttl-secs=10"]
+      }
+    }
+    volumes {
+      name = "cloudsql"
+      cloud_sql_instance {
+        instances = ["${var.project_id}:${var.region}:iyi-newsletter"]
       }
     }
   }

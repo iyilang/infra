@@ -31,7 +31,7 @@ def block(**values):
 def builder():
     container = {"image": image, "args": ["builder"], "ports": block(container_port=8080),
                  "env": [{"name": "DOCS_BUILD_DEADLINE", "value": "900"}],
-                 "resources": block(limits={"cpu": "2", "memory": "4Gi"}, cpu_idle=True, startup_cpu_boost=True),
+                 "resources": block(limits={"cpu": "2", "memory": "4Gi"}, cpu_idle=False, startup_cpu_boost=True),
                  "volume_mounts": [{"name": "scratch", "mount_path": "/scratch"}],
                  "startup_probe": block(period_seconds=1, failure_threshold=120, http_get=block(path="/live", port=8080))}
     return {"name": "iyi-docs-builder-c", "project": "iyi-lang", "location": "us-central1", "ingress": "INGRESS_TRAFFIC_ALL",
@@ -69,7 +69,9 @@ mutations = [
     lambda v: v["template"][0]["containers"][0].update(image="evil"),
     lambda v: v["template"][0]["containers"][0]["env"].append({"name": "DOCS_BUILDER_UNSAFE", "value": "1"}),
     lambda v: v["template"][0]["containers"][0]["resources"][0]["limits"].update(memory="8Gi"),
-    lambda v: v["template"][0]["containers"][0]["resources"][0].update(cpu_idle=False),
+    lambda v: v["template"][0]["containers"][0]["resources"][0].update(cpu_idle=True),
+    lambda v: v["template"][0]["containers"][0]["resources"][0].update(cpu_idle=None),
+    lambda v: v["template"][0]["containers"][0]["resources"][0].update(cpu_idle=0),
     lambda v: v["template"][0]["containers"][0]["resources"][0].update(startup_cpu_boost=False),
     lambda v: v["template"][0]["containers"][0]["volume_mounts"][0].update(mount_path="/tmp"),
     lambda v: v["template"][0]["volumes"][0]["empty_dir"][0].update(medium="DISK"),

@@ -51,15 +51,18 @@ The existing Firebase admin service account holds project-wide token-creator per
 
 ## Documentation pipeline
 
-The proposed builder runs at most two instances, each with 2 vCPU and 4 GiB.
-The worker runs at most one instance with 1 vCPU and 2 GiB. Both scale to zero
-and use request-based billing. The worker's daily builder budgets are 28,800
-seconds total, 14,400 seconds for requests, and 7,200 seconds per owner. Those
-limits apply to builder time, not to a monetary charge or every component.
+The builder runs at most two instances, each with 2 vCPU and 4 GiB. It scales
+to zero, but CPU is allocated and instance-based billing applies for each
+instance's lifetime, including startup and idle time. An instance can remain
+idle for about 15 minutes after its last request. The worker runs at most
+one instance with 1 vCPU and 2 GiB, scales to zero, and uses request-based
+billing. Its daily builder budgets are 28,800 seconds total, 14,400 seconds for
+requests, and 7,200 seconds per owner. Those limits apply to builder time, not
+to a monetary charge or every component.
 
-The design's unverified list-price estimate is about $63 per month if the total
-builder budget is exhausted daily, plus storage and other charges. This is not
-observed billing. The existing budget alert remains in place.
+Actual cost depends on instance lifetimes, requests, storage, and other charges.
+No production billing estimate has been verified. The existing budget alert
+remains in place.
 
 ## Packs catalog
 

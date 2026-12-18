@@ -23,6 +23,7 @@ for candidate, mode, expected in (
     (forget, 'off', 'changed'),
     (plan(row('google_cloud_run_v2_service.docs_builder_staged[0]', ['create'])), 'off', 'unchanged'),
     (plan(row('google_cloud_run_v2_service.docs_builder_c[0]', ['create'])), 'dark', 'unchanged'),
+    (plan(row('google_cloud_run_v2_service.docs_builder_c[0]', ['update'])), 'dark', 'unchanged'),
     (plan(row('google_cloud_run_v2_service.docs_builder_c[0]', ['create']),
           row('google_cloud_run_v2_service.docs_builder_staged[0]', ['forget']),
           row('google_cloud_run_v2_service.docs_worker_b[0]', ['create']),

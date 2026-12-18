@@ -1042,7 +1042,7 @@ def docs_pipeline_service_errors(resource, change, after, image, on_demand):
             raise ValueError("container image or command")
         resources = single_block(container.get("resources"))
         if (resources.get("limits") != ({"cpu": "2", "memory": "4Gi"} if builder else {"cpu": "1", "memory": "2Gi"}) or
-                resources.get("cpu_idle") is not True or
+                resources.get("cpu_idle") is not (False if builder else True) or
                 (builder and resources.get("startup_cpu_boost") is not True)):
             raise ValueError("container resources")
         probe = single_block(container.get("startup_probe"))

@@ -55,7 +55,7 @@
   },
   "docs-pipeline": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "8907327b740c7033c9a2bd5ea7369bfb86ea52d8",
+    "commit": "d79d3ace5b2a1c21ed6b62d08d55fdffd2d54051",
     "context": ".",
     "dockerfile": "docker/docs-pipeline.Dockerfile"
   }

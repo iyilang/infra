@@ -17,12 +17,12 @@ variables {
   }
 }
 
-# The committed rollout is dark: without the bootstrap-ready flag the rollout is invalid,
-# so a pipeline can never be planned from an unbootstrapped project.
+# Public Docs need their bootstrapped accounts whatever the pipeline rollout state is, so the
+# check does not depend on which rollout state is committed.
 run "requires_bootstrap" {
   command = plan
   variables {
-    docs_pipeline_ready = false
+    docs_accounts_ready = false
   }
   expect_failures = [var.docs_accounts_ready]
 }

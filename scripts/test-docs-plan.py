@@ -32,6 +32,8 @@ shutil.copyfile(ROOT / "terraform/.terraform.lock.hcl", fixture_root / "terrafor
 shutil.copytree(ROOT / "terraform/tests", fixture_root / "terraform/tests")
 for source in (ROOT / "deploy").glob("*.json"):
     shutil.copyfile(source, fixture_root / "deploy" / source.name)
+# This fixture tests the baked-store service, independently of the current rollout.
+(fixture_root / "deploy/docs.json").write_text(json.dumps({"public": True, "pipeline": "off", "on_demand": False}), encoding="utf-8")
 (fixture_root / "deploy/packs.json").write_text(json.dumps({"database_provision": False, "database_ready": False, "catalog_paused": False}), encoding="utf-8")
 fixture_env = os.environ | {"TF_DATA_DIR": str(ROOT / "terraform/.terraform")}
 
@@ -65,11 +67,10 @@ plan["planned_values"] = {"root_module": {"resources": [
     for change in changes
 ]}}
 image = "us-central1-docker.pkg.dev/iyi-lang/iyi/docs:000000000000-000000000000"
-current_public = json.loads((ROOT / "deploy/docs.json").read_text(encoding="utf-8"))["public"]
 actual_service = next(c for c in changes if c["address"] == 'google_cloud_run_v2_service.services["iyi-docs"]')
-assert actual_service["change"]["after"]["invoker_iam_disabled"] is current_public
-assert gate.check(plan, docs_public=current_public, docs_image=image) == [], gate.check(
-    plan, docs_public=current_public, docs_image=image)
+assert actual_service["change"]["after"]["invoker_iam_disabled"] is True
+assert gate.check(plan, docs_public=True, docs_image=image) == [], gate.check(
+    plan, docs_public=True, docs_image=image)
 
 private = copy.deepcopy(plan)
 public = copy.deepcopy(plan)
@@ -95,7 +96,7 @@ missing["planned_values"]["root_module"]["resources"] = [
     if resource["address"] != 'google_firebase_hosting_custom_domain.sites["iyi-docs"]'
 ]
 assert gate.check(missing, docs_public=True, docs_image=image), "a missing selected domain must be rejected"
-print("The committed Docs Terraform plan and both invoker modes pass; unsafe mutations fail.")
+print("The baked-store Docs Terraform fixture and both invoker modes pass; unsafe mutations fail.")
 print("Docs creates: " + ", ".join(sorted(docs_creates)))
 print("Other mock creates: " + (", ".join(sorted(creates - docs_creates)) or "none"))
 
@@ -147,7 +148,7 @@ def test_private_domain_readiness():
 
 
 def test_pipeline_rollout_modes():
-    # Keep the deploy selection off while checking the future dark and on flips.
+    # Exercise each rollout using an explicit, isolated Terraform fixture.
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         tf = root / "terraform"
@@ -170,7 +171,17 @@ variables {
     iyi-docs-worker = "example.test/pipeline:test"
   }
 }
-run "mode" { command = plan }
+run "mode" {
+  command = plan
+  override_data {
+    target = data.google_service_account.runtime["iyi-docs"]
+    values = { email = "iyi-docs@iyi-lang.iam.gserviceaccount.com" }
+  }
+  override_data {
+    target = data.google_storage_bucket.objects["docs"]
+    values = { name = "iyi-iyi-lang-docs-objects" }
+  }
+}
 ''', encoding="utf-8")
         env = os.environ | {"TF_DATA_DIR": str(ROOT / "terraform/.terraform")}
         for pipeline, on_demand in (("dark", False), ("on", False), ("on", True)):
@@ -189,6 +200,17 @@ run "mode" { command = plan }
             assert envs["DOCS_DIR"]["value"] == ("/docs-store" if pipeline == "on" else "/app/docs-store")
             assert ("DATABASE_URL" in envs) == on_demand
             assert container["resources"][0]["limits"]["memory"] == ("1Gi" if pipeline == "on" else "512Mi")
+            if pipeline == "on":
+                store = next(v for v in service["volumes"] if v["name"] == "docs-store")
+                assert store["gcs"][0]["bucket"] == "iyi-iyi-lang-docs-objects"
+                assert store["gcs"][0]["read_only"] is True
+                assert store["gcs"][0]["mount_options"] == ["metadata-cache-ttl-secs=10"]
+                assert any(m["name"] == "docs-store" and m["mount_path"] == "/docs-store"
+                           for m in container["volume_mounts"])
+                assert service["execution_environment"] == "EXECUTION_ENVIRONMENT_GEN2"
+                assert container["startup_probe"][0]["http_get"][0]["path"] == "/health"
+            else:
+                assert not service.get("volumes") and not container.get("volume_mounts")
             worker = resources["google_cloud_run_v2_service.docs_worker_b[0]"]["template"][0]["containers"][0]
             assert next(e["value"] for e in worker["env"] if e["name"] == "DOCS_REQUESTS") == ("1" if on_demand else "0")
             assert resources["google_cloud_scheduler_job.docs_tick[0]"]["paused"] is False

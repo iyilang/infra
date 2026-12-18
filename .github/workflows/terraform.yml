@@ -88,6 +88,7 @@ jobs:
           python3 scripts/test-docs-worker-smoke.py
           python3 scripts/test-docs-store-proof.py
           python3 scripts/test-docs-catalog-coverage.py
+          python3 scripts/test-docs-public-smoke.py
           python3 scripts/test-docs-activation.py
           python3 scripts/test-docs-on-demand-smoke.py
           python3 scripts/test-docs-store-mirror.py

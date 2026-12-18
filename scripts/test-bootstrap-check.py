@@ -55,7 +55,7 @@ def build_fixture():
     assert matching == [{"role": "roles/storage.objectUser",
                          "members": ["serviceAccount:iyi-sum-sequencer@iyi-lang.iam.gserviceaccount.com"],
                          "condition": {"expression": expected}}], matching
-    for permission in ("run.jobs.run", "run.executions.get", "run.executions.list",
+    for permission in ("run.jobs.run", "run.executions.get", "run.executions.list", "cloudsql.users.get",
                        *(f"cloudscheduler.jobs.{verb}" for verb in ("create", "get", "list", "update", "pause", "enable")),
                        *(f"monitoring.{kind}.{verb}" for kind in ("alertPolicies", "uptimeCheckConfigs", "notificationChannels")
                          for verb in ("create", "get", "list", "update"))):

@@ -54,6 +54,7 @@ if public and auth:
 if mutant == "tls-invalid" and not ({"-k", "--insecure"} & set(args)):
     sys.exit(60)
 generation, export, record = os.environ["GENERATION"], os.environ["EXPORT"], os.environ["RECORD"]
+pipeline = os.environ.get("TEST_PIPELINE", "dark")
 store = {"/current": "index/" + generation + ".json " + "d" * 64 + "\\n",
          "/index/" + generation + ".json": '{"generation":"' + generation + '","schema":1}',
          "/" + export: '{"compiler":"0.22.0","package":"std","modules":[]}',
@@ -88,9 +89,12 @@ elif path == "/robots.txt":
     if mutant == "robots-wrong-sitemap": body = body.replace("https://docs.iyi.dev/", "https://elsewhere.example/")
 elif path == "/sitemap.xml":
     headers["Content-Type"] = "application/xml; charset=utf-8"
+    paths = ("/", "/std", "/browse", "/packages", "/std/json")
+    if pipeline == "on": paths += ("/github.com/iyilang/db",)
     body = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(
-        '<url><loc>https://docs.iyi.dev' + item + '</loc></url>'
-        for item in ("/", "/std", "/browse", "/packages", "/std/json")) + '</urlset>'
+        '<url><loc>https://docs.iyi.dev' + item + '</loc></url>' for item in paths) + '</urlset>'
+    if mutant == "sitemap-extra-wrong-host":
+        body = body.replace('</urlset>', '<url><loc>https://evil.example/pkg</loc></url></urlset>')
     if mutant == "sitemap-missing-page": body = body.replace("<url><loc>https://docs.iyi.dev/std/json</loc></url>", "")
     if mutant == "sitemap-wrong-host": body = body.replace("https://docs.iyi.dev/std/json", "https://elsewhere.example/std/json")
     if mutant == "sitemap-invalid": body = "not xml"
@@ -102,16 +106,21 @@ elif path == "/std":
     if mutant == "csp": headers["Content-Security-Policy"] = csp + "; script-src *"
     if mutant == "nosniff": headers.pop("X-Content-Type-Options")
 elif path == "/browse":
-    body = '<h1 class="docs-type-name">Browse documentation</h1> No community packages are documented here yet.'
+    body = ('<h1 class="docs-type-name">Browse documentation</h1> ' +
+            ('<a class="package-name" href="/github.com/iyilang/db">db</a>' if pipeline == "on" and mutant != "empty-index-consistent"
+             else 'No community packages are documented here yet.'))
     if mutant == "browse-status": status = 404
     if mutant == "browse-type": headers["Content-Type"] = "text/plain"
     if mutant == "browse-heading": body = "No community packages are documented here yet."
     if mutant == "browse-empty": body = '<h1 class="docs-type-name">Browse documentation</h1>'
+    if mutant == "browse-nonempty": body = '<h1 class="docs-type-name">Browse documentation</h1><a class="package-name" href="/github.com/iyilang/db">db</a>'
 elif path == "/packages":
-    body = "No community packages are documented here yet."
+    body = ('<a class="package-name" href="/github.com/iyilang/db">db</a>' if pipeline == "on" and mutant != "empty-index-consistent"
+            else "No community packages are documented here yet.")
     if mutant == "packages-status": status = 404
     if mutant == "packages-type": headers["Content-Type"] = "text/plain"
     if mutant == "packages-empty": body = "Packages"
+    if mutant == "packages-nonempty": body = '<a class="package-name" href="/github.com/iyilang/db">db</a>'
 elif path == "/search":
     body = '<h1 class="docs-type-name">Search documentation</h1><a href="/std/json">std/json</a>'
     if urlsplit(url).query != "q=json": status = 400
@@ -141,10 +150,18 @@ elif path == "/std/-/exports.json":
                and not (mutant == "index-unlisted-record" and p == record)]
     if mutant == "index-duplicate-export-not-record": objects = [export, export]
     if mutant == "index-duplicate-record-not-export": objects = [record, record]
-    index = {"generation": "nightly" if mutant == "index-generation" else generation,
+    index = {"generation": "nightly" if mutant == "index-generation" else ("../escape" if mutant == "index-unsafe-generation" else generation),
              "compiler": {"version": "0.21.0" if mutant == "index-compiler" else "0.22.0"},
              "std": {"modules": modules, "exports": {"std/json": mapped_export}},
              "objects": [{"path": p} for p in objects]}
+    if pipeline == "on":
+        index["modules"] = [] if mutant in ("index-community-missing", "empty-index-consistent") else [
+            {"module": "github.com/iyilang/app", "kind": "application", "listed": True, "versions": [{"tag": "v1.0.0"}]},
+            {"module": "github.com/iyilang/hidden", "listed": False, "versions": [{"tag": "v1.0.0"}]},
+            {"module": "github.com/iyilang/db", "listed": True, "versions": [{"tag": "v1.0.0"}]}]
+        if mutant == "index-applications-only": index["modules"] = index["modules"][:2]
+        if mutant == "index-community-untagged": index["modules"][-1]["versions"] = []
+        if mutant == "index-community-invalid": index["modules"] = None
     body = "not-json" if mutant == "index-json" else json.dumps(index)
 elif path == "/chrome/fonts.css":
     headers["Content-Type"] = "text/css; charset=utf-8" if mutant != "css-type" else "text/html"
@@ -251,9 +268,20 @@ echo domain-test-token
         "GITHUB_RUN_ID": "1234",
     }
 
+    workspace = tmp / "workspace"
+    workspace.mkdir()
+    (workspace / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+    (workspace / "deploy").mkdir()
+    (workspace / "deploy/custom-domains.json").write_bytes((ROOT / "deploy/custom-domains.json").read_bytes())
+
     def run(script=PROOF, **overrides):
         calls.write_text("", encoding="utf-8")
-        result = subprocess.run(["bash", str(script)], cwd=ROOT, env=env | overrides,
+        pipeline = overrides.get("TEST_PIPELINE", "dark")
+        public = pipeline == "on" or overrides.get("IYI_DOCS_PROOF_MODE", "private") == "public"
+        (workspace / "deploy/docs.json").write_text(json.dumps({"public": public, "pipeline": pipeline, "on_demand": False}))
+        if pipeline == "on" and "GENERATION" not in overrides:
+            overrides["GENERATION"] = "20261218T161517Z-af6ed1298c4f"
+        result = subprocess.run(["bash", str(script)], cwd=workspace, env=env | overrides,
                                 capture_output=True, text=True)
         return result, [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
 
@@ -311,6 +339,33 @@ echo domain-test-token
     for check in (check_safe_diagnostics, check_no_space_cache_headers,
                   check_cached_store_paths, check_404_failure_diagnostics):
         check()
+
+    # Public checks must use the committed rollout, and neither mode may
+    # accept the other mode's listing shape or a missing std category.
+    for pipeline in ("off", "dark", "on"):
+        result, _ = run(**public_options, TEST_PIPELINE=pipeline)
+        assert result.returncode == 0, (pipeline, result.stderr)
+    result, _ = run(**public_options, TEST_PIPELINE="on", MUTANT="index-generation")
+    assert result.returncode == 0, "an arbitrary safe store generation must not be mistaken for a baked-only identifier"
+    result, _ = run(**public_options, TEST_PIPELINE="on", GENERATION="a")
+    assert result.returncode == 0, "a short safe generation must not match ordinary 404 prose"
+    result, _ = run(**public_options, TEST_PIPELINE="on", GENERATION="a", MUTANT="everywhere-pointer")
+    assert result.returncode != 0, "a leaked store pointer must be rejected even for a short generation"
+    result, _ = run(**public_options, TEST_PIPELINE="on", MUTANT="index-community-untagged")
+    assert result.returncode == 0, "listed packages without tags must render without being called missing"
+    result, _ = run(**public_options, TEST_PIPELINE="on", MUTANT="empty-index-consistent")
+    assert result.returncode == 0, "a pinned empty generation must retain its honest empty state"
+    result, _ = run(**public_options, TEST_PIPELINE="off", MUTANT="index-generation")
+    assert result.returncode != 0, "legacy mode must retain its baked-generation restriction"
+    for pipeline, mutant in (("on", "std-groups"), ("on", "std-category"),
+                             ("on", "browse-empty"), ("on", "packages-empty"),
+                             ("on", "index-community-missing"), ("on", "index-applications-only"), ("on", "index-community-invalid"),
+                             ("on", "index-unsafe-generation"), ("on", "sitemap-extra-wrong-host"),
+                             ("off", "browse-nonempty"), ("dark", "packages-nonempty")):
+        result, _ = run(**public_options, TEST_PIPELINE=pipeline, MUTANT=mutant)
+        assert result.returncode != 0, (pipeline, mutant)
+    result, requests = run(**public_options, TEST_PIPELINE="invalid")
+    assert result.returncode != 0 and not requests, "invalid rollout must fail before any requests"
 
     result, log = run(**public_options)
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -442,9 +497,8 @@ echo domain-test-token
     result, log = run()
     assert result.returncode == 0, (result.stdout, result.stderr)
     paths = [entry["url"].split(".app", 1)[1].split("?", 1)[0] for entry in log]
-    assert paths[:10] == ["/health", "/std", "/browse", "/packages", "/search", "/std/json",
-                          "/std/json/-/index.md", "/std/json/-/exports.json", "/chrome/fonts.css",
-                          "/std/-/exports.json"], paths
+    assert paths[:10] == ["/health", "/std", "/std/-/exports.json", "/browse", "/packages", "/search",
+                          "/std/json", "/std/json/-/index.md", "/std/json/-/exports.json", "/chrome/fonts.css"], paths
     assert re.fullmatch(r"/docs-proof-[0-9a-f]{32}", paths[10]), paths
     assert paths[11:] == [*("/" + p for p in STORE), "/health"], paths
     assert all(entry["auth"] for entry in log[:-1]) and not log[-1]["auth"], log

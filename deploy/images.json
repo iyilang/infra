@@ -7,7 +7,7 @@
   },
   "newsletter": {
     "source": "https://github.com/iyilang/newsletter.git",
-    "commit": "f7724627a9a6be283d67bf908ada280df80b027f",
+    "commit": "cb95dcfd8c47fba7a80c79c9109e6e29ce62456e",
     "context": ".",
     "dockerfile": "Dockerfile"
   },
@@ -19,19 +19,19 @@
   },
   "packs": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "8907327b740c7033c9a2bd5ea7369bfb86ea52d8",
+    "commit": "7c2e98f346830701539e986a2c84f06722aa77ba",
     "context": ".",
     "dockerfile": "infra:images/packs/Dockerfile"
   },
   "docs": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "8907327b740c7033c9a2bd5ea7369bfb86ea52d8",
+    "commit": "7c2e98f346830701539e986a2c84f06722aa77ba",
     "context": ".",
     "dockerfile": "infra:images/docs/Dockerfile"
   },
   "try": {
     "source": "https://github.com/iyilang/try.git",
-    "commit": "f02dc9a7b1c35837c8a997cedb741cd01b51c74b",
+    "commit": "dc6257efba82a489810b9a328fd6b0da9ad31cfe",
     "context": ".",
     "dockerfile": "Dockerfile"
   },
@@ -43,19 +43,19 @@
   },
   "guides": {
     "source": "https://github.com/iyilang/guides.git",
-    "commit": "4ba7997b0d6471be777744e7ab1b4eaa00e01009",
+    "commit": "08c1760df966f53dc47fd24bb8e57deebb37ef5e",
     "context": ".",
     "dockerfile": "Dockerfile"
   },
   "packs-catalog": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "8907327b740c7033c9a2bd5ea7369bfb86ea52d8",
+    "commit": "7c2e98f346830701539e986a2c84f06722aa77ba",
     "context": ".",
     "dockerfile": "infra:images/packs-catalog/Dockerfile"
   },
   "docs-pipeline": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "c91eb5fb3db71f1d3adebdf30465dbb29703d886",
+    "commit": "7c2e98f346830701539e986a2c84f06722aa77ba",
     "context": ".",
     "dockerfile": "docker/docs-pipeline.Dockerfile"
   }

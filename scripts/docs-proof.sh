@@ -4,6 +4,18 @@ set -euo pipefail
 [[ "${TF_VAR_docs_accounts_ready:-false}" == true ]] || { echo 'Docs accounts are not ready.' >&2; exit 1; }
 jq -e '.["iyi-docs"] | type == "string" and test("[^[:space:]]")' \
   <<<"${TF_VAR_service_images:?missing service images}" >/dev/null || { echo 'Docs image is missing.' >&2; exit 1; }
+pipeline=$(jq -ers '
+  if length != 1 or (.[0] | type) != "object" then error("invalid rollout")
+  else .[0] |
+    if keys == ["public"] and (.public | type) == "boolean" then "off"
+    elif keys == ["on_demand", "pipeline", "public"] and
+         (.public | type) == "boolean" and (.on_demand | type) == "boolean" and
+         (.pipeline == "off" or .pipeline == "dark" or .pipeline == "on") and
+         (.pipeline != "on" or .public == true) and
+         (.on_demand == false or .pipeline == "on")
+    then .pipeline else error("invalid rollout") end
+  end
+' deploy/docs.json) || { echo 'Invalid Docs rollout configuration.' >&2; exit 1; }
 mode=${IYI_DOCS_PROOF_MODE:-private}
 origin=${IYI_DOCS_PROOF_URL:?missing Docs proof audience}
 [[ "$origin" =~ ^https://[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.run\.app$ ]] || {
@@ -260,14 +272,61 @@ grep -Fq '<h1 class="docs-type-name">Standard library</h1>' "$tmp/body" || fail 
 grep -Fq 'in 17 groups' "$tmp/body" || fail 'Docs standard library index is missing its groups.'
 grep -Fq 'Text and strings' "$tmp/body" || fail 'Docs standard library index is missing its categories.'
 
+# Derive the real object paths and an on-mode catalog example from the index.
+fetch /std/-/exports.json 200
+content_type /std/-/exports.json application/json
+store=$(jq -er --arg pipeline "$pipeline" '
+  [.objects[]?.path] as $objects
+  | [.std.modules[]? | select(.module == "std/json")] as $records
+  | .std.exports["std/json"] as $export
+  | select((.generation | type == "string" and
+      if $pipeline == "on" then test("^[A-Za-z0-9_.+-]+$") and . != "." and . != ".."
+      else test("^std-[0-9a-f]{64}$") end)
+      and .compiler.version == "0.22.0"
+      and ($records | length) == 1
+      and $records[0].status == "built" and $records[0].exports == $export
+      and ($records[0].record | type == "string" and test("^builds/std/@v/0\\.22\\.0/std/json/[0-9a-f]{64}\\.json$"))
+      and ($export | type == "string" and test("^exports/sha256/[0-9a-f]{64}\\.json$"))
+      and (($objects | index($records[0].record)) != null)
+      and (($objects | index($export)) != null))
+  | .generation, "current", "index/\(.generation).json", $export, $records[0].record
+' "$tmp/body") || fail 'Docs index does not name the expected store objects.'
+generation=
+objects=()
+while IFS= read -r line; do
+  if [[ -z "$generation" ]]; then generation=$line; else objects+=("$line"); fi
+done <<<"$store"
+[[ ${#objects[@]} == 4 ]] || fail 'Docs index does not name the expected store objects.'
+community=
+if [[ "$pipeline" == on ]]; then
+  community=$(jq -er '
+    if (.modules | type) != "array" then error("invalid community index") else
+      [.modules[] | select(.listed != false and .kind != "application" and (.versions | type == "array"))
+       | .module | select(type == "string" and
+           test("^github\\.com/[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9._-]*(/v[0-9]+)?$") and
+           (contains("..") | not))] | first // ""
+    end
+  ' "$tmp/body") || fail 'Docs index has an invalid community package list.'
+fi
+
 fetch /browse 200
 content_type /browse text/html
 grep -Fq '<h1 class="docs-type-name">Browse documentation</h1>' "$tmp/body" || fail 'Docs browse page is missing.'
-grep -Fq 'No community packages are documented here yet.' "$tmp/body" || fail 'Docs browse page is missing its packages empty state.'
+if [[ "$pipeline" == on && -n "$community" ]]; then
+  grep -Fq "<a class=\"package-name\" href=\"/$community\">" "$tmp/body" ||
+    fail 'Docs browse page is missing a published community package.'
+else
+  grep -Fq 'No community packages are documented here yet.' "$tmp/body" || fail 'Docs browse page is missing its packages empty state.'
+fi
 
 fetch /packages 200
 content_type /packages text/html
-grep -Fq 'No community packages are documented here yet.' "$tmp/body" || fail 'Docs packages page is missing its empty state.'
+if [[ "$pipeline" == on && -n "$community" ]]; then
+  grep -Fq "<a class=\"package-name\" href=\"/$community\">" "$tmp/body" ||
+    fail 'Docs packages page is missing a published community package.'
+else
+  grep -Fq 'No community packages are documented here yet.' "$tmp/body" || fail 'Docs packages page is missing its empty state.'
+fi
 
 fetch '/search?q=json' 200
 content_type /search text/html
@@ -288,30 +347,6 @@ fetch /chrome/fonts.css 200
 content_type /chrome/fonts.css text/css
 grep -Fq '@font-face' "$tmp/body" || fail 'Docs font stylesheet is missing.'
 
-# Derive the real baked object paths from the renderer's authenticated index.
-fetch /std/-/exports.json 200
-content_type /std/-/exports.json application/json
-store=$(jq -er '
-  [.objects[]?.path] as $objects
-  | [.std.modules[]? | select(.module == "std/json")] as $records
-  | .std.exports["std/json"] as $export
-  | select((.generation | type == "string" and test("^std-[0-9a-f]{64}$"))
-      and .compiler.version == "0.22.0"
-      and ($records | length) == 1
-      and $records[0].status == "built" and $records[0].exports == $export
-      and ($records[0].record | type == "string" and test("^builds/std/@v/0\\.22\\.0/std/json/[0-9a-f]{64}\\.json$"))
-      and ($export | type == "string" and test("^exports/sha256/[0-9a-f]{64}\\.json$"))
-      and (($objects | index($records[0].record)) != null)
-      and (($objects | index($export)) != null))
-  | .generation, "current", "index/\(.generation).json", $export, $records[0].record
-' "$tmp/body") || fail 'Docs index does not name the baked store objects.'
-generation=
-objects=()
-while IFS= read -r line; do
-  if [[ -z "$generation" ]]; then generation=$line; else objects+=("$line"); fi
-done <<<"$store"
-[[ ${#objects[@]} == 4 ]] || fail 'Docs index does not name the baked store objects.'
-
 # Use a fresh path per host so a cached 404 cannot stand in for the renderer.
 token="docs-proof-$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')"
 fetch "/$token" 404
@@ -325,7 +360,7 @@ if ! grep -Fq '<title>Page not found | iyi docs</title>' "$tmp/control" ||
   fail "Docs /$token did not return the renderer's 404 page."
 fi
 # The current pointer names the generation; the other store objects are JSON.
-if grep -Eq '[{}]' "$tmp/control" || grep -Fq "$generation" "$tmp/control"; then
+if grep -Eq '[{}]' "$tmp/control" || grep -Fq "index/$generation.json" "$tmp/control"; then
   describe_response "$response_path" "$response_status"
   fail 'Docs 404 page contains store bytes.'
 fi

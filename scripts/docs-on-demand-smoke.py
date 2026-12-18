@@ -7,6 +7,8 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import docs_auth
+
 BASE = "https://docs.iyi.dev"
 PROBE = "/github.com/jwaldrip/iyi-docs-probe@v0.1.0"
 
@@ -59,6 +61,20 @@ def worker_status(url):
     if not re.fullmatch(r"[A-Za-z0-9._-]+", token):
         raise RuntimeError("worker token unavailable")
     code, body = get(url + "/status", {"Authorization": "Bearer " + token})
+    if code == 403:
+        docs_auth.diagnose(token, url, "iyi-docs-worker-b", os.environ["IYI_DEPLOYER_SERVICE_ACCOUNT"])
+        deadline = time.monotonic() + 600
+        while code == 403:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("worker invocation remained 403 through the IAM propagation window")
+            print("Cloud Run initial /status returned 403; retrying within the bounded IAM propagation window.")
+            time.sleep(min(10, remaining))
+            if time.monotonic() >= deadline:
+                raise RuntimeError("worker invocation remained 403 through the IAM propagation window")
+            code, body = get(url + "/status", {"Authorization": "Bearer " + token})
+    if code != 200:
+        return False
     return status_ok(code, json.loads(body))
 
 

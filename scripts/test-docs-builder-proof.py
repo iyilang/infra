@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise builder liveness, boot polling, attestation and refusal cases."""
+import base64
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 root = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location('verdicts', root / 'scripts/check-docs-builder-probes.py')
@@ -23,14 +25,17 @@ with tempfile.TemporaryDirectory() as directory:
     (tmp / 'curl').write_text('''#!/usr/bin/env python3
 import json, os, pathlib, sys
 p=pathlib.Path(os.environ['FAKE_DIR']); a=sys.argv; headers=sys.stdin.read()
-assert 'Bearer token' in headers
+assert 'Bearer ' + os.environ['IYI_DOCS_BUILDER_TOKEN'] in headers
 url=a[-1]; out=pathlib.Path(a[a.index('--output')+1]); out.parent.mkdir(exist_ok=True)
 if url.endswith('/live') or url.endswith('/health'):
  assert '--fail' not in a and '--max-filesize' in a and a[a.index('--max-filesize')+1]=='4096'
  assert '--max-time' in a and 1 <= int(a[a.index('--max-time')+1]) <= 10
  with (p/'requests').open('a') as f: f.write(url.rsplit('/',1)[-1]+'\\n')
 if url.endswith('/live'):
- status=os.environ.get('LIVE_STATUS','200'); data=os.environ.get('LIVE_BODY','{"ok":true}')
+ count=int((p/'live_count').read_text()) if (p/'live_count').exists() else 0; (p/'live_count').write_text(str(count+1))
+ sequence=json.loads(os.environ.get('LIVE_SEQUENCE','[]'))
+ if count < len(sequence): status,data=sequence[count]
+ else: status=os.environ.get('LIVE_STATUS','200'); data=os.environ.get('LIVE_BODY','{"ok":true}')
 elif url.endswith('/health'):
  count=int((p/'count').read_text()) if (p/'count').exists() else 0; (p/'count').write_text(str(count+1))
  sequence=json.loads(os.environ.get('HEALTH_SEQUENCE','[]'))
@@ -47,6 +52,7 @@ elif status!='200': sys.exit(22)
 import os, pathlib, sys
 p=pathlib.Path(os.environ['FAKE_DIR'])
 if sys.argv[1:4] == ['run','services','describe']: print((p/'service').read_text())
+elif sys.argv[1:4] == ['run','services','get-iam-policy']: print('{"bindings":[]}')
 elif sys.argv[1:3] == ['storage','cp']: (p/'uploaded').write_bytes(pathlib.Path(sys.argv[-2]).read_bytes())
 elif sys.argv[1:3] == ['storage','cat']: print((p/'uploaded').read_text())
 else: sys.exit(2)
@@ -56,11 +62,19 @@ else: sys.exit(2)
     env = os.environ | {'PATH': str(tmp) + os.pathsep + os.environ['PATH'], 'FAKE_DIR': str(tmp),
                         'IYI_DOCS_BUILDER_URL': 'https://builder-123.run.app', 'IYI_DOCS_BUILDER_TOKEN': 'token'}
     def run(script='scripts/docs-builder-proof.sh', **values):
-        for name in ('count','uploaded','sleeps','requests'):
+        for name in ('count','live_count','uploaded','sleeps','requests'):
             (tmp/name).unlink(missing_ok=True)
         return subprocess.run(['bash',script],cwd=root,env=env|values,capture_output=True,text=True,timeout=15)
     assert run().returncode == 0
     assert json.loads((tmp/'uploaded').read_text()) == {'revision':revision,'pipeline':pipeline}
+    encode=lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip('=')
+    credential=encode({'alg':'RS256'})+'.'+encode({'aud':'https://builder-123.run.app',
+        'iss':'https://accounts.google.com', 'email':'iyi-deployer@iyi-lang.iam.gserviceaccount.com',
+        'exp':int(time.time())+3600})+'.signature'
+    result=run(IYI_DOCS_BUILDER_TOKEN=credential, IYI_DEPLOYER_SERVICE_ACCOUNT='iyi-deployer@iyi-lang.iam.gserviceaccount.com',
+               LIVE_SEQUENCE=json.dumps([['403','forbidden'],['200','{"ok":true}']]))
+    assert result.returncode == 0 and (tmp/'requests').read_text().splitlines()[:2] == ['live','live'], result.stderr
+    assert credential not in result.stdout + result.stderr
     pending=json.dumps([['503','{"ok":false,"reason":"startup in progress"}'], ['503','{"ok":false,"reason":"startup in progress"}']])
     assert run(HEALTH_SEQUENCE=pending).returncode == 0
     assert (tmp/'sleeps').read_text().splitlines() == ['2','2']

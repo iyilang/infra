@@ -84,6 +84,7 @@ jobs:
           python3 scripts/test-docs-credential.py
           python3 scripts/test-docs-builder-probes.py
           python3 scripts/test-docs-builder-proof.py
+          python3 scripts/test-docs-auth.py
           python3 scripts/test-docs-worker-smoke.py
           python3 scripts/test-docs-store-proof.py
           python3 scripts/test-docs-catalog-coverage.py
@@ -782,10 +783,23 @@ jobs:
           IYI_DOCS_WORKER_TOKEN: ${{ steps.docs_preapply_auth.outputs.id_token }}
         run: |
           set -euo pipefail
-          [[ "$IYI_DOCS_WORKER_TOKEN" =~ ^[A-Za-z0-9._-]+$ ]] || exit 1
-          printf 'header = "Authorization: Bearer %s"\n' "$IYI_DOCS_WORKER_TOKEN" |
-            curl -q --fail --silent --show-error --connect-timeout 5 --max-time 30 --config - "$IYI_DOCS_WORKER_URL/status" |
-            jq -e '.fuse.ok == true and (.last_tick | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120)' >/dev/null
+          origin=$IYI_DOCS_WORKER_URL
+          token=$IYI_DOCS_WORKER_TOKEN
+          [[ "$token" =~ ^[A-Za-z0-9._-]+$ ]] || exit 1
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          fetch_status() {
+            local path=$1 output=$2 max_seconds=$3
+            status=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+              curl -q --silent --show-error --connect-timeout 5 --max-time "$max_seconds" --max-filesize 4096 \
+                --config - --output "$output" --write-out '%{http_code}' "$origin$path") || return 1
+            [[ "$status" =~ ^[0-9]{3}$ ]] && (( $(wc -c <"$output") <= 4096 ))
+          }
+          fetch_status /status "$tmp/status" 30
+          source scripts/docs-auth-retry.sh
+          docs_retry_first_403 iyi-docs-worker-b /status "$tmp/status" 30
+          [[ "$status" == 200 ]] || { echo "Worker /status returned status $status." >&2; exit 1; }
+          jq -e '.fuse.ok == true and (.last_tick | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120)' "$tmp/status" >/dev/null
       - name: Apply checked plan
         id: checked_apply
         env:

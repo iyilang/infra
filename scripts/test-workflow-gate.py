@@ -344,7 +344,7 @@ def validation_stoop_contract(body):
             "test-try-recovery-live.py", "test-runner-recovery-bootstrap.py",
             "test-terraform-state.py", "test-newsletter-credential.py", "test-packs-credential.py",
             "test-docs-credential.py", "test-docs-builder-probes.py", "test-docs-builder-proof.py",
-            "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py",
+            "test-docs-auth.py", "test-docs-worker-smoke.py", "test-docs-store-proof.py", "test-docs-catalog-coverage.py", "test-docs-activation.py", "test-docs-on-demand-smoke.py",
             "test-docs-store-mirror.py", "test-docs-preapply.py", "test-docs-recovery-order.py", "test-docs-origin-check.py", "test-docs-wif-auth.py",
             "test-docs-mounted-plan.py", "test-docs-pipeline-plan.py", "test-docs-real-plan.py", "test-docs-failed-builder-forget.py", "test-docs-plan-scope.py",
             "test-docs-pipeline-worker.py",

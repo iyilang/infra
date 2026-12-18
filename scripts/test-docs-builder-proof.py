@@ -65,7 +65,10 @@ else: sys.exit(2)
         for name in ('count','live_count','uploaded','sleeps','requests'):
             (tmp/name).unlink(missing_ok=True)
         return subprocess.run(['bash',script],cwd=root,env=env|values,capture_output=True,text=True,timeout=15)
-    assert run().returncode == 0
+    initial = run()
+    assert initial.returncode == 0
+    assert f'Builder identity: revision={revision} pipeline={pipeline} compiler=0.22.0' in initial.stdout
+    assert health['compiler']['sha256'] in initial.stdout
     assert json.loads((tmp/'uploaded').read_text()) == {'revision':revision,'pipeline':pipeline}
     encode=lambda obj: base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip('=')
     credential=encode({'alg':'RS256'})+'.'+encode({'aud':'https://builder-123.run.app',
@@ -96,7 +99,11 @@ else: sys.exit(2)
         ('pending wrong ok', {'HEALTH_SEQUENCE':json.dumps([['503','{"ok":true,"reason":"startup in progress"}']])}),
     ):
         result=run(**values); assert result.returncode != 0 and not (tmp/'uploaded').exists(), (label,result.stderr)
-    (tmp/'probes').write_text('DOCS_PROBE_OK\n'); assert run().returncode != 0 and not (tmp/'uploaded').exists()
+    (tmp/'probes').write_text('DOCS_PROBE_OK\n')
+    result = run()
+    assert result.returncode != 0 and not (tmp/'uploaded').exists()
+    assert f'Builder identity: revision={revision} pipeline={pipeline} compiler=0.22.0' in result.stdout
+    assert 'missing (1): PROBE cache-exec: OPEN' in result.stderr and 'Raw probe response' in result.stderr
     (tmp/'probes').write_text('\n'.join(verdicts.EXPECTED)+'\n')
     (tmp/'health').write_text(json.dumps(health | {'unsafe':True})); assert run().returncode != 0 and not (tmp/'uploaded').exists()
     (tmp/'health').write_text(json.dumps(health))

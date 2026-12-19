@@ -60,7 +60,19 @@ while read -r path version; do
   cache=$(mktemp -d)
   cd "$work"
   IYI_CACHE_DIR="$cache" iyi init docs-scratch
-  IYI_CACHE_DIR="$cache" iyi get "$path@$version"
+  # A GitHub clone can time out on a shared runner; retry the one module, from a clean cache.
+  fetched=0
+  for attempt in 1 2 3 4; do
+    if IYI_CACHE_DIR="$cache" iyi get "$path@$version"; then
+      fetched=1
+      break
+    fi
+    echo "fetch of $path $version failed on attempt $attempt" >&2
+    rm -rf "$cache"
+    cache=$(mktemp -d)
+    sleep "$((attempt * 5))"
+  done
+  [ "$fetched" = 1 ] || exit 1
   mkdir -p "/docs/src/$path"
   cp -a "$cache/mod/$path@$version" "/docs/src/$path/$version"
   cp -an "$cache/mod/." /docs/cache/mod/

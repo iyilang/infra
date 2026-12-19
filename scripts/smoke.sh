@@ -273,12 +273,13 @@ if jq -e 'has("iyi-newsletter")' <<<"$images" >/dev/null; then
     status=$(curl --silent --show-error -D "$tmp/headers" -o "$tmp/home" -w '%{http_code}' "$base/")
     [[ "$status" == 200 ]] || { echo "Newsletter home returned $status." >&2; exit 1; }
     grep -Eiq '^x-robots-tag:.*noindex' "$tmp/headers"
-    if grep -Eiq 'https?://' "$tmp/home"; then
-      echo 'Newsletter home contains an absolute HTTP URL.' >&2; exit 1
+    # The page shows the shared kit's links to its sibling properties; any other absolute URL is refused.
+    if grep -Eio "https?://[^\"' <>)]+" "$tmp/home" | grep -Eqv '^https://(iyi\.dev|[a-z0-9-]+\.iyi\.dev|iyi-newsletter\.web\.app|github\.com/iyilang/iyi|discord\.gg/hKYtbSNTx2|www\.reddit\.com/r/iyilang|x\.com/iyi_lang)(/|$)'; then
+      echo 'Newsletter home contains an absolute URL outside the iyi properties.' >&2; exit 1
     fi
     curl --fail --silent --show-error "$base/archive" > "$tmp/archive"
     grep -Fq 'No issues have been sent yet.' "$tmp/archive"
-    status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "$base/fonts/courier-prime-latin-400-normal.woff2")
+    status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' "$base/chrome/fonts/mona-sans-latin-wdth-normal.woff2")
     [[ "$status" == 200 ]] || { echo "Newsletter font returned $status." >&2; exit 1; }
     echo 'Newsletter smoke checks passed.'
   )

@@ -36,6 +36,20 @@ except ValueError:
 else:
     raise AssertionError("unsafe path accepted")
 
+# A build diffs against the last applied revision when the workflow names it, so a commit
+# whose own run never pushed its images is not lost; "none" builds everything.
+assert images.previous_revision("abc", "") == "abc^"
+assert images.previous_revision("abc", "none") is None
+assert images.previous_revision("abc", "f" * 40) == "f" * 40
+for bad in ("HEAD", "main", "f" * 39, "F" * 40, "$(id)"):
+    try:
+        images.previous_revision("abc", bad)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unsafe base revision accepted")
+assert images.resolve(None) == {}
+
 # Image builds use only the pinned source and Dockerfile.
 assert images.docker_build_command("t", "f", ".") == ["docker", "build", "--tag", "t", "--file", "f", "."]
 import posixpath

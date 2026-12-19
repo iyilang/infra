@@ -131,8 +131,26 @@ jobs:
           git -C "$scratch" fetch -q --depth=1 "$source" "$commit"
           git -C "$scratch" show "$commit:docker/docs-pipeline.Dockerfile" > "$scratch/Dockerfile"
           python3 scripts/test-images.py --pipeline-dockerfile "$scratch/Dockerfile"
+      # Images are diffed against the last successfully applied revision, not the parent
+      # commit: a run that failed or was cancelled before apply never pushed its images,
+      # and the next commit's parent diff would otherwise skip them. Anything unclear
+      # builds every image.
+      - name: Find the last applied revision
+        id: last_applied
+        if: ${{ github.event_name == 'push' }}
+        run: |
+          set -uo pipefail
+          # The repository is public, so this read needs no credential: the build job holds none.
+          base=$(curl --fail --silent --show-error --max-time 30 "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/terraform.yml/runs?branch=main&event=push&status=success&per_page=1" | jq -r '.workflow_runs[0].head_sha // ""' 2>/dev/null) || base=''
+          if [[ "$base" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            printf 'base=%s\n' "$base" >> "$GITHUB_OUTPUT"
+          else
+            printf 'base=none\n' >> "$GITHUB_OUTPUT"
+          fi
       # Image builds produce an artifact consumed by the apply job.
       - name: Build changed pinned images
+        env:
+          IYI_IMAGES_BASE: ${{ steps.last_applied.outputs.base }}
         run: python3 scripts/images.py build "$RUNNER_TEMP/iyi-images"
       - name: Prove built Packs legacy export and docs link
         run: |

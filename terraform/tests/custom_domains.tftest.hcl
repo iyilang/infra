@@ -18,14 +18,15 @@ run "selected_domains_only" {
   }
 
   assert {
-    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-guides,iyi-packs,iyi-try"
-    error_message = "The committed selection must create the Docs, Guides, Packs and Try domains."
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-guides,iyi-newsletter,iyi-packs,iyi-try"
+    error_message = "The committed selection must create the Docs, Guides, Newsletter, Packs and Try domains."
   }
 
   assert {
     condition = (
       google_firebase_hosting_custom_domain.sites["iyi-docs"].custom_domain == "docs.iyi.dev" &&
       google_firebase_hosting_custom_domain.sites["iyi-guides"].custom_domain == "guides.iyi.dev" &&
+      google_firebase_hosting_custom_domain.sites["iyi-newsletter"].custom_domain == "newsletter.iyi.dev" &&
       google_firebase_hosting_custom_domain.sites["iyi-packs"].custom_domain == "packs.iyi.dev" &&
       google_firebase_hosting_custom_domain.sites["iyi-try"].custom_domain == "try.iyi.dev"
     )
@@ -49,7 +50,7 @@ run "legacy_flag_adds_all" {
   }
 
   assert {
-    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-guides,iyi-packs,iyi-proxy,iyi-sum,iyi-try"
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-guides,iyi-newsletter,iyi-packs,iyi-proxy,iyi-sum,iyi-try"
     error_message = "The legacy flag must retain its all-domain behavior."
   }
 }
@@ -63,7 +64,7 @@ run "accounts_not_ready_selected_only" {
   }
 
   assert {
-    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-packs"
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-newsletter,iyi-packs"
     error_message = "Disabled Try accounts must defer their domains without affecting Docs or Packs."
   }
 }
@@ -77,7 +78,7 @@ run "accounts_not_ready_legacy_flag" {
   }
 
   assert {
-    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-packs,iyi-proxy,iyi-sum"
+    condition     = join(",", keys(google_firebase_hosting_custom_domain.sites)) == "iyi-docs,iyi-newsletter,iyi-packs,iyi-proxy,iyi-sum"
     error_message = "The legacy flag must add only sites available without Try accounts."
   }
 }

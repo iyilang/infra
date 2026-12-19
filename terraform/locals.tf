@@ -95,12 +95,13 @@ locals {
   # Try and Guides Hosting sites exist only when their accounts are ready.
   # The committed selection adds individual sites; the legacy flag adds all.
   custom_domains = {
-    iyi-docs   = "docs.iyi.dev"
-    iyi-packs  = "packs.iyi.dev"
-    iyi-proxy  = "proxy.iyi.dev"
-    iyi-sum    = "sum.iyi.dev"
-    iyi-guides = "guides.iyi.dev"
-    iyi-try    = "try.iyi.dev"
+    iyi-docs       = "docs.iyi.dev"
+    iyi-packs      = "packs.iyi.dev"
+    iyi-proxy      = "proxy.iyi.dev"
+    iyi-sum        = "sum.iyi.dev"
+    iyi-guides     = "guides.iyi.dev"
+    iyi-try        = "try.iyi.dev"
+    iyi-newsletter = "newsletter.iyi.dev"
   }
   available_custom_domains = {
     for site, domain in local.custom_domains : site => domain

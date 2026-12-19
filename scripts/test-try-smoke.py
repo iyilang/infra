@@ -106,7 +106,7 @@ elif url.startswith('https://iyi-packs.web.app/'):
         headers = 'HTTP/2 200\\r\\nContent-Type: application/json\\r\\n\\r\\n'
     elif url.endswith('/github.com/iyilang/db'):
         status = os.environ.get('PACKS_DB_STATUS', '200')
-        body = os.environ.get('PACKS_DB_BODY', '<h1>db</h1><div class="readme">README</div>')
+        body = os.environ.get('PACKS_DB_BODY', '<h1 class="iyi-h1">db</h1><div class="readme iyi-card iyi-prose">README</div>')
     elif url.endswith('/search?q=db'): body = 'github.com/iyilang/db'
     elif url.endswith('/sitemap.xml'): body = 'https://iyi-packs.web.app/github.com/iyilang/db'
     elif url.endswith('/github.com/iyilang/db@v0.5.0/-/exports.json'):
@@ -322,9 +322,9 @@ with tempfile.TemporaryDirectory() as directory:
         ({"PACKS_CATALOG_STATUS": "500"}, False, "Packs catalog health returned HTTP 500."),
         ({"PACKS_DB_STATUS": "404"}, False, "Packs db returned HTTP 404."),
         ({"PACKS_DB_STATUS": "302"}, False, "Packs db returned HTTP 302."),
-        ({"PACKS_DB_BODY": '<h1><span>db</span></h1><div class="readme">README</div>'},
+        ({"PACKS_DB_BODY": '<h1 class="iyi-h1"><span>db</span></h1><div class="readme iyi-card iyi-prose">README</div>'},
          False, "Packs db heading is missing or has an accent span."),
-        ({"PACKS_DB_BODY": '<div class="readme">README</div>'},
+        ({"PACKS_DB_BODY": '<div class="readme iyi-card iyi-prose">README</div>'},
          False, "Packs db heading is missing or has an accent span."),
     ):
         counts.write_text("{}")

@@ -199,8 +199,8 @@ if jq -e 'has("iyi-packs")' <<<"$images" >/dev/null; then
     python3 scripts/catalog_guard.py --json "$tmp/packages.json"
     status=$(curl --silent --show-error --output "$tmp/db" --write-out '%{http_code}' "$packs_base/github.com/iyilang/db")
     [[ "$status" == 200 ]] || { echo "Packs db returned HTTP $status." >&2; exit 1; }
-    grep -Fq '<h1>db</h1>' "$tmp/db" || { echo 'Packs db heading is missing or has an accent span.' >&2; exit 1; }
-    grep -Fq '<div class="readme">' "$tmp/db" || { echo 'Packs db README section missing.' >&2; exit 1; }
+    grep -Fq '<h1 class="iyi-h1">db</h1>' "$tmp/db" || { echo 'Packs db heading is missing or has an accent span.' >&2; exit 1; }
+    grep -Fq '<div class="readme iyi-card iyi-prose">' "$tmp/db" || { echo 'Packs db README section missing.' >&2; exit 1; }
     status=$(curl --silent --show-error --output /dev/null --dump-header "$tmp/headers" --write-out '%{http_code}' "$packs_base/packages/db")
     if [[ "$status" != 301 ]] || ! grep -iqE '^location:[[:space:]]*/github\.com/iyilang/db[[:space:]]*$' "$tmp/headers"; then
       echo 'Packs db legacy redirect is wrong.' >&2; exit 1

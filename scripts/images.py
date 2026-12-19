@@ -19,7 +19,7 @@ def git_file(revision, path):
 
 
 def resolve(revision):
-    raw = git_file(revision, "deploy/images.json")
+    raw = git_file(revision, "deploy/images.json") if revision else None
     if raw is None:
         return {}
     pins = json.loads(raw)
@@ -45,6 +45,20 @@ def resolve(revision):
     return result
 
 
+def previous_revision(revision, base):
+    """The revision whose images are already pushed: the last applied one when the
+    workflow knows it, else the parent. "none" means nothing can be assumed pushed,
+    so every image is built. Diffing only against the parent lost every image of a
+    commit whose own run was cancelled or failed before apply pushed it."""
+    if not base:
+        return f"{revision}^"
+    if base == "none":
+        return None
+    if not re.fullmatch(r"[0-9a-f]{40}", base):
+        raise ValueError("invalid base revision")
+    return base
+
+
 def docker_build_command(tag, dockerfile, context):
     return ["docker", "build", "--tag", tag, "--file", str(dockerfile), str(context)]
 
@@ -60,7 +74,7 @@ def main():
         return
     if sys.argv[1] != "build":
         raise ValueError("expected plan or build")
-    previous = resolve(f"{revision}^")
+    previous = resolve(previous_revision(revision, os.environ.get("IYI_IMAGES_BASE", "")))
     output = Path(sys.argv[2])
     output.mkdir(parents=True, exist_ok=True)
     tags = []

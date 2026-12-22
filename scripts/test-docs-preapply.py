@@ -49,7 +49,12 @@ with tempfile.TemporaryDirectory() as d:
              ('{%s, "lease": {"holder": "h", "until": "2000-01-01T00:00:00+00:00"}}' % stale, False),
              ('{%s, "lease": {"holder": "", "until": null}}' % stale, False),
              ('{"last_tick": null, "fuse": {"ok": true}, "lease": {"holder": "", "until": null}}', False),
-             ('{"fuse": {"ok": false}, "lease": {"holder": "h", "until": "2999-01-01T00:00:00+00:00"}}', False))
+             ('{"fuse": {"ok": false}, "lease": {"holder": "h", "until": "2999-01-01T00:00:00+00:00"}}', False),
+             # A deploy that failed to attest its builder leaves every tick failing.
+             ('{%s, "lease": {"holder": "", "until": null}, "builder": {"attested": false}}' % stale, True),
+             ('{%s, "lease": {"holder": "", "until": null}, "builder": {"attested": true}}' % stale, False),
+             ('{"fuse": {"ok": false}, "builder": {"attested": false}}', False))
+    env['IYI_DOCS_PREAPPLY_WAIT'] = '0'
     for payload, healthy in cases:
         env['STATUS_JSON'] = payload
         result = subprocess.run(['/bin/bash', '-e', '-o', 'pipefail', '-c', worker], cwd=root, env=env, capture_output=True)

@@ -61,8 +61,8 @@ store = {"/current": "index/" + generation + ".json " + "d" * 64 + "\\n",
          "/" + record: '{"module":"std/json","status":"built"}'}
 def renderer_404(raw):
     page = ('<!doctype html><html lang="en" data-theme="dark"><head><title>Page not found | iyi docs</title></head>'
-            '<body><main><section class="docs-page build-state"><h1 class="docs-type-name">Page not found</h1>'
-            '<p class="build-state-copy">No module at ' + raw + '.</p></section></main>'
+            '<body><main><section class="docs-page"><h1 class="docs-type-name">Page not found</h1>'
+            '<p class="docs-summary">No module at ' + raw + '.</p></section></main>'
             '<footer><a href="/' + raw + '/-/index.md">Markdown</a> <a href="/' + raw + '/-/exports.json">JSON</a></footer></body></html>')
     if mutant == "everywhere-json":
         page = page.replace("</body>", '{\\n"module": "std/json"\\n}</body>')

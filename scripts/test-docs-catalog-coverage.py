@@ -16,7 +16,8 @@ assert catalog == {"github.com/iyi/a": True, "github.com/iyi/b": False}
 index = {"modules": [{"module": "github.com/iyi/a", "versions": [{"tag": "v1.2.3"}]}]}
 coverage.check_index(catalog, index)
 coverage.check_page(catalog, '<a href="/github.com/iyi/a">A</a><a href="/github.com/iyi/b">B</a>')
-for candidate in ({"modules": []}, {"modules": [{"module": "github.com/iyi/a", "versions": []}]},
+coverage.check_index(catalog, {"modules": [{"module": "github.com/iyi/a", "versions": []}]})
+for candidate in ({"modules": []},
                   {"modules": [{"module": "github.com/iyi/a", "versions": [1], "listed": False}]}):
     try:
         coverage.check_index(catalog, candidate)

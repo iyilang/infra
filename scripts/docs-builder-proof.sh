@@ -88,7 +88,16 @@ jq -es --arg rev "$revision" 'length == 1 and (.[0] |
   .compiler.version == "0.22.0" and .compiler.sha256 == "a6e5710e276b2b63b93591e1a6c6012d6df2a091898fc34ff3fdb99bb13d2038")' "$tmp/health" >/dev/null || fail_health /health "$tmp/health"
 pipeline=$(jq -er '.pipeline' "$tmp/health")
 jq -r '"Builder identity: revision=\(.revision) pipeline=\(.pipeline) compiler=\(.compiler.version) compiler_sha256=\(.compiler.sha256)"' "$tmp/health"
-fetch POST /probe "$tmp/probes"
+# The probe can land on a second instance that is still booting. Only that is retried.
+deadline=$((SECONDS + 900))
+until fetch POST /probe "$tmp/probes" 2>"$tmp/probe-error"; do
+  if (( SECONDS >= deadline )) ||
+    ! jq -es 'length == 1 and .[0].ok == false and .[0].reason == "startup in progress"' "$tmp/probes" >/dev/null 2>&1; then
+    cat "$tmp/probe-error" >&2
+    exit 1
+  fi
+  sleep 2
+done
 python3 scripts/check-docs-builder-probes.py "$tmp/probes"
 fetch_status /health "$tmp/after" 10 || exit 1
 [[ "$status" == 200 ]] || fail_health /health "$tmp/after"

@@ -42,7 +42,10 @@ elif url.endswith('/health'):
  if count < len(sequence): status,data=sequence[count]
  else: status,data='200',(p/'health').read_text()
 elif url.endswith('/probe'):
- status=os.environ.get('PROBE_STATUS','200'); data=os.environ.get('PROBE_BODY') or (p/'probes').read_text()
+ count=int((p/'probe_count').read_text()) if (p/'probe_count').exists() else 0; (p/'probe_count').write_text(str(count+1))
+ sequence=json.loads(os.environ.get('PROBE_SEQUENCE','[]'))
+ if count < len(sequence): status,data=sequence[count]
+ else: status=os.environ.get('PROBE_STATUS','200'); data=os.environ.get('PROBE_BODY') or (p/'probes').read_text()
 else: sys.exit(2)
 if status=='transport': sys.exit(28)
 out.write_text(data)
@@ -63,7 +66,7 @@ else: sys.exit(2)
     env = os.environ | {'PATH': str(tmp) + os.pathsep + os.environ['PATH'], 'FAKE_DIR': str(tmp),
                         'IYI_DOCS_BUILDER_URL': 'https://builder-123.run.app', 'IYI_DOCS_BUILDER_TOKEN': 'token'}
     def run(script='scripts/docs-builder-proof.sh', **values):
-        for name in ('count','live_count','uploaded','sleeps','requests'):
+        for name in ('count','live_count','probe_count','uploaded','sleeps','requests'):
             (tmp/name).unlink(missing_ok=True)
         return subprocess.run(['bash',script],cwd=root,env=env|values,capture_output=True,text=True,timeout=15)
     initial = run()
@@ -83,6 +86,9 @@ else: sys.exit(2)
     assert run(HEALTH_SEQUENCE=pending).returncode == 0
     assert (tmp/'sleeps').read_text().splitlines() == ['2','2']
     assert (tmp/'requests').read_text().splitlines() == ['live','health','health','health','health']
+    # The probe may reach a second instance that is still booting.
+    assert run(PROBE_SEQUENCE=json.dumps([['503','{"ok":false,"reason":"startup in progress"}']])).returncode == 0
+    assert (tmp/'probe_count').read_text() == '2'
     for label, values in (
         ('live refused', {'LIVE_STATUS':'503'}), ('live malformed', {'LIVE_BODY':'bad'}),
         ('live false', {'LIVE_BODY':'{"ok":false}'}),

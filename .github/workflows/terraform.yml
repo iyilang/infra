@@ -818,7 +818,16 @@ jobs:
           source scripts/docs-auth-retry.sh
           docs_retry_first_403 iyi-docs-worker-b /status "$tmp/status" 30
           [[ "$status" == 200 ]] || { echo "Worker /status returned status $status." >&2; exit 1; }
-          jq -e '.fuse.ok == true and (.last_tick | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120)' "$tmp/status" >/dev/null
+          # last_tick is written when a tick ends, and a tick with a backlog runs for
+          # minutes, so a live lease is as good a sign of life as a recent tick.
+          jq -e '.fuse.ok == true and
+            ((.last_tick // "1970-01-01T00:00:00Z" | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120) or
+             ((.lease.holder // "") != "" and
+              (.lease.until | sub("(\\.[0-9]+)?\\+00:00$"; "Z") | fromdateiso8601) > now))' "$tmp/status" >/dev/null || {
+            echo 'Docs worker cannot read its store, or is neither ticking nor holding its lease.' >&2
+            jq -c '{fuse, last_tick, lease}' "$tmp/status" >&2
+            exit 1
+          }
       - name: Apply checked plan
         id: checked_apply
         env:

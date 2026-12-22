@@ -40,3 +40,17 @@ with tempfile.TemporaryDirectory() as d:
     (p / 'curl-called').unlink()
     result = subprocess.run(['/bin/bash', '-e', '-o', 'pipefail', '-c', worker], cwd=root, env=env, capture_output=True)
     assert result.returncode != 0 and not (p / 'curl-called').exists(), 'invalid token was used'
+
+    # A worker mid-tick has an old last_tick and a live lease; an idle, silent one has neither.
+    env['IYI_DOCS_WORKER_TOKEN'] = 'fresh.token'
+    (p / 'curl').write_text('#!/bin/sh\ncat >/dev/null\nwhile [ $# -gt 0 ]; do [ "$1" = --output ] && printf "%s" "$STATUS_JSON" > "$2"; shift; done\nprintf 200\n')
+    stale = '"last_tick": "2000-01-01T00:00:00Z", "fuse": {"ok": true}'
+    cases = (('{%s, "lease": {"holder": "h", "until": "2999-01-01T00:00:00.5+00:00"}}' % stale, True),
+             ('{%s, "lease": {"holder": "h", "until": "2000-01-01T00:00:00+00:00"}}' % stale, False),
+             ('{%s, "lease": {"holder": "", "until": null}}' % stale, False),
+             ('{"last_tick": null, "fuse": {"ok": true}, "lease": {"holder": "", "until": null}}', False),
+             ('{"fuse": {"ok": false}, "lease": {"holder": "h", "until": "2999-01-01T00:00:00+00:00"}}', False))
+    for payload, healthy in cases:
+        env['STATUS_JSON'] = payload
+        result = subprocess.run(['/bin/bash', '-e', '-o', 'pipefail', '-c', worker], cwd=root, env=env, capture_output=True)
+        assert (result.returncode == 0) is healthy, (payload, result.stderr.decode())

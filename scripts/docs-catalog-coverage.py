@@ -62,9 +62,14 @@ def check_index(catalog, index):
             raise ValueError("invalid published module")
         indexed[module] = item
     missing = [name for name, tagged in catalog.items() if tagged and
-               (name not in indexed or indexed[name].get("listed") is False or not indexed[name]["versions"])]
+               (name not in indexed or indexed[name].get("listed") is False)]
     if missing:
-        raise ValueError("tagged catalog modules missing published versions: " + ", ".join(sorted(missing)))
+        raise ValueError("tagged catalog modules missing from the index: " + ", ".join(sorted(missing)))
+    # Docs are built on the first visit, so a listed module can have a tag and no
+    # build yet: a package's first release must not block every deploy.
+    waiting = sorted(name for name, tagged in catalog.items() if tagged and not indexed[name]["versions"])
+    if waiting:
+        print("Awaiting a first build: " + ", ".join(waiting))
 
 
 def check_page(catalog, page):

@@ -25,7 +25,7 @@
   },
   "docs": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "79e9b61392c9ef71ad5d36b62bc5a83f1f1c3177",
+    "commit": "7bcfc7cfbda59860ea909f9076a63cd7e0b79b5c",
     "context": ".",
     "dockerfile": "infra:images/docs/Dockerfile"
   },
@@ -55,7 +55,7 @@
   },
   "docs-pipeline": {
     "source": "https://github.com/iyilang/packs.git",
-    "commit": "bf0ccc5afcc76d67acf40bffb9d2222f74cd02c9",
+    "commit": "7bcfc7cfbda59860ea909f9076a63cd7e0b79b5c",
     "context": ".",
     "dockerfile": "docker/docs-pipeline.Dockerfile"
   }

@@ -353,7 +353,7 @@ fetch "/$token" 404
 content_type "/$token" text/html
 cp "$tmp/body" "$tmp/control"
 if ! grep -Fq '<title>Page not found | iyi docs</title>' "$tmp/control" ||
-  ! grep -Fq "<p class=\"build-state-copy\">No module at $token.</p>" "$tmp/control" ||
+  ! grep -Eq "<p class=\"(build-state-copy|docs-summary)\">No module at $token\.</p>" "$tmp/control" ||
   ! jq -Rse --arg token "$token" 'split($token) | length == 4' "$tmp/control" >/dev/null ||
   [[ $(tail -c 14 "$tmp/control") != '</body></html>' ]]; then
   describe_response "$response_path" "$response_status"

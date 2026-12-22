@@ -819,13 +819,26 @@ jobs:
           docs_retry_first_403 iyi-docs-worker-b /status "$tmp/status" 30
           [[ "$status" == 200 ]] || { echo "Worker /status returned status $status." >&2; exit 1; }
           # last_tick is written when a tick ends, and a tick with a backlog runs for
-          # minutes, so a live lease is as good a sign of life as a recent tick.
-          jq -e '.fuse.ok == true and
-            ((.last_tick // "1970-01-01T00:00:00Z" | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120) or
-             ((.lease.holder // "") != "" and
-              (.lease.until | sub("(\\.[0-9]+)?\\+00:00$"; "Z") | fromdateiso8601) > now))' "$tmp/status" >/dev/null || {
+          # minutes, so a live lease is as good a sign of life as a recent tick. A
+          # builder that was never attested fails every tick, and this apply is what
+          # repairs that. A cold instance can miss its first store read, so ask again.
+          ready=false
+          for _ in 1 2 3 4 5 6; do
+            if jq -e '.fuse.ok == true and
+              (.builder.attested == false or
+               (.last_tick // "1970-01-01T00:00:00Z" | fromdateiso8601 | (now - .) >= 0 and (now - .) < 120) or
+               ((.lease.holder // "") != "" and
+                (.lease.until | sub("(\\.[0-9]+)?\\+00:00$"; "Z") | fromdateiso8601) > now))' "$tmp/status" >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep "${IYI_DOCS_PREAPPLY_WAIT:-10}"
+            fetch_status /status "$tmp/status" 30
+            [[ "$status" == 200 ]] || break
+          done
+          [[ "$ready" == true ]] || {
             echo 'Docs worker cannot read its store, or is neither ticking nor holding its lease.' >&2
-            jq -c '{fuse, last_tick, lease}' "$tmp/status" >&2
+            jq -c '{fuse, last_tick, lease, builder}' "$tmp/status" >&2
             exit 1
           }
       - name: Apply checked plan
